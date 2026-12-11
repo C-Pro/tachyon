@@ -336,6 +336,9 @@ impl EngineBackend {
                         engine
                     }
                     Err(err) => {
+                        // Printed before the status flips, so a CLI that exits
+                        // on the dead status has already shown the cause.
+                        eprintln!("tachyon: model load failed: {err}");
                         thread_status.store(STATUS_DEAD, Ordering::SeqCst);
                         refuse_all(&mut rx, &thread_pending, &err);
                         return;

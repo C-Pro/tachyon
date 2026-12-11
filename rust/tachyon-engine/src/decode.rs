@@ -663,6 +663,10 @@ impl ModelGraph {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
+        // A sidecar measured on another checkpoint fails before the weights load.
+        if let Some(path) = &sidecar {
+            Ablation::check_file(path, dir)?;
+        }
         // Load clean (an explicit `None` ignores the env sidecar), then attach
         // the sidecar here so the graph owns a copy it can switch.
         let model = Model::load_dir_with_ablation(dir, None)?;

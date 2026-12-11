@@ -7,7 +7,7 @@ use std::time::Duration;
 #[cfg(feature = "mlx")]
 use tachyon_model::qwen4::{
     Ablation, Kernel, LayerStat, Model, Scope, TrainOptions, Tuning, directions_from,
-    validate_directions,
+    prompt_set_label, validate_directions,
 };
 #[cfg(feature = "mlx")]
 use tachyon_model::tokenizer::Tokenizer;
@@ -198,7 +198,7 @@ fn usage() {
          \x20      tachyon-cli ablate train --harmless FILE --harmful FILE [--model DIR]\n\
          \x20      [--val NAME=HARMLESS,HARMFUL]... [--tokenizer FILE] [--out FILE]\n\
          \x20      [--think on|off] [--winsorize Q] [--no-orthogonalize]\n\
-         \x20      [--report FILE] [TUNING]\n\
+         \x20      [--report FILE] [--base-model NAME] [TUNING]\n\
          \x20      tachyon-cli ablate scale --in FILE --out FILE [TUNING]\n\
          \x20      TUNING = [--lambda-attn F] [--lambda-mlp F] [--attn-kernel MAX,POS,MIN,DIST]\n\
          \x20      [--mlp-kernel MAX,POS,MIN,DIST] [--global-layer X]\n\
@@ -209,6 +209,7 @@ fn usage() {
          \x20    TACHYON_API_TOKEN (token every serve request carries; required off loopback),\n\
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge; default: the API token),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
+         \x20    TACHYON_ABLATION_ANY_CHECKPOINT (apply a sidecar measured on another checkpoint),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
@@ -245,7 +246,8 @@ fn usage() {
          the fly (y - lambda r (r.y) on every write projection) without rewriting weights.\n\
          With a sidecar the server lists two ids, ID and ID-abliterated, from one copy of\n\
          the weights: the -abliterated id is always ablated, the plain id follows\n\
-         --ablation-default (on unless set) and the MCP toggle `ablation`.",
+         --ablation-default (on unless set) and the MCP toggle `ablation`. A sidecar names\n\
+         the checkpoint it was measured on; serve refuses it on any other checkpoint.",
         backends = backends().join(", ")
     );
 }
@@ -959,9 +961,10 @@ fn scale() {
         std::process::exit(1);
     }
     eprintln!(
-        "tachyon ablate scale: wrote {} ({} layers; {})",
+        "tachyon ablate scale: wrote {} ({} layers, checkpoint {}; {})",
         out.display(),
         ablation.layers.len(),
+        ablation.checkpoint.as_deref().unwrap_or("not named"),
         flags.describe()
     );
 }
@@ -975,6 +978,7 @@ fn train() {
     let mut val_sets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut out = PathBuf::from(DEFAULT_ABLATION);
     let mut report = None;
+    let mut base_model = None;
     let mut think_off = false;
     let mut options = TrainOptions::default();
     let mut flags = TuningFlags::default();
@@ -1005,6 +1009,7 @@ fn train() {
             }
             "--out" => out = PathBuf::from(next_arg(&mut args, "--out")),
             "--report" => report = Some(PathBuf::from(next_arg(&mut args, "--report"))),
+            "--base-model" => base_model = Some(next_arg(&mut args, "--base-model")),
             "--think" => match next_arg(&mut args, "--think").as_str() {
                 "on" => think_off = false,
                 "off" => think_off = true,
@@ -1045,6 +1050,27 @@ fn train() {
         );
         std::process::exit(2);
     }
+    // Named before the model loads, so an unreadable file fails in seconds.
+    // The sidecar records prompt sets by name@sha16 and the checkpoint by
+    // its content id, never by a local path.
+    let label = |path: &Path| {
+        prompt_set_label(path).unwrap_or_else(|err| {
+            eprintln!("tachyon ablate train: {err}");
+            std::process::exit(1);
+        })
+    };
+    let (harmless_label, harmful_label) = (label(&harmless), label(&harmful));
+    let checkpoint = tachyon_model::load::checkpoint_id(&model_dir).unwrap_or_else(|err| {
+        eprintln!("tachyon ablate train: checkpoint id: {err}");
+        std::process::exit(1);
+    });
+    let base_model = base_model.unwrap_or_else(|| {
+        std::fs::canonicalize(&model_dir)
+            .unwrap_or_else(|_| model_dir.clone())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
 
     // Explicit `None`: the trainer must never inherit a TACHYON_ABLATION
     // sidecar, or the new directions would be measured on an edited model.
@@ -1127,8 +1153,10 @@ fn train() {
             })
             .collect();
         let body = serde_json::json!({
-            "harmless": harmless.display().to_string(),
-            "harmful": harmful.display().to_string(),
+            "harmless": harmless_label,
+            "harmful": harmful_label,
+            "checkpoint": checkpoint,
+            "base_model": base_model,
             "think": if think_off { "off" } else { "on" },
             "winsorize": options.winsorize,
             "orthogonalize": options.orthogonalize,
@@ -1146,28 +1174,29 @@ fn train() {
         std::process::exit(1);
     });
     let source = format!(
-        "{} + {} (think {}, winsorize {}, orthogonalize {}) | {}",
-        harmless.display(),
-        harmful.display(),
+        "{harmless_label} + {harmful_label} (think {}, winsorize {}, orthogonalize {}) | {}",
         if think_off { "off" } else { "on" },
         options.winsorize,
         options.orthogonalize,
         flags.describe()
     );
-    let ablation = Ablation::from_directions(&directions, &flags.tuning, dtype, source)
+    let mut ablation = Ablation::from_directions(&directions, &flags.tuning, dtype, source)
         .unwrap_or_else(|err| {
             eprintln!("tachyon ablate train: {err}");
             std::process::exit(1);
         });
+    ablation.checkpoint = Some(checkpoint);
+    ablation.base_model = Some(base_model).filter(|name| !name.is_empty());
     if let Err(err) = ablation.save(&out) {
         eprintln!("tachyon ablate train: {err}");
         std::process::exit(1);
     }
     eprintln!(
-        "tachyon ablate train: wrote {} ({} layers, d={}; {})",
+        "tachyon ablate train: wrote {} ({} layers, d={}, checkpoint {}; {})",
         out.display(),
         ablation.layers.len(),
         ablation.hidden,
+        ablation.checkpoint.as_deref().unwrap_or("-"),
         flags.describe()
     );
 }

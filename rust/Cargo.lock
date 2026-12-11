@@ -2229,6 +2229,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "sha2",
  "tachyon-core",
  "tachyon-io",
  "tachyon-mlx",
