@@ -246,17 +246,20 @@ function metric(label, value, unit, dim = false) {
 function sparkChart(samples, x, total, label, series) {
   const W = 300, H = 44;
   const paths = series.map(([color, value]) => {
-    let d = "", connected = false;
+    let d = "", dots = "", connected = false;
     samples.forEach((s, i) => {
       const v = value(s);
       if (!Number.isFinite(v)) { connected = false; return; }
       const px = 1 + x(s, i) * (W - 2);
       const py = H - 2 - Math.min(1, v / total) * (H - 4);
-      // A short first stroke keeps a lone sample visible on either side of a gap.
-      d += `${connected ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}${connected ? "" : "h0.8"}`;
+      const at = `${px.toFixed(1)} ${py.toFixed(1)}`;
+      d += `${connected ? "L" : "M"}${at}`;
+      // A line needs two points: a sample with no valid neighbour gets a dot
+      // (a zero-length round-capped stroke) so it is not lost on either side of a gap.
+      if (!connected && !Number.isFinite(i + 1 < samples.length ? value(samples[i + 1]) : NaN)) dots += `M${at}h0`;
       connected = true;
     });
-    return `<path class="${color}" d="${d}"/>`;
+    return `<path class="${color}" d="${d}"/>` + (dots ? `<path class="${color} dot" d="${dots}"/>` : "");
   });
   return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">${paths.join("")}</svg>`;
 }
