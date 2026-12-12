@@ -251,6 +251,17 @@ fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: u
         }
     }
     let mut times: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+    // Probe only: CPU time of the process over each timed call (host graph
+    // building and command encoding; waiting on the GPU costs none).
+    let cpu_ms = || {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+        tv(ru.ru_utime) + tv(ru.ru_stime)
+    };
+    let mut cpus: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+    let mut phases: Vec<(Vec<f64>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); arms.len()];
+    let mut plain_cpu = Vec::new();
     let mut plain = Vec::new();
     for r in 0..reps + 3 {
         let before = cache.try_clone().expect("clone");
@@ -261,13 +272,29 @@ fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: u
             let ids = &seq[r..r + k];
             tachyon_model::qwen4::spec::ROWS_ABLATION
                 .store(masks[ai], std::sync::atomic::Ordering::Relaxed);
+            let c0 = cpu_ms();
             let t = Instant::now();
             let logits = model
                 .verify_via(path, &mut cache, ids)
                 .expect("verify")
                 .logits;
+            let built = t.elapsed().as_secs_f64() * 1e3;
+            if r == 3 && std::env::var_os("TACHYON_PROBE_CENSUS").is_some() {
+                println!(
+                    "census K={k} abl={} {}",
+                    masks[ai],
+                    tachyon_mlx::graph_census(&[&logits])
+                );
+            }
+            tachyon_mlx::async_eval(&[&logits]).expect("async_eval");
+            let encoded = t.elapsed().as_secs_f64() * 1e3;
             let _ = argmax_rows(&logits).expect("argmax");
             let ms = t.elapsed().as_secs_f64() * 1e3;
+            if r >= 3 {
+                cpus[ai].push(cpu_ms() - c0);
+                phases[ai].0.push(built);
+                phases[ai].1.push(encoded - built);
+            }
             tachyon_model::qwen4::spec::ROWS_ABLATION
                 .store(0, std::sync::atomic::Ordering::Relaxed);
             if r >= 3 {
@@ -275,22 +302,34 @@ fn cost(model: &Model, mtp: Option<&Mtp>, prompt: &[u32], ks: &[usize], chunk: u
             }
             cache = before.try_clone().expect("clone");
         }
+        let c0 = cpu_ms();
         let t = Instant::now();
         let logits = model.forward_cached(&mut cache, &[seq[r]]).expect("step");
+        if r == 3 && std::env::var_os("TACHYON_PROBE_CENSUS").is_some() {
+            println!("census plain {}", tachyon_mlx::graph_census(&[&logits]));
+        }
         assert_eq!(argmax_rows(&logits).expect("argmax")[0], seq[r + 1]);
         if r >= 3 {
             plain.push(t.elapsed().as_secs_f64() * 1e3);
+            plain_cpu.push(cpu_ms() - c0);
         }
     }
     let plain_ms = median(plain);
+    println!(
+        "cost plain_ms={plain_ms:.2} plain_cpu_ms={:.2}",
+        median(plain_cpu.clone())
+    );
     let mut line = Vec::new();
     for (ai, &(k, path)) in arms.iter().enumerate() {
         let ms = median(times[ai].clone());
         let min = times[ai].iter().cloned().fold(f64::MAX, f64::min);
         println!(
-            "cost K={k} path={path:?} abl={} verify_ms={ms:.2} min_ms={min:.2} m={:.3}",
+            "cost K={k} path={path:?} abl={} verify_ms={ms:.2} min_ms={min:.2} m={:.3} cpu_ms={:.2} build_ms={:.2} encode_ms={:.2}",
             masks[ai],
-            ms / plain_ms
+            ms / plain_ms,
+            median(cpus[ai].clone()),
+            median(phases[ai].0.clone()),
+            median(phases[ai].1.clone())
         );
         if masks[ai] == 0 && matches!(path, VerifyPath::Pair | VerifyPath::Rows) {
             line.push(format!("{:.3}", ms / plain_ms));
