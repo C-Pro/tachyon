@@ -10,7 +10,12 @@ fn main() {
                 cmd.arg("-DMATVEC_SHUFFLE");
             }
             let status = cmd
-                .args(["--target-env=vulkan1.2", "-O", "src/vulkan/matvec.comp", "-o"])
+                .args([
+                    "--target-env=vulkan1.2",
+                    "-O",
+                    "src/vulkan/matvec.comp",
+                    "-o",
+                ])
                 .arg(out.join(file))
                 .status()
                 .expect("the Vulkan feature requires glslc on PATH");

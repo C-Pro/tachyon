@@ -604,7 +604,16 @@ impl Kernels for Vulkan {
 
     fn device(&self) -> String {
         match &self.experts {
-            Some(slots) => format!("{}, {} resident expert matrices", self.name, slots.len()),
+            Some(slots) => format!(
+                "{}, {} resident expert matrices{}",
+                self.name,
+                slots.len(),
+                if self.fused {
+                    ", fused projections"
+                } else {
+                    ""
+                }
+            ),
             None => self.name.clone(),
         }
     }
