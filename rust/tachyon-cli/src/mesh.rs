@@ -63,12 +63,6 @@ fn parse_gb(raw: &str, flag: &str) -> f64 {
 }
 
 fn checkpoint(dir: &Path) -> Checkpoint {
-    if !dir.join("model.safetensors.index.json").is_file() {
-        fail(format!(
-            "checkpoint absent at {} (pass --model)",
-            dir.display()
-        ));
-    }
     Checkpoint::from_dir(dir).unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", dir.display())))
 }
 

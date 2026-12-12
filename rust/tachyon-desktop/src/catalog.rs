@@ -1,4 +1,10 @@
-use crate::config::{Config, expand_home};
+// The desktop is a separate workspace with an older MSRV than tachyon-core.
+#[path = "../../tachyon-core/src/architecture.rs"]
+pub mod architecture;
+
+use crate::config::{Config, Profile, expand_home};
+use crate::settings;
+use architecture::Architecture;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -152,18 +158,27 @@ pub fn status(kind: Kind, dir: &Path) -> Status {
 
 /// Architecture names from a checkpoint's `config.json`.
 pub fn architectures(dir: &Path) -> Vec<String> {
-    std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["architectures"].as_array().cloned())
+    read_config(dir)
+        .map(|v| architecture::names(&v).map(String::from).collect())
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect()
 }
 
-pub fn supported_architecture(archs: &[String]) -> bool {
-    archs.iter().any(|a| a.starts_with("Qwen4Moe"))
+pub fn read_config(dir: &Path) -> Result<serde_json::Value, String> {
+    let path = dir.join("config.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn supported(profile: &Profile) -> &'static [Architecture] {
+    match settings::value(profile, "--backend").unwrap_or(settings::DEFAULT_BACKEND) {
+        "mlx" if settings::mesh_workers(profile).is_empty() => architecture::MLX,
+        "mlx" | "cpu" | "torch" => architecture::QWEN4,
+        _ => &[],
+    }
+}
+
+pub fn family(archs: &[String], supported: &[Architecture]) -> Option<Architecture> {
+    architecture::identify(archs.iter().map(String::as_str), supported)
 }
 
 /// Room left for the system and the KV cache when the weights are resident.
