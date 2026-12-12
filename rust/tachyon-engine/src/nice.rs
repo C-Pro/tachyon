@@ -1002,8 +1002,9 @@ mod sys {
         sysctl_u64("hw.memsize").unwrap_or(0)
     }
 
-    /// Memory a new allocation can take now: free plus inactive and
-    /// speculative pages, the way `vm_stat` counts it.
+    /// Free plus inactive plus speculative pages: the three counts `vm_stat`
+    /// lists separately, summed, as the memory a new allocation can take
+    /// without swapping.
     pub fn available_memory() -> Option<u64> {
         let probe = Probe::new();
         let vm = probe.vm()?;

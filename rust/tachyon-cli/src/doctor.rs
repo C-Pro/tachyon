@@ -10,14 +10,19 @@ use crate::report::device;
 
 /// Version of the `--json` object.
 const SCHEMA: u32 = 1;
-/// Free memory below this is a warning: the 35B checkpoint is ~32 GB resident.
+/// Free memory below this is a warning; it is advisory, because a running
+/// `serve` holds its weights and lowers the figure itself.
 const MEMORY_WARN: u64 = 8 << 30;
-/// Free memory below this is a failure: loading cannot make progress.
-const MEMORY_FAIL: u64 = 1 << 30;
-/// The 35B checkpoint is about 32 GB resident; less total memory reads it from disk.
-const MEMORY_TOTAL: u64 = 33 << 30;
-/// On-disk prefix snapshots pause below 8 GB free (`TACHYON_PREFIX_DISK_RESERVE_GB`).
-const DISK_WARN: u64 = 8 << 30;
+/// Resident bytes of the Qwen4-35B-A3B 4-bit checkpoint, the figure `plan`
+/// computes for it (28.48 GB). A stand-in until doctor reads the checkpoint's
+/// own plan; it must not exceed what `plan` reports, or doctor warns on a
+/// machine where `serve` fits.
+const CHECKPOINT_RESIDENT: u64 = 28_500_000_000;
+/// Memory kept for the system, as in the plan's budget (`total - 2e9`).
+const SYSTEM_RESERVE: u64 = 2_000_000_000;
+/// Default of `TACHYON_PREFIX_DISK_RESERVE_GB`: snapshots stop while less than
+/// this many GB would remain free on their volume.
+const PREFIX_RESERVE_GB: f64 = 8.0;
 /// A volume with less than this cannot hold a snapshot or a report.
 const DISK_FAIL: u64 = 1 << 30;
 /// Swap use above this is a warning: decode reads pages back from disk.
@@ -26,6 +31,8 @@ const SWAP_WARN: u64 = 1 << 30;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
     Ok,
+    /// Not checked on this OS: no probe exists, so no fix can either.
+    Skip,
     Warn,
     Fail,
 }
@@ -34,6 +41,7 @@ impl Level {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Skip => "skip",
             Self::Warn => "warn",
             Self::Fail => "fail",
         }
@@ -41,7 +49,7 @@ impl Level {
 
     fn rank(self) -> u8 {
         match self {
-            Self::Ok => 0,
+            Self::Ok | Self::Skip => 0,
             Self::Warn => 1,
             Self::Fail => 2,
         }
@@ -103,6 +111,7 @@ fn status(checks: &[Check]) -> Level {
     checks
         .iter()
         .map(|c| c.level)
+        .filter(|l| *l != Level::Skip)
         .max_by_key(|l| l.rank())
         .unwrap_or(Level::Ok)
 }
@@ -115,23 +124,37 @@ fn report(checks: &[Check]) -> Value {
     })
 }
 
+const USAGE: &str = "usage: tachyon-cli doctor [--json] [--model DIR]";
+
 pub fn run() {
     let mut json_out = false;
-    for arg in std::env::args().skip(2) {
+    // Same default as `serve --model`, so the disk check reads the volume
+    // `serve` would load from.
+    let mut model_dir = crate::model_dir();
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json_out = true,
+            "--model" => match args.next() {
+                Some(dir) => model_dir = dir.into(),
+                None => {
+                    eprintln!("tachyon doctor: --model needs a directory");
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            },
             "--help" | "-h" => {
-                println!("usage: tachyon-cli doctor [--json]");
+                println!("{USAGE}");
                 return;
             }
             other => {
                 eprintln!("tachyon doctor: unknown argument {other:?}");
-                eprintln!("usage: tachyon-cli doctor [--json]");
+                eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
     }
-    let checks = checks();
+    let checks = checks(&model_dir);
     if json_out {
         println!(
             "{}",
@@ -143,10 +166,11 @@ pub fn run() {
         }
         let count = |level| checks.iter().filter(|c| c.level == level).count();
         println!(
-            "tachyon doctor: {} ok, {} warn, {} fail",
+            "tachyon doctor: {} ok, {} warn, {} fail, {} not checked",
             count(Level::Ok),
             count(Level::Warn),
-            count(Level::Fail)
+            count(Level::Fail),
+            count(Level::Skip)
         );
     }
     if status(&checks) == Level::Fail {
@@ -154,7 +178,7 @@ pub fn run() {
     }
 }
 
-fn checks() -> Vec<Check> {
+fn checks(model_dir: &Path) -> Vec<Check> {
     let facts = device::facts();
     let arch = facts["os"]["arch"]
         .as_str()
@@ -179,7 +203,8 @@ fn checks() -> Vec<Check> {
             facts["memory"]["swap_total_bytes"].as_u64(),
             facts["memory"]["swap_used_bytes"].as_u64(),
         ),
-        disk_check(&crate::model_dir(), &device::private_strings()),
+        disk_check(model_dir, &device::private_strings()),
+        prefix_check(&device::private_strings()),
         portable_check(arch, &features, &portable_sets()),
     ];
     out.extend(mlx_checks());
@@ -217,31 +242,49 @@ fn chip_check(facts: &Value) -> Check {
     Check::new("chip", Level::Ok, detail, None)
 }
 
+/// What a missing reading means: a warning where the platform has a probe
+/// that failed, "not checked" where it has none.
+fn unreported(has_probe: bool, name: &'static str, detail: &str, fix: &'static str) -> Check {
+    if has_probe {
+        Check::new(name, Level::Warn, detail, Some(fix))
+    } else {
+        Check::new(name, Level::Skip, format!("not checked: {detail}"), None)
+    }
+}
+
+const MEMORY_PROBE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+));
+
 fn memory_check(total: Option<u64>, free: Option<u64>) -> Check {
     let (Some(total), Some(free)) = (total, free) else {
-        return Check::new(
+        return unreported(
+            MEMORY_PROBE,
             "memory",
-            Level::Warn,
-            "total and free memory are not reported on this platform",
-            Some("check free memory with the system tools before loading a model"),
+            "total and free memory are not reported on this OS",
+            "check free memory with the system tools before loading a model",
         );
     };
     let detail = format!("{} free of {}", gb(free), gb(total));
-    if free < MEMORY_FAIL {
-        Check::new(
-            "memory",
-            Level::Fail,
-            detail,
-            Some("close other apps or use a machine with more memory; loading will swap or fail"),
-        )
-    } else if free < MEMORY_WARN || total < MEMORY_TOTAL {
+    if total < CHECKPOINT_RESIDENT + SYSTEM_RESERVE {
         Check::new(
             "memory",
             Level::Warn,
             detail,
             Some(
-                "close other apps; the 35B checkpoint is about 32 GB resident, and portable runs read it from disk",
+                "the 35B checkpoint needs about 28.5 GB resident; `plan` computes it for your checkpoint, and portable runs read it from disk",
             ),
+        )
+    } else if free < MEMORY_WARN {
+        // Advisory only: `free` is a point reading, and a running `serve` holds
+        // its weights, so it is low by design while one is up.
+        Check::new(
+            "memory",
+            Level::Warn,
+            format!("{detail} (advisory: a running serve holds its weights)"),
+            Some("close other apps before loading; ignore this while serve is running"),
         )
     } else {
         Check::new("memory", Level::Ok, detail, None)
@@ -250,11 +293,11 @@ fn memory_check(total: Option<u64>, free: Option<u64>) -> Check {
 
 fn swap_check(total: Option<u64>, used: Option<u64>) -> Check {
     let (Some(total), Some(used)) = (total, used) else {
-        return Check::new(
+        return unreported(
+            MEMORY_PROBE,
             "swap",
-            Level::Warn,
-            "swap use is not reported on this platform",
-            Some("check the system's swap before loading a model"),
+            "swap use is not reported on this OS",
+            "check the system's swap before loading a model",
         );
     };
     let detail = format!("{} used of {}", gb(used), gb(total));
@@ -281,14 +324,15 @@ fn disk_check(dir: &Path, private: &[(String, &'static str)]) -> Check {
 }
 
 /// Disk space the checkpoint directory's volume reports; its own check so the
-/// thresholds can be read without a real volume.
+/// thresholds can be read without a real volume. The prefix-snapshot reserve
+/// belongs to another volume and is checked by [`prefix_check`].
 fn disk_check_bytes(free: Option<u64>, total: Option<u64>, shown: &str) -> Check {
     let (Some(free), Some(total)) = (free, total) else {
-        return Check::new(
+        return unreported(
+            cfg!(unix),
             "disk",
-            Level::Warn,
-            format!("free space of {shown} is not reported on this platform"),
-            Some("keep the checkpoint's volume free by hand"),
+            &format!("free space of {shown} is not reported on this OS"),
+            "keep the checkpoint's volume free by hand",
         );
     };
     let detail = format!("{} free of {} in {shown}", gb(free), gb(total));
@@ -299,15 +343,81 @@ fn disk_check_bytes(free: Option<u64>, total: Option<u64>, shown: &str) -> Check
             detail,
             Some("free space before the checkpoint, prefix snapshots or a report is written"),
         )
-    } else if free < DISK_WARN {
-        Check::new(
-            "disk",
-            Level::Warn,
-            detail,
-            Some("prefix snapshots pause below 8 GB free; free space or set TACHYON_PREFIX_DISK=0"),
-        )
     } else {
         Check::new("disk", Level::Ok, detail, None)
+    }
+}
+
+/// Where the engine writes prefix snapshots: the same resolution as
+/// `prefix_store` (`TACHYON_PREFIX_DISK_DIR`, else `~/.cache/tachyon/prefix`).
+fn prefix_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("TACHYON_PREFIX_DISK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".cache/tachyon/prefix"))
+        })
+}
+
+/// `TACHYON_PREFIX_DISK_RESERVE_GB` in bytes, parsed like the engine does.
+fn prefix_reserve() -> u64 {
+    let gb = std::env::var("TACHYON_PREFIX_DISK_RESERVE_GB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(PREFIX_RESERVE_GB)
+        .max(0.0);
+    (gb * 1e9) as u64
+}
+
+fn prefix_check(private: &[(String, &'static str)]) -> Check {
+    if std::env::var("TACHYON_PREFIX_DISK").is_ok_and(|v| v == "0") {
+        return Check::new(
+            "prefix",
+            Level::Ok,
+            "on-disk prefix snapshots are off (TACHYON_PREFIX_DISK=0)",
+            None,
+        );
+    }
+    let Some(dir) = prefix_dir() else {
+        return Check::new(
+            "prefix",
+            Level::Skip,
+            "not checked: no snapshot directory (HOME is unset)",
+            None,
+        );
+    };
+    let shown = device::redact_str(&dir.display().to_string(), private);
+    prefix_check_bytes(
+        device::disk_free(&dir).map(|(free, _)| free),
+        prefix_reserve(),
+        &shown,
+    )
+}
+
+/// The snapshot volume against the reserve below which the engine stops
+/// writing snapshots; its own function so the threshold is testable.
+fn prefix_check_bytes(free: Option<u64>, reserve: u64, shown: &str) -> Check {
+    let Some(free) = free else {
+        return unreported(
+            cfg!(unix),
+            "prefix",
+            &format!("free space of {shown} is not reported on this OS"),
+            "keep the snapshot volume free by hand",
+        );
+    };
+    let detail = format!("{} free in {shown}", gb(free));
+    if free < reserve {
+        Check::new(
+            "prefix",
+            Level::Warn,
+            detail,
+            Some(
+                "snapshots pause below TACHYON_PREFIX_DISK_RESERVE_GB (default 8) free; free space, point TACHYON_PREFIX_DISK_DIR at a roomier volume or set TACHYON_PREFIX_DISK=0",
+            ),
+        )
+    } else {
+        Check::new("prefix", Level::Ok, detail, None)
     }
 }
 
@@ -455,25 +565,43 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn memory_warns_under_eight_gib_and_fails_under_one() {
+    fn memory_is_advisory_and_a_32_gb_mac_fits_the_planned_checkpoint() {
         assert_eq!(
             memory_check(Some(48 * GIB), Some(20 * GIB)).level,
             Level::Ok
         );
+        // 32 GiB total, as `plan` accepts (28.48 GB resident): no warning.
+        assert_eq!(
+            memory_check(Some(32 * GIB), Some(20 * GIB)).level,
+            Level::Ok
+        );
+        // Low free memory never fails: a running serve causes it.
+        let low = memory_check(Some(48 * GIB), Some(GIB / 2));
+        assert_eq!(low.level, Level::Warn);
+        assert!(low.detail.contains("advisory"));
         assert_eq!(
             memory_check(Some(48 * GIB), Some(4 * GIB)).level,
             Level::Warn
         );
-        assert_eq!(
-            memory_check(Some(48 * GIB), Some(GIB / 2)).level,
-            Level::Fail
-        );
-        assert_eq!(memory_check(None, None).level, Level::Warn);
         // 12 GiB free on a 16 GiB machine: enough now, but the checkpoint reads from disk.
         assert_eq!(
             memory_check(Some(16 * GIB), Some(12 * GIB)).level,
             Level::Warn
         );
+        assert_eq!(memory_check(None, None).level, Level::Warn);
+    }
+
+    #[test]
+    fn a_missing_reading_is_a_warning_only_where_a_probe_exists() {
+        let probed = unreported(true, "swap", "no reading", "look");
+        assert_eq!(probed.level, Level::Warn);
+        assert_eq!(probed.fix, Some("look"));
+        let none = unreported(false, "swap", "no reading", "look");
+        assert_eq!(none.level, Level::Skip);
+        assert!(none.fix.is_none());
+        assert!(none.detail.starts_with("not checked"));
+        // A skipped check never raises the overall status.
+        assert_eq!(status(&[none]), Level::Ok);
     }
 
     #[test]
@@ -484,21 +612,42 @@ mod tests {
     }
 
     #[test]
-    fn disk_fails_under_one_gib_and_warns_under_the_snapshot_reserve() {
+    fn disk_fails_under_one_gib_and_has_no_snapshot_warning() {
         let dir = "~/.cache/qwen4-35b";
         let fail = disk_check_bytes(Some(GIB / 2), Some(1000 * GIB), dir);
         assert_eq!(fail.level, Level::Fail);
         assert!(fail.detail.contains(dir));
         assert!(fail.fix.is_some());
+        // The snapshot reserve is the prefix volume's, not the checkpoint's.
         assert_eq!(
             disk_check_bytes(Some(3 * GIB), Some(1000 * GIB), dir).level,
-            Level::Warn
+            Level::Ok
         );
         assert_eq!(
             disk_check_bytes(Some(50 * GIB), Some(1000 * GIB), dir).level,
             Level::Ok
         );
-        assert_eq!(disk_check_bytes(None, None, dir).level, Level::Warn);
+        assert_eq!(
+            disk_check_bytes(None, None, dir).level,
+            if cfg!(unix) { Level::Warn } else { Level::Skip }
+        );
+    }
+
+    #[test]
+    fn prefix_warns_below_the_reserve_it_is_given() {
+        let dir = "~/.cache/tachyon/prefix";
+        let eight = 8_000_000_000;
+        let low = prefix_check_bytes(Some(5 * GIB), eight, dir);
+        assert_eq!(low.level, Level::Warn);
+        assert!(low.fix.is_some_and(|f| f.contains("RESERVE_GB")));
+        assert_eq!(
+            prefix_check_bytes(Some(5 * GIB), 1_000_000_000, dir).level,
+            Level::Ok
+        );
+        assert_eq!(
+            prefix_check_bytes(Some(50 * GIB), eight, dir).level,
+            Level::Ok
+        );
     }
 
     #[test]

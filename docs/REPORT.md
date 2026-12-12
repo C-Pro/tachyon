@@ -121,8 +121,10 @@ plain JSON; read it before you share it.
 
 `tachyon-cli doctor` runs the same device probe without loading a model: one
 line per check (OS, chip, total and free memory, swap, free disk in the
-checkpoint directory, the CPU features the portable kernels use, MLX and
-Metal) and a fix for every `warn` or `fail`. It exits 0 when nothing fails and
+checkpoint directory and the prefix-snapshot directory, the CPU features the
+portable kernels use, MLX and Metal) and a fix for every `warn` or `fail`.
+`--model DIR` names the checkpoint directory as `serve` does; a check the OS
+cannot probe prints `skip`. It exits 0 when nothing fails and
 1 when a check fails, so a script can gate on it; `--json` prints the same
 checks for tools.
 
@@ -132,7 +134,10 @@ cd rust
 ./target/release/tachyon-cli doctor --json
 ```
 
-Paste the output into a bug report; it holds no user, host or path names.
+Paste the output into a bug report. The home directory, user and host names
+are replaced as in the report (`~`, `<user>`, `<host>`); a checkpoint path
+outside your home directory (for example on an external volume) prints as
+given.
 
 ## Share it
 

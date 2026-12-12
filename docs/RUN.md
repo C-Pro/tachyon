@@ -172,9 +172,10 @@ after 15 idle minutes so the 32 GB are free the rest of the time.
 
 `tachyon-cli doctor` checks the machine first with the same probe the report
 uses: OS, chip, total and free memory, swap, free disk in the checkpoint
-directory, portable CPU features, MLX and Metal. It prints one line per check
-with a fix for each problem and exits 1 when a check fails; `--json` prints
-the checks for tools. docs/REPORT.md lists them.
+directory (`--model DIR`, as `serve`) and the prefix-snapshot directory,
+portable CPU features, MLX and Metal. It prints one line per check with a fix
+for each problem and exits 1 when a check fails; `--json` prints the checks
+for tools. docs/REPORT.md lists them.
 
 `tachyon-cli report` runs a fixed workload on the backend `serve` would use
 and writes a report of this machine: per-phase timings, a Perfetto timeline,
