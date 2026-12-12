@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | verification width (`next` plus proposals) | `TACHYON_DFLASH_WIDTH` | oMLX `speculative/dflash/__init__.py` |
 //! | cut the block before the first proposal whose cumulative pick probability is below `p` | `TACHYON_DFLASH_CONF_CUM=<p>` | this project: the path probability of a drafted chain |
-//! | plain steps after 12 zero-accept rounds or a per-token cost above 1.15 plain steps, with re-probes | always on ([`GiveUp::default`]) | dmlx `engine_loop.zig` give-up |
+//! | plain steps after 12 zero-accept rounds or a per-token cost above a plain step's, with re-probes whose hold doubles while rounds stay slower | always on ([`GiveUp::default`]) | dmlx `engine_loop.zig` give-up |
 //! | verify the continuation of the latest earlier occurrence of the last `n` tokens (prompt or output) instead of drafting | `TACHYON_DFLASH_COPY=<n>` | dmlx copy chain, Splash LookupIndex |
 //!
 //! The give-up guard is on because at long contexts a round costs more than
@@ -54,7 +54,7 @@ impl GiveUp {
     pub fn new(zero_rounds: usize) -> Self {
         Self {
             zero_rounds: zero_rounds.max(1),
-            loss_ratio: 1.15,
+            loss_ratio: 1.0,
             min_rounds: 16,
             hold: 64,
             max_hold: 1024,
@@ -368,18 +368,22 @@ impl RoundPolicy {
                 g.zero_streak += 1;
             } else {
                 g.zero_streak = 0;
-                g.hold_now = g.cfg.hold;
             }
             g.win_secs += secs;
             g.win_tokens += accepted + 1;
             g.win_rounds += 1;
-            let slow = g.cfg.loss_ratio > 0.0
-                && g.win_rounds >= g.cfg.min_rounds
-                && g.plain()
-                    .is_some_and(|p| g.win_secs / g.win_tokens as f64 > g.cfg.loss_ratio * p);
+            let judged = g.cfg.loss_ratio > 0.0 && g.win_rounds >= g.cfg.min_rounds;
+            let per_token = g.win_secs / g.win_tokens as f64;
+            let slow = judged && g.plain().is_some_and(|p| per_token > g.cfg.loss_ratio * p);
             if g.zero_streak >= g.cfg.zero_rounds || slow {
                 g.give_up();
                 self.counters.holds += 1;
+            } else if judged || (g.cfg.loss_ratio <= 0.0 && accepted > 0) {
+                // A window that paid for itself (or, without the cost test,
+                // a round that accepted something) ends the backoff. Rounds
+                // that accept but stay slower than plain steps must not: on
+                // prose they would re-probe every `hold` tokens for ever.
+                g.hold_now = g.cfg.hold;
             }
         }
     }
