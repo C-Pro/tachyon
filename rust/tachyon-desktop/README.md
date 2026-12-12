@@ -11,7 +11,7 @@ A small tray app for macOS, Windows and Linux that downloads models, configures 
 - Quick prompt: a global shortcut opens a small window over any app; Enter asks, Enter again copies the answer and closes, Esc stops or closes.
 - Memory guard: watches swap growth while the server runs and warns at 1 GB a minute; at 3 GB a minute, or with almost no memory left, it warns again or, if set to, stops a server the app started. Idle stop frees the model's memory after a set time without requests (a request in the queue, a generation that finished since the last look, new latency figures or CPU use of the server all count as activity). With nice mode on (Settings, Nice mode) the server backs off by itself, the guard only warns, and a server that gave its memory back under pressure (exit code 75) shows as stopped with a notice; the Server page shows the nice level and its reasons.
 - Start on the first request: the app listens at the profile's address and runs the server on a loopback port of its own. A request that needs the model starts it and waits for it; health checks and model lists get an answer from the app while it is stopped, so polling clients do not load it. Idle stop unloads it again (turning this on sets 15 min when idle stop was off).
-- Clients: every request through the app's proxies carries `x-tachyon-client`: the name of the client token it brought, else its `x-tachyon-client` or the product in its `User-Agent`. The Server page lists the clients with requests, prompt, cached and output tokens and time to first token from the server's per-client metrics. Each named client has its own token for the network share. Pin keeps a client's last generation request (in the app data, `pins/`, readable only by its owner) and sends it again with one output token after every start, so the prefix cache already holds its system prompt.
+- Clients: every request through the app's proxies carries `x-tachyon-client`: the name of the client token it brought, else its `x-tachyon-client` or the product in its `User-Agent`. The Server page lists the clients with requests, prompt, cached and output tokens and time to first token from the server's per-client metrics. Each named client has its own token for the network share. Pin keeps a client's last generation request and sends it again with one output token after every start, so the prefix cache already holds its system prompt (see [Pinned prompts](#pinned-prompts)).
 - Benchmark: one click measures prefill at about 4k and 16k tokens and decode of 256 tokens, behind a random prefix so the prefix cache cannot answer, then an agent trace: a 6k-token coding-agent prompt (rules, tool definitions, code) over three turns of one conversation, with the first token of the cold first turn against the warm later ones and the share of the prompt the cache served. The last 30 runs are kept and charted per profile (prefill 4k and 16k, decode, cold first token; a run without a value leaves a gap, a lone sample is a dot). The Server page also draws memory and swap over the last hour.
 - Best open models: a table of open-weight models joined from public benchmark data (OpenRouter's catalog with Artificial Analysis indices, Epoch AI's benchmark hub, LMArena), grouped into coding, agentic, reasoning and chat, with a fit check against this computer's memory and a link to find an MLX build. The data is cached for a day in `board.json`; each source is shown with its license.
 - Models: search Hugging Face for MLX repos with size, quantization and a fits-in-memory check against this computer; downloads with resume, sha256 check against the LFS id, a free-space check and safe delete. Supported checkpoints and DFlash drafts are built in; any other repo can be added and is probed for its architecture. Storage shows the models, the prefix snapshots (cleared only while the server is stopped) and the app data. Copies other apps downloaded are used where they are, never copied: a model missing at its own path shows a copy in the Hugging Face cache (`HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`) or LM Studio's models folder, and Found on this computer lists there every Qwen4 MoE checkpoint in MLX 4-bit and, on a single-machine MLX profile, every bf16 ZAYA checkpoint. Ollama's GGUF files are not readable by the MLX engine and are not searched.
@@ -65,6 +65,33 @@ cargo tauri build
 Linux needs `webkit2gtk-4.1` and `libayatana-appindicator3` (Debian/Ubuntu: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`).
 
 On Linux the window's app id (Wayland) and `WM_CLASS` class (X11) are `Tachyon`, the name of the `Tachyon.desktop` entry the `.deb`, `.rpm` and AppImage install, so the desktop shows the app's icon and name. A copy run without a package, such as a downloaded binary or `cargo run`, writes that entry and its icons into `~/.local/share` (`$XDG_DATA_HOME`) at start and keeps its `Exec` pointing at the binary; the entry carries `X-Tachyon-Managed=true` and is removed once a package provides `Tachyon.desktop`. An entry there without that line is left alone.
+
+## Pinned prompts
+
+A pin keeps a client's last generation request and sends it again after every
+start, so the server's prefix cache already holds that client's system prompt
+and history. Pinning writes the request body whole, as the client sent it, to
+`pins/<client>.json` in the app data folder (characters other than letters,
+digits and `-` become `_`), readable only by its owner where the system has
+file modes (mode 0600 on Unix; elsewhere it takes the folder's permissions).
+The Storage panel shows the folder and the pinned clients with their sizes.
+It is not encrypted: whatever text the client sent, source code and secrets
+included, is on disk in plain JSON.
+
+A pin is used only while its request body is at most 1 MiB and the file is
+at most 30 days old. The app keeps only the latest request of a client for
+pinning; when that request declares a body over 1 MiB it is not held, and
+Pin refuses with an error that names its size instead of pinning an older
+request. A pin file may be larger than 1 MiB on disk, because quotes and
+newlines in the body are escaped, but never more than six times that; a pin
+over either limit (an older version allowed larger bodies) or past the age
+limit no longer shows as pinned and is deleted when Storage is opened and
+when the server starts. Unpin, or removing the client, deletes the file at
+once, and Storage's Clear deletes every pin, and the leftover of an
+interrupted write, whether the server runs or not.
+
+The app does not copy pins anywhere else: the server log on the Logs page
+holds only a line saying how many pinned prefixes were warmed.
 
 ## Preferences
 
@@ -195,7 +222,7 @@ cargo test
 | `src/mesh.rs` | this computer as a mesh worker: its state from the worker's output, mDNS announce and the Find of workers |
 | `src/caches.rs` | copies in the Hugging Face cache and LM Studio |
 | `src/board.rs` | the best open models table: sources, join, fit |
-| `src/storage.rs` | disk use of models and prefix snapshots |
+| `src/storage.rs` | disk use of models, prefix snapshots and pins |
 | `src/update.rs` | release check and in-place updates |
 | `src/engine.rs` | engine download: release archive, signature check, unpack |
 | `src/tray.rs` | tray icon and menu |

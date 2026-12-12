@@ -664,12 +664,15 @@ const modelsPage = {
     let st;
     try { st = await invoke("storage_get"); } catch { return; }
     const row = (name, bytes, extra = "") => `<div class="row small"><span>${esc(name)}</span><span class="spacer"></span><span class="mono">${bytes ? gb(bytes) : "-"}</span>${extra}</div>`;
+    const pinNames = (st.pins || []).map((p) => p.name);
+    const pinsLabel = pinNames.length ? `Pinned prompts: ${pinNames.slice(0, 6).join(", ")}${pinNames.length > 6 ? ` and ${pinNames.length - 6} more` : ""}${st.pins_private ? "; readable only by you" : ""}` : "Pinned prompts: none";
     morph($("#storage"), `
       <div class="row"><h3>Storage</h3>${st.low ? `<span class="chip warn">Disk nearly full</span>` : ""}<span class="spacer"></span>
         <span class="small muted">${st.models_free != null ? `${gb(st.models_free)} free on the models disk` : ""}</span></div>
       ${st.models.map((m) => row(m.name, m.bytes)).join("") || `<div class="small faint">No models on disk.</div>`}
       <div class="storage-sep"></div>
       ${row(`${st.prefix.name}: saved prompt prefixes that make repeat requests start fast`, st.prefix.bytes, `<button class="btn ghost" data-act="prefix-clear" ${st.prefix.bytes && ["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "disabled"} title="${["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "Stop the server first: it reads and writes them while it runs."}">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.prefix.path)}" title="Show in file manager">${ICON.folder}</button>`)}
+      ${row(pinsLabel, st.pins_total, `<button class="btn ghost" data-act="pins-clear" ${st.pins_total ? "" : "disabled"} title="Delete every pinned prompt">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.pins_dir)}" title="Show in file manager">${ICON.folder}</button>`)}
       ${row(st.app.name, st.app.bytes, `<button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.app.path)}" title="Show in file manager">${ICON.folder}</button>`)}`);
   },
   async search(q) {
@@ -907,6 +910,11 @@ modelsPage.el.addEventListener("click", async (e) => {
     case "prefix-clear": {
       const ok = await ask({ title: "Clear prefix snapshots?", body: "The server saves the start of long prompts so a repeat request skips most of the prefill. Clearing frees the disk space; the next long requests start slower until the snapshots are rebuilt.", ok: "Clear" });
       if (ok) { await run(() => invoke("prefix_clear"), (m) => m); modelsPage.storage(); }
+      return;
+    }
+    case "pins-clear": {
+      const ok = await ask({ title: "Clear pinned prompts?", body: "A pin is a client's last generation request kept whole on disk, so its prefix can be loaded after a start. Clearing deletes every pin; those clients warm up again from their next request.", ok: "Clear" });
+      if (ok) { await run(() => invoke("pins_clear"), (m) => m); modelsPage.storage(); }
       return;
     }
     case "reveal-path": return run(() => invoke("reveal", { path: b.dataset.path }));
