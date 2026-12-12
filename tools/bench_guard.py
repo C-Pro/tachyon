@@ -99,7 +99,7 @@ class Sampler(threading.Thread):
         super().__init__(daemon=True)
         self.period = period
         self.samples: list[dict[str, Any]] = []
-        self._stop = threading.Event()
+        self._halt = threading.Event()
         self._t0 = time.monotonic()
 
     def _record(self) -> None:
@@ -112,11 +112,11 @@ class Sampler(threading.Thread):
 
     def run(self) -> None:
         self._record()
-        while not self._stop.wait(self.period):
+        while not self._halt.wait(self.period):
             self._record()
 
     def stop(self) -> list[dict[str, Any]]:
-        self._stop.set()
+        self._halt.set()
         self.join(timeout=2.0)
         self._record()
         return list(self.samples)
