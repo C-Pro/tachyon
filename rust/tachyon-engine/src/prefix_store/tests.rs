@@ -794,6 +794,7 @@ fn an_evicted_snapshot_is_unmapped_when_its_arrays_go() {
 /// ZAYA has no snapshot keyed by this identity.
 const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_ABLATION",
+    "TACHYON_ABLATION_ANY_CHECKPOINT",
     "TACHYON_ANE_DIR",
     "TACHYON_ANE_PREFILL",
     "TACHYON_ANE_RATIO",

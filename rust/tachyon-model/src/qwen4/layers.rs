@@ -707,7 +707,7 @@ impl Attention {
 }
 
 /// `create_causal_mask(N, offset)` as a `[1, 1, N, offset + N]` bool mask.
-fn causal_mask(offset: usize, s: usize) -> R<MlxArray> {
+pub(crate) fn causal_mask(offset: usize, s: usize) -> R<MlxArray> {
     let total = offset + s;
     let left =
         MlxArray::arange(offset as f64, total as f64, 1.0, DType::I32)?.reshape(&[s as i64, 1])?;
