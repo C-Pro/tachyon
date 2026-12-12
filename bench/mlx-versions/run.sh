@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# MLX version comparison on a fixed step set (issue #47).
+#
+# Builds one tachyon-bench per MLX version (each links its own libmlx), then
+# measures the fixed workloads interleaved ABBA with the shared benchmark
+# guard, and writes a JSON + Markdown report. Screening only: a cross-version
+# run cannot keep the same token hash that CONTRIBUTING.md requires for a speed
+# claim, so it shows direction and shape, never a gate.
+#
+# Required (macOS, Apple Silicon, 32 GB Qwen4 checkpoint):
+#   MLX_A_ROOT=<venv>/lib/python3.15/site-packages/mlx   baseline package dir
+#   MLX_B_ROOT=<same for the other version>              candidate package dir
+#
+# Optional: MLX_A_LABEL, MLX_B_LABEL, OUT, REPS=5, COOLDOWN=2, TOKENS=128,
+# BATCH=8, BATCH_TOKENS=64, PREFILL=2048, PROFILE_REPS=3, GUARD_WAIT=900.
+#
+# Usage: bench/mlx-versions/run.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+fail() {
+  echo "mlx-versions: $*" >&2
+  exit 2
+}
+
+: "${MLX_A_ROOT:?set MLX_A_ROOT to the baseline mlx package dir}"
+: "${MLX_B_ROOT:?set MLX_B_ROOT to the candidate mlx package dir}"
+[ "$(uname -s)" = Darwin ] || fail "this bench needs macOS (Metal and tools/bench-guard.sh)"
+
+MLX_A_ROOT=$(cd "$MLX_A_ROOT" && pwd)
+MLX_B_ROOT=$(cd "$MLX_B_ROOT" && pwd)
+for r in "$MLX_A_ROOT" "$MLX_B_ROOT"; do
+  [ -f "$r/include/mlx/mlx.h" ] || fail "$r: include/mlx/mlx.h missing"
+  [ -f "$r/lib/libmlx.dylib" ] || fail "$r: lib/libmlx.dylib missing"
+done
+
+mlx_version() {
+  local root=$1 dist
+  dist=$(ls -d "$(dirname "$root")"/mlx-*.dist-info 2>/dev/null | head -1)
+  [ -n "$dist" ] || fail "no mlx-*.dist-info beside $root"
+  sed -n 's/^Version: //p' "$dist/METADATA"
+}
+
+A_VER=$(mlx_version "$MLX_A_ROOT")
+B_VER=$(mlx_version "$MLX_B_ROOT")
+TAG_A=${MLX_A_LABEL:-mlx-$A_VER}
+TAG_B=${MLX_B_LABEL:-mlx-$B_VER}
+[ "$TAG_A" != "$TAG_B" ] || fail "set MLX_A_LABEL/MLX_B_LABEL: both arms would be labelled $TAG_A"
+[[ "$TAG_A$TAG_B" =~ ^[A-Za-z0-9._-]+$ ]] || fail "labels may only use A-Za-z0-9._-"
+
+REPS=${REPS:-5}
+COOLDOWN=${COOLDOWN:-2}
+TOKENS=${TOKENS:-128}
+BATCH=${BATCH:-8}
+BATCH_TOKENS=${BATCH_TOKENS:-64}
+PREFILL=${PREFILL:-2048}
+PROFILE_REPS=${PROFILE_REPS:-3}
+GUARD_WAIT=${GUARD_WAIT:-900}
+OUT=${OUT:-runs/$(date +%Y-%m-%d)/mlx-versions}
+
+CKPT=${TACHYON_QWEN4_DIR:-$HOME/.cache/qwen4-35b}
+[ -f "$CKPT/model.safetensors.index.json" ] || fail "checkpoint index missing in $CKPT"
+if [ -n "${TACHYON_QWEN4_DIR:-}" ]; then
+  export TACHYON_QWEN4_DIR
+fi
+
+mkdir -p "$OUT/logs"
+OUT=$(cd "$OUT" && pwd)
+IDS=$OUT/prompt-$PREFILL.json
+python3 bench/mlx-versions/prompt.py "$PREFILL" > "$IDS"
+
+# Fixed environment for every arm: no prefix reuse (each 2k arm prefills all
+# 2048 tokens), and the guard sets the buffer caps if unset.
+export TACHYON_PREFIX=0
+export MLX_MAX_MB_PER_BUFFER=${MLX_MAX_MB_PER_BUFFER:-2048}
+export MLX_MAX_OPS_PER_BUFFER=${MLX_MAX_OPS_PER_BUFFER:-60}
+
+build_arm() {
+  local root=$1 tag=$2
+  echo "== build $tag (MLX $(mlx_version "$root"))"
+  (
+    cd rust
+    MLX_ROOT="$root" CARGO_TARGET_DIR="$OUT/target-$tag" \
+      cargo build --locked --release -p tachyon-bench \
+      --bin qwen4_speed --bin qwen4_batch_exact --bin qwen4_profile
+  )
+}
+
+build_arm "$MLX_A_ROOT" "$TAG_A"
+build_arm "$MLX_B_ROOT" "$TAG_B"
+
+# The linked MLX comes from the rpath the build script wrote for MLX_ROOT.
+for tag in "$TAG_A" "$TAG_B"; do
+  bin=$OUT/target-$tag/release/qwen4_speed
+  [ -x "$bin" ] || fail "$bin missing after build"
+done
+
+guard() {
+  GUARD_TAG="mlx-$1" GUARD_WAIT="$GUARD_WAIT" tools/bench-guard.sh "${@:2}"
+}
+
+run_wl() { # workload tag logfile
+  local wl=$1 tag=$2 log=$3 b=$OUT/target-$tag/release
+  case $wl in
+    decode-b1)
+      guard "$tag" env TACHYON_TOKENS="$TOKENS" TACHYON_REPS=1 \
+        "$b/qwen4_speed" > "$log" 2>&1
+      ;;
+    decode-b8)
+      guard "$tag" env TACHYON_BATCH="$BATCH" TACHYON_TOKENS="$BATCH_TOKENS" \
+        TACHYON_BATCH_REPS=1 "$b/qwen4_batch_exact" > "$log" 2>&1
+      ;;
+    prefill-2k)
+      guard "$tag" env TACHYON_PROMPT_IDS="$IDS" TACHYON_TOKENS=8 TACHYON_REPS=1 \
+        "$b/qwen4_speed" > "$log" 2>&1
+      ;;
+    *) fail "unknown workload $wl" ;;
+  esac
+}
+
+# Per-operation host time: build / encode / wait / total. The decode step and
+# its components come from qwen4_profile; the 2048-token prefill from the offset
+# stage profiler with the same ids prompt.py wrote.
+run_profile() { # profile tag logfile
+  local prof=$1 tag=$2 log=$3 b=$OUT/target-$tag/release
+  case $prof in
+    op-step)
+      guard "$tag" env TACHYON_PROFILE_FULL_ONLY=1 "$b/qwen4_profile" > "$log" 2>&1
+      ;;
+    op-components)
+      guard "$tag" "$b/qwen4_profile" > "$log" 2>&1
+      ;;
+    op-prefill)
+      guard "$tag" env TACHYON_PROFILE_OFFSETS=0 TACHYON_PREFILL_CHUNK="$PREFILL" \
+        TACHYON_PROFILE_BUILD="$PREFILL" TACHYON_REPS="$PROFILE_REPS" \
+        "$b/qwen4_profile" > "$log" 2>&1
+      ;;
+    *) fail "unknown profile $prof" ;;
+  esac
+}
+
+mkdir -p "$OUT/logs/decode-b1" "$OUT/logs/decode-b8" "$OUT/logs/prefill-2k"
+
+WORKLOADS=(decode-b1 decode-b8 prefill-2k)
+for wl in "${WORKLOADS[@]}"; do
+  # One discarded warmup per arm, then measured reps alternating ABBA.
+  run_wl "$wl" "$TAG_A" "$OUT/logs/$wl/$TAG_A-warmup.log"
+  sleep "$COOLDOWN"
+  run_wl "$wl" "$TAG_B" "$OUT/logs/$wl/$TAG_B-warmup.log"
+  sleep "$COOLDOWN"
+  for ((rep = 1; rep <= REPS; rep++)); do
+    if ((rep % 2)); then
+      order=("$TAG_A" "$TAG_B")
+    else
+      order=("$TAG_B" "$TAG_A")
+    fi
+    for tag in "${order[@]}"; do
+      run_wl "$wl" "$tag" "$OUT/logs/$wl/$tag-r$rep.log"
+      sleep "$COOLDOWN"
+    done
+  done
+done
+
+for prof in op-step op-components op-prefill; do
+  mkdir -p "$OUT/logs/$prof"
+  n=0
+  for tag in "$TAG_A" "$TAG_B" "$TAG_B" "$TAG_A"; do
+    n=$((n + 1))
+    run_profile "$prof" "$tag" "$OUT/logs/$prof/$tag-$n.log"
+    sleep "$COOLDOWN"
+  done
+done
+
+META_A_LABEL="$TAG_A" META_B_LABEL="$TAG_B" \
+META_A_VER="$A_VER" META_B_VER="$B_VER" \
+META_A_ROOT="$MLX_A_ROOT" META_B_ROOT="$MLX_B_ROOT" \
+META_OUT="$OUT/meta.json" META_CKPT="$CKPT" \
+META_REPS="$REPS" META_COOLDOWN="$COOLDOWN" META_TOKENS="$TOKENS" \
+META_BATCH="$BATCH" META_BATCH_TOKENS="$BATCH_TOKENS" META_PREFILL="$PREFILL" \
+python3 - <<'PY'
+import json, os, subprocess
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+    except Exception:
+        return None
+
+ckpt = os.environ["META_CKPT"]
+index = os.path.join(ckpt, "model.safetensors.index.json")
+meta = {
+    "schema": "tachyon.mlx-versions/run/1",
+    "baseline": {
+        "label": os.environ["META_A_LABEL"],
+        "mlx_version": os.environ["META_A_VER"],
+        "root": os.environ["META_A_ROOT"],
+    },
+    "candidate": {
+        "label": os.environ["META_B_LABEL"],
+        "mlx_version": os.environ["META_B_VER"],
+        "root": os.environ["META_B_ROOT"],
+    },
+    "host": {
+        "os": sh("sw_vers", "-productVersion"),
+        "model": sh("sysctl", "-n", "hw.model"),
+        "arch": sh("uname", "-m"),
+        "uname": sh("uname", "-a"),
+    },
+    "rustc": sh("rustc", "-V"),
+    "checkpoint": {
+        "dir": ckpt,
+        "index_sha256": (sh("shasum", "-a", "256", index) or "").split()[0] or None,
+    },
+    "workloads": {
+        "decode-b1": {"tokens": int(os.environ["META_TOKENS"]), "batch": 1},
+        "decode-b8": {
+            "tokens": int(os.environ["META_BATCH_TOKENS"]),
+            "batch": int(os.environ["META_BATCH"]),
+        },
+        "prefill-2k": {"tokens": int(os.environ["META_PREFILL"])},
+    },
+    "protocol": {
+        "warmup": 1,
+        "reps": int(os.environ["META_REPS"]),
+        "cooldown_s": int(os.environ["META_COOLDOWN"]),
+        "order": "ABBA alternating",
+        "gate": False,
+    },
+    "command": "bench/mlx-versions/run.sh",
+}
+with open(os.environ["META_OUT"], "w") as f:
+    json.dump(meta, f, indent=1, sort_keys=True)
+    f.write("\n")
+PY
+
+python3 bench/mlx-versions/summarize.py "$OUT" \
+  --out "$OUT/report.json" --markdown "$OUT/report.md"
+echo "run dir: $OUT"
+cat "$OUT/report.md"
