@@ -256,6 +256,11 @@ struct ZayaModel::Impl {
       L.r_fc2_b = get(g + "router_mlp.fc2.bias");
       L.r_out_w = get(g + "router_mlp.out_proj.weight");
       L.r_bal = put(take(g + "balancing_biases").to(at::kFloat));
+      if (L.r_out_w.dim() != 2 || L.r_out_w.size(0) != E + 1 || L.r_bal.numel() != E + 1 ||
+          L.r_down_w.dim() != 2 || L.r_down_w.size(1) != d) {
+        fail("layer " + std::to_string(l) + ": the router tensors do not match the config (" +
+             std::to_string(E) + " experts plus the skip class)");
+      }
       L.gate_up = get(p + "mlp.experts.gate_up_proj");
       L.down = get(p + "mlp.experts.down_proj");
       if (L.gate_up.size(0) != E || L.gate_up.size(1) != 2 * I || L.down.size(2) != I) {
@@ -542,6 +547,11 @@ Tensor experts(const MI& m, const ZLayer& L, const Tensor& x, const Route& r, co
   auto skip = r.skip.to(at::kCPU).contiguous();
   const int64_t* ip = idx.data_ptr<int64_t>();
   const bool* sp = skip.data_ptr<bool>();
+  for (int64_t i = 0; i < S; ++i) {
+    if (ip[i] < 0 || ip[i] >= m.E) {
+      fail("the router picked expert " + std::to_string(ip[i]) + " of " + std::to_string(m.E));
+    }
+  }
   if (c.trace != nullptr) {
     for (int64_t i = 0; i < S; ++i) {
       c.trace->push_back(static_cast<int32_t>(ip[i]));
@@ -786,9 +796,14 @@ Status zaya_add_tensor(
     std::vector<int64_t> dims(shape.begin(), shape.end());
     int64_t numel = 1;
     for (int64_t d : dims) {
-      numel *= d;
+      if (d < 0 || __builtin_mul_overflow(numel, d, &numel)) {
+        fail(std::string(name) + ": the shape is negative or too large");
+      }
     }
-    const auto expect = static_cast<size_t>(numel) * c10::elementSize(type);
+    size_t expect = 0;
+    if (__builtin_mul_overflow(static_cast<size_t>(numel), static_cast<size_t>(c10::elementSize(type)), &expect)) {
+      fail(std::string(name) + ": the shape is too large");
+    }
     if (expect != data.size()) {
       fail(std::string(name) + ": " + std::to_string(data.size()) + " bytes for " +
            std::to_string(expect) + " expected");

@@ -389,6 +389,29 @@ impl EngineBackend {
         )
     }
 
+    /// Spawn a ZAYA engine over any backend's graph: `make_graph` returns the
+    /// graph and the checkpoint's end-of-turn ids.
+    #[cfg(feature = "torch")]
+    pub fn spawn_zaya_graph<G, F>(
+        make_graph: F,
+        tokenizer_path: impl Into<PathBuf>,
+        model_id: impl Into<String>,
+    ) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnOnce() -> Result<(G, Vec<u32>), tachyon_core::Error> + Send + 'static,
+    {
+        let tokenizer_path = tokenizer_path.into();
+        Self::spawn(
+            move || {
+                let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(map_core)?;
+                let (graph, eos) = make_graph().map_err(map_core)?;
+                zaya_engine(graph, tokenizer, eos)
+            },
+            vec![model_id.into()],
+        )
+    }
+
     /// Wait (blocking) for the loader to finish. Returns `false` on load
     /// failure or timeout. Intended for CLI startup, not the HTTP runtime.
     pub fn wait_ready(&self, timeout: std::time::Duration) -> bool {
@@ -619,9 +642,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
 }
 
 #[cfg(feature = "mlx")]
-/// A ZAYA engine: ZAYA chat shape, the checkpoint's end-of-turn ids, and the
-/// model card's sampling (temperature 0.6, top-p 0.95) unless
-/// `TACHYON_SAMPLING_DEFAULTS` says otherwise.
+/// A ZAYA engine on the MLX graph: see [`zaya_engine`].
 pub fn load_zaya(
     model_dir: &Path,
     tokenizer_path: &Path,
@@ -630,6 +651,18 @@ pub fn load_zaya(
     let opts = tachyon_engine::zaya::load_options().map_err(map_core)?;
     let graph = tachyon_engine::zaya::ZayaGraph::load(model_dir, &opts).map_err(map_core)?;
     let eos = graph.eos_token_ids().to_vec();
+    zaya_engine(graph, tokenizer, eos)
+}
+
+#[cfg(any(feature = "mlx", feature = "torch"))]
+/// A ZAYA engine: ZAYA chat shape, the checkpoint's end-of-turn ids, and the
+/// model card's sampling (temperature 0.6, top-p 0.95) unless
+/// `TACHYON_SAMPLING_DEFAULTS` says otherwise.
+fn zaya_engine<G: DecodeGraph + Introspect + 'static>(
+    graph: G,
+    tokenizer: Tokenizer,
+    eos: Vec<u32>,
+) -> Result<GraphEngine<G>, BackendError> {
     let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(TemplateFamily::Zaya, eos);
     let defaults = env_json(SAMPLING_DEFAULTS_ENV)?
         .unwrap_or_else(|| json!({"temperature": 0.6, "top_p": 0.95}));

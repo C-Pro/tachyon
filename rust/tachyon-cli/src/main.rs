@@ -475,11 +475,24 @@ fn serve() {
                 model_dir.display()
             );
             let dir = model_dir.clone();
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_torch::TorchGraph::load(&dir, device),
-                tokenizer,
-                vec![model_id.clone()],
-            );
+            let backend = if tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir) {
+                eprintln!("tachyon serve: ZAYA checkpoint (bf16, TACHYON_TORCH_GRAPH=1 captures the decode step)");
+                EngineBackend::spawn_zaya_graph(
+                    move || {
+                        let graph = tachyon_torch::zaya::TorchZayaGraph::load(&dir, device)?;
+                        let eos = graph.eos_token_ids().to_vec();
+                        Ok((graph, eos))
+                    },
+                    tokenizer,
+                    model_id.clone(),
+                )
+            } else {
+                EngineBackend::spawn_graph(
+                    move || tachyon_torch::TorchGraph::load(&dir, device),
+                    tokenizer,
+                    vec![model_id.clone()],
+                )
+            };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
                 std::process::exit(1);
