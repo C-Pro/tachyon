@@ -62,18 +62,40 @@ pub struct Usage {
 
 /// One answer of the model: streams `Status` and `Delta` events to the sink.
 pub trait Model: Send + Sync {
+    /// `thinking`: `off`, `low`, `medium` or `high`, as [`THINKING`] names them.
     fn answer(
         &self,
         id: u64,
         messages: Vec<Value>,
-        thinking: bool,
+        thinking: &str,
         send: Sink,
     ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>>;
     fn stop(&self, id: u64);
     /// Why the agent cannot answer yet, such as no model on the phone.
     fn missing(&self) -> Option<String>;
     fn name(&self) -> String;
+    /// The models it can answer with, as `(id, name)`: the ones on the
+    /// phone. None, and sessions offer no choice of model.
+    fn models(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The id of the model it answers with.
+    fn current(&self) -> String {
+        String::new()
+    }
+    /// Answers with model `id` from the next message on.
+    fn choose(&self, _id: &str) -> Res<()> {
+        Err("There is no other model to choose.".into())
+    }
 }
+
+/// The levels of the composer's Thinking choice; see [`crate::local::Think`].
+const THINKING: [(&str, &str); 4] = [
+    ("off", "Off"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+];
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -85,17 +107,22 @@ impl Model for PhoneModel {
         &self,
         id: u64,
         messages: Vec<Value>,
-        thinking: bool,
+        thinking: &str,
         send: Sink,
     ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
         let local = self.0.clone();
+        let think = crate::local::Think::of(Some(thinking));
+        // An agent's answer is a tool call or a reply: more room than a
+        // chat's when it does not think.
+        let max = if think.on() { think.max_tokens() } else { 2048 };
+        let reasoning = thinking.to_string();
         Box::pin(async move {
             let req = crate::local::LocalChat {
                 id,
                 messages,
                 temperature: None,
-                max_tokens: Some(if thinking { 4096 } else { 2048 }),
-                reasoning: Some(if thinking { "medium" } else { "none" }.into()),
+                max_tokens: Some(max as u32),
+                reasoning: Some(reasoning),
             };
             let run = crate::local::generate(&local, req, move |e| send(e)).await?;
             let (prompt, reused, context) = run.prompt();
@@ -121,6 +148,15 @@ impl Model for PhoneModel {
     }
     fn name(&self) -> String {
         self.0.active().name
+    }
+    fn models(&self) -> Vec<(String, String)> {
+        self.0.downloaded()
+    }
+    fn current(&self) -> String {
+        self.0.active().id
+    }
+    fn choose(&self, id: &str) -> Res<()> {
+        self.0.choose(id)
     }
 }
 
@@ -156,7 +192,8 @@ struct Session {
     named: AtomicU32,
     /// The model answer running, for Stop.
     answering: AtomicU64,
-    thinking: AtomicBool,
+    /// One of [`THINKING`]'s levels.
+    thinking: Mutex<&'static str>,
     system: String,
     history: Mutex<Vec<Value>>,
     tools: Vec<ToolDef>,
@@ -839,15 +876,30 @@ impl Session {
         )
     }
 
-    fn config(&self) -> Value {
-        json!([{
+    /// The choices the composer offers: the model, which every session
+    /// shares, and how long this session's answers think.
+    fn config(&self, model: &dyn Model) -> Value {
+        let mut out = Vec::new();
+        let models = model.models();
+        if !models.is_empty() {
+            out.push(json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": model.current(),
+                "options": models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
+            }));
+        }
+        out.push(json!({
             "id": "thinking",
             "name": "Thinking",
             "category": "thought_level",
             "type": "select",
-            "currentValue": if self.thinking.load(Ordering::SeqCst) { "on" } else { "off" },
-            "options": [ { "value": "off", "name": "Off" }, { "value": "on", "name": "On" } ],
-        }])
+            "currentValue": *self.thinking.lock().unwrap(),
+            "options": THINKING.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
+        }));
+        Value::Array(out)
     }
 
     /// Asks the user about a call; `true` to go ahead.
@@ -1120,7 +1172,7 @@ impl Inner {
             let r = rt.block_on(model.answer(
                 id,
                 vec![json!({ "role": "user", "content": prompt })],
-                false,
+                "off",
                 sink,
             ));
             ss.emit(json!({ "kind": "status", "text": "" }));
@@ -1250,10 +1302,8 @@ impl Inner {
                     _ => {}
                 })
             };
-            let r = self
-                .model
-                .answer(id, messages, s.thinking.load(Ordering::SeqCst), sink)
-                .await;
+            let thinking = *s.thinking.lock().unwrap();
+            let r = self.model.answer(id, messages, thinking, sink).await;
             let (answer, rest) = {
                 let mut g = content.lock().unwrap();
                 let rest = g.1.finish();
@@ -1516,7 +1566,13 @@ impl Agents {
             vars: Mutex::new(Vec::new()),
             named: AtomicU32::new(0),
             answering: AtomicU64::new(0),
-            thinking: AtomicBool::new(false),
+            // The composer's last level, so a new session thinks as the last one did.
+            thinking: Mutex::new(
+                THINKING
+                    .iter()
+                    .find(|(v, _)| Some(*v) == body["thinking"].as_str())
+                    .map_or("off", |(v, _)| v),
+            ),
             history: Mutex::new(Vec::new()),
             tools,
             servers,
@@ -1526,7 +1582,7 @@ impl Agents {
         });
         let info = json!({
             "agent": { "name": name, "version": env!("CARGO_PKG_VERSION") },
-            "session": { "sessionId": format!("phone-{key}"), "configOptions": s.config() },
+            "session": { "sessionId": format!("phone-{key}"), "configOptions": s.config(&*self.0.model) },
         });
         s.emit(json!({ "kind": "opened", "info": info }));
         for (level, text) in notes {
@@ -1596,10 +1652,38 @@ impl Agents {
     fn option(&self, key: u32, option: &str, value: &str) -> Res<Value> {
         let s = self.get(key)?;
         match option {
-            "thinking" => s.thinking.store(value == "on", Ordering::SeqCst),
+            "thinking" => {
+                let (level, _) = THINKING
+                    .iter()
+                    .find(|(v, _)| *v == value)
+                    .ok_or_else(|| format!("Thinking has no level {value}."))?;
+                *s.thinking.lock().unwrap() = level;
+            }
+            "model" => {
+                if s.busy.load(Ordering::SeqCst) {
+                    return Err("Stop the answer first.".into());
+                }
+                self.0.model.choose(value)?;
+                // The phone holds one model: every open session now answers with it.
+                let others: Vec<Arc<Session>> = self
+                    .0
+                    .open
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|o| o.key != key)
+                    .cloned()
+                    .collect();
+                for o in others {
+                    let c = o.config(&*self.0.model);
+                    o.update(
+                        json!({ "sessionUpdate": "config_option_update", "configOptions": c }),
+                    );
+                }
+            }
             o => return Err(format!("The phone agent has no option {o}.")),
         }
-        let c = s.config();
+        let c = s.config(&*self.0.model);
         s.update(json!({ "sessionUpdate": "config_option_update", "configOptions": c }));
         Ok(c)
     }
@@ -1805,7 +1889,7 @@ mod tests {
             &self,
             _id: u64,
             messages: Vec<Value>,
-            _t: bool,
+            _t: &str,
             send: Sink,
         ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
             self.1.lock().unwrap().push(messages);
@@ -1827,6 +1911,150 @@ mod tests {
         fn name(&self) -> String {
             "scripted".into()
         }
+    }
+
+    /// Two models on the phone; records the level each answer thinks at.
+    struct Two(Mutex<String>, Mutex<Vec<String>>);
+
+    impl Model for Two {
+        fn answer(
+            &self,
+            _id: u64,
+            _messages: Vec<Value>,
+            thinking: &str,
+            send: Sink,
+        ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
+            self.1.lock().unwrap().push(thinking.into());
+            Box::pin(async move {
+                send(Event::Delta {
+                    content: "ok".into(),
+                    reasoning: String::new(),
+                });
+                Ok(Usage::default())
+            })
+        }
+        fn stop(&self, _id: u64) {}
+        fn missing(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> String {
+            self.0.lock().unwrap().to_uppercase()
+        }
+        fn models(&self) -> Vec<(String, String)> {
+            vec![("a".into(), "A".into()), ("b".into(), "B".into())]
+        }
+        fn current(&self) -> String {
+            self.0.lock().unwrap().clone()
+        }
+        fn choose(&self, id: &str) -> Res<()> {
+            *self.0.lock().unwrap() = id.into();
+            Ok(())
+        }
+    }
+
+    fn option<'a>(config: &'a Value, id: &str) -> &'a Value {
+        config
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == id)
+            .unwrap()
+    }
+
+    /// The composer picks the phone's model, for every session, and how long
+    /// this session thinks; a new session starts at the level it was given.
+    #[test]
+    fn the_composer_picks_the_model_and_how_long_to_think() {
+        let model = Arc::new(Two(Mutex::new("a".into()), Mutex::new(Vec::new())));
+        let agents = Agents::new(
+            model.clone(),
+            Arc::new(|_, _| Ok(json!({}))),
+            scratch("choices"),
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let open = |body: Value| {
+                let agents = agents.clone();
+                async move { agents.http("POST", "/agent/open", &body).await.unwrap() }
+            };
+            let one = open(json!({ "thinking": "medium" })).await;
+            let two = open(json!({})).await;
+            let c = &one["info"]["session"]["configOptions"];
+            assert_eq!(option(c, "model")["currentValue"], "a");
+            assert_eq!(option(c, "model")["options"].as_array().unwrap().len(), 2);
+            assert_eq!(option(c, "thinking")["currentValue"], "medium");
+            assert_eq!(
+                option(c, "thinking")["options"].as_array().unwrap().len(),
+                4
+            );
+            assert_eq!(
+                option(&two["info"]["session"]["configOptions"], "thinking")["currentValue"],
+                "off"
+            );
+            let (k1, k2) = (one["key"].as_u64().unwrap(), two["key"].as_u64().unwrap());
+
+            let set = |key: u64, option: &str, value: &str| {
+                let agents = agents.clone();
+                let body = json!({ "key": key, "option": option, "value": value });
+                async move { agents.http("POST", "/agent/option", &body).await }
+            };
+            let c = set(k1, "model", "b").await.unwrap();
+            assert_eq!(option(&c, "model")["currentValue"], "b");
+            assert_eq!(model.current(), "b");
+            // The other session hears that the phone's model changed.
+            let r = agents
+                .http(
+                    "GET",
+                    &format!("/agent/events?key={k2}&after=0"),
+                    &json!({}),
+                )
+                .await
+                .unwrap();
+            let last = r["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|e| e["update"]["sessionUpdate"] == "config_option_update")
+                .expect("an update in the other session");
+            assert_eq!(
+                option(&last["update"]["configOptions"], "model")["currentValue"],
+                "b"
+            );
+            assert!(set(k1, "thinking", "huge").await.is_err());
+            set(k2, "thinking", "high").await.unwrap();
+
+            for (key, text) in [(k1, "hi"), (k2, "hey")] {
+                agents
+                    .http(
+                        "POST",
+                        "/agent/prompt",
+                        &json!({ "key": key, "text": text }),
+                    )
+                    .await
+                    .unwrap();
+                let mut after = 0;
+                loop {
+                    let r = agents
+                        .http(
+                            "GET",
+                            &format!("/agent/events?key={key}&after={after}"),
+                            &json!({}),
+                        )
+                        .await
+                        .unwrap();
+                    after = r["next"].as_u64().unwrap();
+                    if kinds(&r).last().is_some_and(|k| k == "turn") {
+                        break;
+                    }
+                }
+            }
+        });
+        assert_eq!(*model.1.lock().unwrap(), vec!["medium", "high"]);
     }
 
     fn kinds(ev: &Value) -> Vec<String> {

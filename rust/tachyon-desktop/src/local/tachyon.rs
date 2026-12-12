@@ -2,6 +2,7 @@
 //! phone's CPU, with the same prompt format, sampling defaults and thinking
 //! split as the llama.cpp path.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -11,7 +12,7 @@ use tachyon_ggml::{Message, Split, chatml};
 use tachyon_model::tokenizer::Tokenizer;
 use tachyon_portable::PortableGraph;
 
-use super::{Local, LocalChat, Model, Portable, Res, Run, TACHYON, text_of};
+use super::{ANSWER_NOW, Local, LocalChat, Model, Portable, Res, Run, TACHYON, Think, text_of};
 use crate::chat::Event;
 
 /// The kernel set for the phone's CPU: int8 dot products where the CPU has
@@ -156,7 +157,8 @@ pub(super) fn answer_tachyon(
     if !messages.iter().any(|m| m.role == "user") {
         return Err("There is no question to answer.".into());
     }
-    let thinking = matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
+    let think = Think::of(req.reasoning.as_deref());
+    let thinking = think.on();
     let ids = p.tokenizer.encode(&chatml(&messages, thinking, true));
     // The cache of the full attention layers grows as the chat fills the
     // context (about 200 MB at 8192 tokens on Qwen3.5 0.8B), so the limit is
@@ -175,7 +177,7 @@ pub(super) fn answer_tachyon(
     let max = req
         .max_tokens
         .filter(|m| *m > 0)
-        .map_or(if thinking { 4096 } else { 1024 }, |m| m as usize)
+        .map_or(think.max_tokens(), |m| m as usize)
         .min(context - ids.len());
     progress.place("CPU, tachyon runtime");
     p.graph.set_cancel(Some(cancel.clone()));
@@ -193,22 +195,33 @@ pub(super) fn answer_tachyon(
     let mut out: Vec<u32> = Vec::new();
     let mut detok = Detok::default();
     let mut split = Split::new(thinking);
-    let mut emit = |text: &str| {
+    let emit = |split: &mut Split, text: &str| {
         let (content, reasoning) = split.push(text);
         if !content.is_empty() || !reasoning.is_empty() {
             send(Event::Delta { content, reasoning });
         }
     };
+    // A thinking that reaches its budget is closed by feeding the model the
+    // closing words in place of its own next tokens.
+    let mut budget = think.budget();
+    let mut forced: VecDeque<u32> = VecDeque::new();
     let t1 = Instant::now();
     let mut steps = 0usize;
     while let Some(l) = logits.take() {
-        let tok = sample(&l, temperature, 20, top_p, &mut rng);
+        let tok = match forced.pop_front() {
+            Some(t) => t,
+            None => sample(&l, temperature, 20, top_p, &mut rng),
+        };
         if p.stops.contains(&tok) {
             break;
         }
         out.push(tok);
         progress.token();
-        emit(&detok.next(&p.tokenizer, &out));
+        emit(&mut split, &detok.next(&p.tokenizer, &out));
+        if budget.is_some_and(|b| split.thinking() && out.len() >= b) {
+            budget = None;
+            forced.extend(p.tokenizer.encode(ANSWER_NOW));
+        }
         if out.len() >= max || stop.load(Ordering::Relaxed) != 0 {
             break;
         }
@@ -221,7 +234,7 @@ pub(super) fn answer_tachyon(
         steps += 1;
     }
     let decode_s = t1.elapsed().as_secs_f64();
-    emit(&detok.finish(&p.tokenizer, &out));
+    emit(&mut split, &detok.finish(&p.tokenizer, &out));
     let (content, reasoning) = split.finish();
     if !content.is_empty() || !reasoning.is_empty() {
         send(Event::Delta { content, reasoning });

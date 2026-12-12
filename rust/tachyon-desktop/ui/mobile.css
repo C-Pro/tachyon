@@ -157,6 +157,15 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 /* The composer is one card: the text, then the model and the send button. */
 .agent-composer { padding: var(--space-2) var(--space-3); background: var(--bg); }
 body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
+/* The session's choices, over the composer: models as a list, levels in a row. */
+.agent-quick { display: grid; gap: var(--space-3); margin-bottom: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised); box-shadow: var(--shadow-pop); max-height: 45dvh; overflow-y: auto; }
+.agent-quick[hidden] { display: none; }
+.quick-group { display: grid; gap: var(--space-2); }
+.quick-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+.quick-group.list .quick-choices { display: grid; }
+.quick-choice { min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); color: var(--ink); font: 500 14px/20px var(--font-sans); text-align: left; }
+.quick-group.list .quick-choice { border-radius: var(--radius-md); }
+.quick-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-wash); color: var(--accent-text); font-weight: 600; }
 .agent-box { display: grid; gap: 4px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); }
 .agent-box:focus-within { border-color: var(--focus); }
 .agent-box textarea { border: 0; background: none; padding: 6px 8px 2px 0; border-radius: 0; resize: none; max-height: 40dvh; outline: none; }

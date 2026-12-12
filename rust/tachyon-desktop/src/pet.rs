@@ -244,7 +244,7 @@ mod tests {
             &self,
             _id: u64,
             _messages: Vec<Value>,
-            _t: bool,
+            _t: &str,
             send: Sink,
         ) -> Pin<Box<dyn Future<Output = Result<Usage, String>> + Send>> {
             let next = self.0.lock().unwrap().remove(0);

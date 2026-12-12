@@ -534,6 +534,35 @@ impl Inner {
             .expect("the default model is known")
     }
 
+    /// Chats and the agent answer with model `id` from the next message on.
+    pub fn choose(&self, id: &str) -> Res<()> {
+        let m = self.find(id)?;
+        if m.id == self.prefs.lock().unwrap().model {
+            return Ok(());
+        }
+        if self.running.lock().unwrap().is_some() {
+            return Err("Stop the answer first.".into());
+        }
+        let prefs = Prefs {
+            model: m.id,
+            ..self.prefs.lock().unwrap().clone()
+        };
+        self.save_prefs(prefs)?;
+        #[cfg(feature = "ondevice")]
+        self.unload();
+        *self.last.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// The models on the phone, as `(id, name)`, in the list's order.
+    pub fn downloaded(&self) -> Vec<(String, String)> {
+        self.models()
+            .into_iter()
+            .filter(|m| self.present(m).is_some())
+            .map(|m| (m.id, m.name))
+            .collect()
+    }
+
     fn save_prefs(&self, prefs: Prefs) -> Res<()> {
         config::write_private(&self.prefs_path, &serde_json::to_vec(&prefs).unwrap())
             .map_err(|e| format!("cannot save the setting: {e}"))?;
@@ -878,19 +907,7 @@ pub async fn phone_local_context(local: State<'_, Local>, context: u32) -> Res<(
 /// Chats run on model `id` from the next message on.
 #[tauri::command]
 pub async fn phone_local_use(local: State<'_, Local>, id: String) -> Res<()> {
-    let m = local.find(&id)?;
-    if local.running.lock().unwrap().is_some() {
-        return Err("Stop the answer first.".into());
-    }
-    let prefs = Prefs {
-        model: m.id,
-        ..local.prefs.lock().unwrap().clone()
-    };
-    local.save_prefs(prefs)?;
-    #[cfg(feature = "ondevice")]
-    local.unload();
-    *local.last.lock().unwrap() = None;
-    Ok(())
+    local.choose(&id)
 }
 
 /// Copies `src` to `tmp` while hashing it, then renames `tmp` to `dst` and
@@ -1312,6 +1329,56 @@ fn text_of(v: &serde_json::Value) -> String {
     }
 }
 
+/// How long a model thinks before it answers, by the level picked on the
+/// chat page or in the agent's composer. Qwen's models only think or don't,
+/// so a level is a budget of reasoning tokens: at `low` or `medium` the
+/// thinking is closed with [`ANSWER_NOW`] once it reaches the budget, and
+/// the model answers from what it has; at `high` it thinks until it is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Think {
+    Off,
+    Upto(usize),
+    Free,
+}
+
+impl Think {
+    /// `none`, empty or unknown is `Off`.
+    pub fn of(level: Option<&str>) -> Self {
+        match level {
+            Some("low") => Self::Upto(512),
+            Some("medium") => Self::Upto(2048),
+            Some("high") => Self::Free,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn on(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn budget(self) -> Option<usize> {
+        match self {
+            Self::Upto(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The tokens an answer may take by default: the reasoning and the
+    /// answer after it.
+    pub fn max_tokens(self) -> usize {
+        match self {
+            Self::Off => 1024,
+            Self::Upto(n) => n + 2048,
+            Self::Free => 8192,
+        }
+    }
+}
+
+/// What ends a thinking that reached its budget: Qwen's own wording for a
+/// cut-short reasoning, then the end of the block.
+#[cfg_attr(not(feature = "ondevice"), allow(dead_code))]
+const ANSWER_NOW: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
+
 /// A Qwen-style ChatML template with `<think>` blocks, which the app renders
 /// itself so a chat's turns extend each other. Other templates, ChatML ones
 /// without thinking included, go through llama.cpp.
@@ -1478,8 +1545,13 @@ fn answer(
         return Err("There is no question to answer.".into());
     }
     let qwen = tachyon_ggml::probe(&path).map_or(true, |p| thinks(&p.chat_template));
-    let thinking = qwen && matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
-    let prompt = if qwen {
+    let think = if qwen {
+        Think::of(req.reasoning.as_deref())
+    } else {
+        Think::Off
+    };
+    let thinking = think.on();
+    let mut prompt = if qwen {
         chatml(&messages, thinking, true)
     } else {
         engine.template(&messages, true)?
@@ -1496,7 +1568,7 @@ fn answer(
     let max = req
         .max_tokens
         .filter(|m| *m > 0)
-        .map_or(if thinking { 4096 } else { 1024 }, |m| m as usize);
+        .map_or(think.max_tokens(), |m| m as usize);
     engine.set_stopper(stop);
     progress.place(match (loaded.backend.as_str(), engine.prefill_device()) {
         ("CPU", Some(_)) => "CPU, GPU for long prompts",
@@ -1506,15 +1578,47 @@ fn answer(
     // model that thinks anyway starts its answer with one, which `Split`
     // finds.
     let mut split = Split::new(thinking);
-    let result = engine.generate(&prompt, max, &sampling, |piece| {
-        progress.token();
-        let (content, reasoning) = split.push(piece);
+    let mut budget = think.budget();
+    let mut stats: Option<tachyon_ggml::Stats> = None;
+    loop {
+        let done = stats.as_ref().map_or(0, |s| s.generated);
+        let mut said = String::new();
+        let mut thought = 0usize;
+        let mut cut = false;
+        let pass = engine.generate(&prompt, max.saturating_sub(done), &sampling, |piece| {
+            progress.token();
+            said.push_str(piece);
+            thought += usize::from(split.thinking());
+            let (content, reasoning) = split.push(piece);
+            if !content.is_empty() || !reasoning.is_empty() {
+                send(Event::Delta { content, reasoning });
+            }
+            cut = budget.is_some_and(|b| split.thinking() && thought >= b);
+            !cut
+        })?;
+        stats = Some(match stats {
+            None => pass,
+            Some(mut s) => {
+                s.generated += pass.generated;
+                s.decode += pass.decode;
+                s.stopped = pass.stopped;
+                s.truncated = pass.truncated;
+                s
+            }
+        });
+        if !cut || stats.as_ref().is_some_and(|s| s.generated >= max) {
+            break;
+        }
+        // The engine keeps what it read and wrote, so the next pass reads
+        // only the closing words.
+        budget = None;
+        let (content, reasoning) = split.push(ANSWER_NOW);
         if !content.is_empty() || !reasoning.is_empty() {
             send(Event::Delta { content, reasoning });
         }
-        true
-    });
-    let stats = result?;
+        prompt = format!("{prompt}{said}{ANSWER_NOW}");
+    }
+    let stats = stats.expect("one pass ran");
     let (content, reasoning) = split.finish();
     if !content.is_empty() || !reasoning.is_empty() {
         send(Event::Delta { content, reasoning });
@@ -1781,6 +1885,21 @@ mod tests {
         assert_eq!(local.present(&m), Some(local.target(&m)));
         assert_eq!(local.have(&m), m.bytes);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Levels are budgets of reasoning; an unknown level does not think.
+    #[test]
+    fn a_thinking_level_is_a_budget() {
+        assert_eq!(Think::of(None), Think::Off);
+        assert_eq!(Think::of(Some("none")), Think::Off);
+        assert_eq!(Think::of(Some("lots")), Think::Off);
+        assert_eq!(Think::of(Some("low")).budget(), Some(512));
+        assert_eq!(Think::of(Some("medium")).budget(), Some(2048));
+        assert_eq!(Think::of(Some("high")).budget(), None);
+        assert!(Think::of(Some("high")).on() && !Think::Off.on());
+        // A budget leaves room for the answer after it.
+        assert!(Think::of(Some("medium")).max_tokens() > 2048);
+        assert!(ANSWER_NOW.trim_end().ends_with("</think>"));
     }
 
     #[test]

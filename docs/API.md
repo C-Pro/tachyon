@@ -308,10 +308,15 @@ each model call it sends a `usage_update` (`used`: tokens the call held,
 `size`: the context), and its `turn` `usage` counts `inputTokens` (prompt
 tokens read, those from the cache left out) and `outputTokens` over the
 turn. Its `run_js` tool calls have kind `execute`. Its
-`open` also takes `mcp` (MCP server lines, `URL [token]`) and `now` (the
-phone's local time, for the system prompt), and `pet: true` opens a session of
+`open` also takes `mcp` (MCP server lines, `URL [token]`), `now` (the
+phone's local time, for the system prompt) and `thinking` (the level the
+session starts at; `off` when left out), and `pet: true` opens a session of
 Tachy, the bubble over other apps, with the screen tools; its entry in
-`sessions` has `pet: true`. See the desktop app's README, "Phone agent" and
+`sessions` has `pet: true`. Its config options are `model` (category `model`:
+the models downloaded on the phone, by id; setting it switches the phone's
+model for every session, which each hear as a `config_option_update`, and
+fails while an answer runs) and `thinking` (category `thought_level`: `off`,
+`low`, `medium` or `high`). See the desktop app's README, "Phone agent" and
 "Tachy".
 
 ## Example

@@ -686,13 +686,26 @@
 
   const optSelects = (s) => (s && !s.st.ended ? s.st.options : []).filter((o) => o.type === "select" && (o.options || []).length > 1);
   const valueName = (o) => ((o.options || []).find((v) => v.value === o.currentValue) || {}).name || o.currentValue || "";
+  const THINKING = [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([value, name]) => ({ value, name }));
+
+  /* Before the first message there is no phone session yet: its choices are
+     the phone's models and the level the session will start with. */
+  function draftOpts() {
+    const st = L.state;
+    if (S.mode !== "local" || !st) return [];
+    return [
+      { id: "model", name: "Model", category: "model", type: "select", currentValue: st.active, options: st.models.filter((m) => m.ready).map((m) => ({ value: m.id, name: m.name })) },
+      { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: S.prefs.agentThinking || "off", options: THINKING },
+    ].filter((o) => o.options.length > 1);
+  }
+  const choices = (s) => (s ? optSelects(s) : draftOpts());
 
   /* The composer's model button: the model, then the thinking level. */
   function pillText(s) {
-    const opts = optSelects(s);
+    const opts = choices(s);
     const model = opts.find((o) => o.category === "model");
     const think = opts.find((o) => o.category === "thought_level");
-    const raw = (s.st.agent && s.st.agent.name) || s.name || "";
+    const raw = s ? (s.st.agent && s.st.agent.name) || s.name || "" : (L.state && L.state.model) || "";
     const name = model ? valueName(model) : (raw.match(/\(([^)]+)\)\s*$/) || [null, raw])[1];
     return [name, think ? `${think.name} ${valueName(think).toLowerCase()}` : ""].filter(Boolean).join(" · ");
   }
@@ -701,11 +714,13 @@
     const s = agentCurrent();
     const phone = S.mode === "local";
     $("#agent-title-text").textContent = s ? s.title : "New session";
+    // A phone session's name ends with its model, which the button shows as it is now.
+    const who = s && ((s.st.agent && s.st.agent.name) || s.name);
     $("#agent-title-sub").textContent = s
-      ? [s.st.ended ? "Ended" : s.st.busy ? "Working" : (s.st.agent && s.st.agent.name) || s.name, phone ? "" : s.cwd].filter(Boolean).join(" · ")
+      ? [s.st.ended ? "Ended" : s.st.busy ? "Working" : phone ? who.replace(/\s*\([^)]*\)\s*$/, "") : who, phone ? "" : s.cwd].filter(Boolean).join(" · ")
       : phone ? "Phone agent" : S.link ? `On ${S.link.name}` : "";
     const pill = $("#agent-model");
-    pill.hidden = !s || !!s.st.ended;
+    pill.hidden = s ? !!s.st.ended : !draftOpts().length;
     if (!pill.hidden) pill.textContent = pillText(s);
     const u = s && s.st.usage;
     const ctx = $("#agent-ctx");
@@ -718,6 +733,7 @@
     }
     $("#agent-composer").classList.toggle("busy", !!(s && s.st.busy && s.key != null));
     if (sheet.open) paintSheet();
+    paintQuick();
     const atEnd = agentLog.scrollTop + agentLog.clientHeight >= agentLog.scrollHeight - 80;
     if (!s) {
       agentLog.innerHTML = emptyHtml();
@@ -763,6 +779,43 @@
       </div>`;
   }
 
+  /* Over the composer, from its model button: each of the session's
+     choices (the phone's models, how long it thinks) as buttons, one tap each. */
+  const quick = $("#agent-quick");
+  function paintQuick() {
+    if (quick.hidden) return;
+    const opts = choices(agentCurrent());
+    if (!opts.length) { quick.hidden = true; return; }
+    // Every event repaints the page: rewriting the same buttons would drop a tap in progress.
+    const html = opts.map((o) => `<div class="quick-group${o.category === "model" ? " list" : ""}" role="group" aria-label="${esc(o.name)}">
+        <span class="label">${esc(o.name)}</span>
+        <div class="quick-choices">${o.options.map((v) => `<button type="button" class="quick-choice" data-opt="${esc(o.id)}" data-val="${esc(v.value)}" aria-pressed="${v.value === o.currentValue}">${esc(v.name)}</button>`).join("")}</div>
+      </div>`).join("");
+    if (html !== quick.dataset.html) { quick.innerHTML = html; quick.dataset.html = html; }
+  }
+  quick.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-opt]");
+    const s = agentCurrent();
+    if (!b || b.getAttribute("aria-pressed") === "true") return;
+    for (const x of quick.querySelectorAll(`[data-opt="${CSS.escape(b.dataset.opt)}"]`)) x.setAttribute("aria-pressed", String(x === b));
+    // Shown before the agent agrees: the next paint draws what it answered.
+    quick.dataset.html = "";
+    choose(s, b.dataset.opt, b.dataset.val);
+  });
+  async function choose(s, opt, value) {
+    if (opt === "thinking" && S.mode === "local") { S.prefs.agentThinking = value; savePrefs(); }
+    if (s) await setOption(s, opt, value);
+    else if (opt === "model") {
+      try { await core.invoke("phone_local_use", { id: value }); } catch (err) { toast(errText(err)); }
+    }
+    if (opt === "model" && S.mode === "local") await localRefresh();
+    agentPaint();
+  }
+  // The path, not the target: a choice repaints the panel and drops the button it was.
+  document.addEventListener("click", (e) => {
+    if (!quick.hidden && !e.composedPath().some((n) => n === quick || n === $("#agent-model"))) quick.hidden = true;
+  });
+
   /* The sheet behind the session title: the sessions, this one's options,
      the phone agent's MCP servers, End. */
   const sheet = $("#agent-sheet");
@@ -797,7 +850,7 @@
       S.prefs.agentCwd = cwd;
       savePrefs();
     }
-    const extra = phone ? { mcp: (S.prefs.agentMcp || "").split("\n").map((l) => l.trim()).filter(Boolean), now: new Date().toString() } : {};
+    const extra = phone ? { mcp: (S.prefs.agentMcp || "").split("\n").map((l) => l.trim()).filter(Boolean), now: new Date().toString(), thinking: S.prefs.agentThinking || "off" } : {};
     const name = (k.agents.find((a) => a.id === agent) || {}).name || agent;
     const s = agentAdd({ name, cwd: cwd || k.cwd || "~", title: "New session" });
     s.st.busy = true;
@@ -871,12 +924,11 @@
     if (s && opt) setOption(s, opt, e.target.value);
   });
   $("#agent-mcp").addEventListener("input", () => { S.prefs.agentMcp = $("#agent-mcp").value.trim(); savePrefs(); });
-  // One choice of two (the phone agent's thinking) flips in place; more open the sheet.
+  // The session's choices open over the composer; with none, the sheet.
   $("#agent-model").addEventListener("click", () => {
-    const s = agentCurrent();
-    const opts = optSelects(s);
-    if (opts.length === 1 && opts[0].options.length === 2) {
-      setOption(s, opts[0].id, opts[0].options.find((v) => v.value !== opts[0].currentValue).value);
+    if (choices(agentCurrent()).length) {
+      quick.hidden = !quick.hidden;
+      paintQuick();
       return;
     }
     $("#agent-mcp").value = S.prefs.agentMcp || "";

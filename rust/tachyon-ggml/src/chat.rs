@@ -158,6 +158,11 @@ impl Split {
         (answer, reasoning)
     }
 
+    /// Inside the `<think>` block: what comes is reasoning.
+    pub fn thinking(&self) -> bool {
+        self.thinking
+    }
+
     /// Whatever is still held at the end.
     pub fn finish(&mut self) -> (String, String) {
         let rest = std::mem::take(&mut self.held);
