@@ -384,6 +384,106 @@ def _fmt_drop(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.2f}pt"
 
 
+def _fmt(value: Any, digits: int = 6) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):.{digits}f}"
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    lines = ["| " + " | ".join(headers) + " |",
+             "|" + "|".join("---" for _ in headers) + "|"]
+    for row in rows:
+        lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
+    return lines
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Markdown view of a report; simulated runs are marked and never a gate."""
+    env = report["env"]
+    cfg = report["config"]
+    lines = ["# tachyon quality report", ""]
+    if report["simulated"]:
+        lines += ["> **SIMULATED** — dry-run fixture, not a model result. "
+                  "`gate` is never true for this report.", ""]
+    elif report["gate"]:
+        lines += ["> **Gate on** — real model, quiet host, MLX limits applied.", ""]
+    else:
+        lines += ["> **Gate off** — the run did not record a real-model gate "
+                  "(model sha256, quiet host and applied limits are required).", ""]
+
+    lines.append(f"- mode: `{report['mode']}`; ok: **{report['ok']}**; "
+                 f"gate: **{report['gate']}**")
+    lines.append(f"- model: `{env.get('model')}`; sha256: `{env.get('model_sha256')}`; "
+                 f"backend: `{env.get('backend')}`")
+    lines.append(f"- MLX: `{env.get('mlx_version')}`; CPU: `{env.get('cpu')}`; "
+                 f"quiet host: {env.get('quiet_host')}; limits applied: "
+                 f"{env.get('limits_applied')} ({env.get('limits_source')})")
+    lines.append(f"- contexts: {', '.join(str(c) for c in cfg['contexts'])}; "
+                 f"seed: {cfg['seed']}; kv_quant: {cfg['kv_quant']}; "
+                 f"quant: {cfg['quant']}")
+    lines.append("")
+
+    lines += ["## KLD", "",
+              "KLD in nats/token against the fp16-KV reference; the threshold "
+              "scales linearly from 64k.", ""]
+    lines += _md_table(
+        ("context", "mean", "threshold", "p95", "max", "n", "ok"),
+        [(f"{row['context_tokens'] // 1024}k", _fmt(row["mean"]),
+          _fmt(row["threshold"]), _fmt(row["p95"]), _fmt(row["max"]),
+          row["n"], row["ok"]) for row in report["kld"]["contexts"]],
+    )
+    lines.append("")
+
+    lines += ["## RULER", "",
+              f"Per-task accuracy; a drop above {cfg['max_drop_points']:g} "
+              "points from the baseline fails the gate.", ""]
+    rows = []
+    for block in report["ruler"]["contexts"]:
+        for task in block["tasks"]:
+            rows.append((f"{block['context_tokens'] // 1024}k", task["task"],
+                         _fmt(task["accuracy"]), _fmt(task.get("baseline")),
+                         _fmt_drop(task.get("drop_points")), task["ok"]))
+    lines += _md_table(("context", "task", "accuracy", "baseline", "drop", "ok"),
+                       rows)
+    lines.append("")
+
+    lines += ["## Tasks", "",
+              f"Score deltas within {cfg['task_max_drop_points']:g} points pass.", ""]
+    lines += _md_table(
+        ("task", "n", "correct", "score", "baseline", "drop", "ok"),
+        [(name, row["n"], row["correct"], _fmt(row["score"]),
+          _fmt(row.get("baseline")), _fmt_drop(row.get("drop_points")), row["ok"])
+         for name, row in report["tasks"].items()],
+    )
+    lines.append("")
+
+    det = report["determinism"]
+    lines += ["## Determinism", "",
+              f"{det['unique']} unique token hash(es) over "
+              f"{len(det['token_hashes'])} checks; stable: **{det['stable']}**.",
+              ""]
+    if det["token_hashes"]:
+        lines.append("```")
+        lines += [str(h) for h in det["token_hashes"]]
+        lines += ["```", ""]
+
+    lines += ["## Assertions", ""]
+    lines += _md_table(("assertion", "ok", "detail"),
+                       [(item["name"], item["ok"], item["detail"])
+                        for item in report["assertions"]])
+    return "\n".join(lines) + "\n"
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=path.name,
+                                     suffix=".tmp", delete=False) as handle:
+        handle.write(text)
+        temp_name = handle.name
+    os.replace(temp_name, path)
+
+
 def evaluator_config(args: argparse.Namespace, contexts: Sequence[int],
                      ruler_tasks: Sequence[str]) -> dict[str, Any]:
     effective_threshold = (
@@ -506,7 +606,12 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
     ]
 
     env = env_block(args, info, limits, simulated)
-    gate = (not simulated) and env["limits_applied"] and env["quiet_host"]
+    # A gate needs a real checkpoint hash, a real backend, applied limits and a
+    # quiet host. The fixture backend and a null sha stay schema evidence only.
+    real_model = bool(env.get("model_sha256")) and env.get("backend") not in (
+        None, "fake", "fixture",
+    )
+    gate = (not simulated) and real_model and env["limits_applied"] and env["quiet_host"]
 
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -716,6 +821,7 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             reply = client.call({
                 "type": "kld", "context_tokens": ctx,
                 "samples": args.kld_samples, "kv_quant": args.kv_quant,
+                "seed": args.seed, "stream": f"kld:{ctx}",
             }, "kld")
             samples = _number_list(reply.get("samples"), f"kld {ctx}")
             data["kld"][str(ctx)] = {"samples": samples}
@@ -724,6 +830,7 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             reply = client.call({
                 "type": "ruler", "context_tokens": ctx,
                 "tasks": list(ruler_tasks), "n": args.ruler_n,
+                "seed": args.seed, "stream": f"ruler:{ctx}",
             }, "ruler")
             scores = reply.get("scores")
             if not isinstance(scores, dict):
@@ -744,6 +851,7 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             reply = client.call({
                 "type": "task", "task": task, "n": args.task_n,
                 "shots": TASK_SHOTS.get(task, 0), "temperature": 0.0,
+                "seed": args.seed, "stream": f"task:{task}",
             }, "task")
             n = int(reply.get("n", args.task_n))
             correct = int(reply.get("correct", 0))
@@ -985,7 +1093,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-mb-per-buffer", type=int, default=2048)
     parser.add_argument("--cap-gb", type=float, default=None)
     parser.add_argument("--runner-timeout-s", type=float, default=3600.0)
+    parser.add_argument("--allow-large-model", action="store_true",
+                        help="opt in to a runner that names qwen4; also needs "
+                             "TACHYON_RUN_QWEN4=1")
     parser.add_argument("--out", help="write JSON here (default stdout)")
+    parser.add_argument("--markdown",
+                        help="write Markdown here (default: <out>.md when --out is set)")
     parser.add_argument("--validate", metavar="PATH",
                         help="validate a report and exit")
     parser.add_argument("--print-schema", action="store_true")
@@ -999,10 +1112,16 @@ def log(message: str, quiet: bool) -> None:
 
 
 def check_safety(args: argparse.Namespace) -> str | None:
+    opt_in = (getattr(args, "allow_large_model", False)
+              and os.environ.get("TACHYON_RUN_QWEN4") == "1")
+    if opt_in:
+        return None
     if os.environ.get("TACHYON_RUN_QWEN4") == "1":
-        return "refusing: TACHYON_RUN_QWEN4=1 (32 GB checkpoint)"
+        return ("refusing: TACHYON_RUN_QWEN4=1 (32 GB checkpoint); pass "
+                "--allow-large-model with the env set to opt in")
     if args.runner_cmd and "qwen4" in args.runner_cmd.lower():
-        return "refusing: runner command names qwen4 (32 GB checkpoint)"
+        return ("refusing: runner command names qwen4 (32 GB checkpoint); pass "
+                "--allow-large-model with TACHYON_RUN_QWEN4=1 to opt in")
     return None
 
 
@@ -1084,15 +1203,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     text = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.out:
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", dir=out.parent, prefix=out.name,
-                                         suffix=".tmp", delete=False) as handle:
-            handle.write(text)
-            temp_name = handle.name
-        os.replace(temp_name, out)
+        write_text_atomic(out, text)
         log(f"wrote {out}", args.quiet)
     else:
         sys.stdout.write(text)
+
+    markdown = Path(args.markdown) if args.markdown else (
+        Path(args.out).with_suffix(".md") if args.out else None)
+    if markdown is not None:
+        write_text_atomic(markdown, render_markdown(report))
+        log(f"wrote {markdown}", args.quiet)
 
     summary = ", ".join(
         f"{row['context_tokens'] // 1024}k KLD={row['mean']:.4f}"

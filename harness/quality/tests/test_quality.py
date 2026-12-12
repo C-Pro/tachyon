@@ -151,6 +151,52 @@ class QualityDryRun(unittest.TestCase):
         self.assertFalse(report["simulated"])
         self.assertTrue(report["ok"])
         self.assertEqual(report["env"]["model"], "/tmp/fake")
+        # A fixture backend cannot produce a real-model gate.
+        self.assertFalse(report["gate"])
+
+    def test_runner_messages_carry_seed_and_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "messages.jsonl"
+            proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        env={"FAKE_RUNNER_LOG": str(log)})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            messages = [json.loads(line) for line in log.read_text().splitlines()]
+            requests = [m for m in messages if m.get("type") in
+                        ("kld", "ruler", "task")]
+            self.assertEqual(len(requests), 8)
+            for message in requests:
+                self.assertEqual(message["seed"], 1234)
+                self.assertTrue(message["stream"].split(":")[0] in
+                                ("kld", "ruler", "task"))
+
+    def test_markdown_is_marked_simulated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            markdown = Path(tmp) / "report.md"
+            proc = _cli("--dry-run", "--out", str(out),
+                        "--markdown", str(markdown))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = markdown.read_text()
+            self.assertIn("SIMULATED", text)
+            self.assertIn("not a model result", text)
+            self.assertIn("gate: **False**", text)
+            self.assertNotIn("Gate on", text)
+            self.assertIn("## KLD", text)
+            self.assertIn("## RULER", text)
+            self.assertIn("## Assertions", text)
+
+    def test_out_derives_markdown_and_render_is_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            proc = _cli("--dry-run", "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            derived = out.with_suffix(".md")
+            self.assertTrue(derived.exists())
+            report = json.loads(out.read_text())
+            first = quality.render_markdown(report)
+            second = quality.render_markdown(report)
+            self.assertEqual(first, second)
+            self.assertEqual(derived.read_text(), first)
 
     def test_print_schema_matches_file(self):
         proc = _cli("--print-schema")
@@ -264,6 +310,17 @@ class QualitySafety(unittest.TestCase):
         proc = _cli("--runner-cmd", "echo qwen4")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("refusing", proc.stderr)
+
+    def test_large_model_opt_in(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER} qwen4"
+        refused = _cli("--runner-cmd", cmd)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--allow-large-model", refused.stderr)
+        opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+                     env={"TACHYON_RUN_QWEN4": "1"})
+        self.assertEqual(opted.returncode, 0, opted.stderr)
+        report = json.loads(opted.stdout)
+        self.assertFalse(report["gate"])
 
     def test_missing_context_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,11 +6,19 @@ weights. Stdout is protocol-only.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
 FIXTURE = json.loads(Path(__file__).with_name("dryrun.json").read_text())
 HASH = 0x9E3779B97F4A7C15
+LOG = os.environ.get("FAKE_RUNNER_LOG")
+
+
+def record(message):
+    if LOG:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps(message) + "\n")
 
 
 def emit(message):
@@ -20,6 +28,7 @@ def emit(message):
 
 for line in sys.stdin:
     message = json.loads(line)
+    record(message)
     kind = message.get("type")
     if kind == "hello":
         emit({"type": "ready", "id": message.get("id"),
