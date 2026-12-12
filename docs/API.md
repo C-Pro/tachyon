@@ -265,6 +265,8 @@ to start. The app must be running.
 - For a server the app did not start, the command refuses unless given
   `--trust-foreign`, as opening an agent asks first.
 - Without `--json` the command prints each agent as a shell command line.
+- Per-agent setup and snippets for Claude Code, Codex, OpenCode, omp, Aider
+  and editors: [Coding agents](CODING-AGENTS.md).
 
 ## Example
 

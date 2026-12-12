@@ -228,6 +228,7 @@ docs/                user and contributor docs, ADRs
 | `docs/CONFIG.md` | flags and environment variables |
 | `docs/API.md` | endpoints and request fields |
 | `docs/MCP.md` | MCP tools, limits, intervention vectors |
+| `docs/CODING-AGENTS.md` | coding agents as clients: Claude Code, Codex, OpenCode, omp, Aider, editors; endpoints, snippets, verification |
 | `docs/ARCHITECTURE.md` | request path, threading, prefix reuse, memory, crates |
 | `docs/ABLATION.md` | directional ablation sidecar: training and serving |
 | `docs/BACKENDS.md` | backends, build matrix, adding an accelerator |

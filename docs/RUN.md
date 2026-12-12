@@ -109,6 +109,8 @@ is paid for once. Snapshots also persist on disk across restarts
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:9000/v1`,
 any API key, and model `qwen4-35b`. Anthropic Messages clients use base URL
 `http://127.0.0.1:9000`. Endpoints and request fields: `docs/API.md`.
+Agent-by-agent setup for Claude Code, Codex, OpenCode, omp, Aider and
+editors, with snippets and checks: [Coding agents](CODING-AGENTS.md).
 
 ```bash
 curl -s http://127.0.0.1:9000/v1/models
