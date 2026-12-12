@@ -37,15 +37,15 @@ per SSE chunk, not per token: an engine that sends several tokens per chunk
 same decode speed, so ITL is only comparable between servers that stream one
 token per chunk. The table reports chunks per completion token to make that
 visible. Numbers are one run on one host. This script ran no baseline: to
-compare engines (mlx-lm, llama.cpp, ...) point the same command at each
-OpenAI-compatible server in turn with the same model, prompt and
-`--sweep-tokens`; engines cannot be interleaved in one process.
+compare engines (mlx-lm, llama.cpp, ...) use `sweep_arms.py`, which starts
+each engine in turn, runs one round per start and rotates the order (see
+bench/competitors/README.md); engines cannot be interleaved in one process.
 
 usage: http_bench.py --base-url http://127.0.0.1:9000/v1 --model qwen4-35b \
          --label tachyon --out DIR \
          [--arms decode,decode_sampled,decode_code,ttft,agent,concurrent,long,sweep] \
          [--concurrency 1,2,4,8] [--sweep-reps 5] [--sweep-tokens 256] \
-         [--server-pid PID]
+         [--server-pid PID] [--nonce-seed TEXT]
 """
 
 import argparse
@@ -331,8 +331,16 @@ class Client:
         return result
 
 
-def nonce():
-    return f"Session {uuid.uuid4().hex[:12]}."
+def nonce(seed=None, *parts):
+    """A unique conversation marker; with `seed` it is a function of `parts`.
+
+    A seeded nonce lets several servers receive byte-identical prompts for the
+    same (round, concurrency, request) slot; sweep_arms.py relies on it.
+    """
+    if seed is None:
+        return f"Session {uuid.uuid4().hex[:12]}."
+    key = ":".join([str(seed)] + [str(p) for p in parts])
+    return f"Session {hashlib.sha256(key.encode()).hexdigest()[:12]}."
 
 
 def arm_decode(c, greedy, reps, task=ESSAY):
@@ -379,7 +387,7 @@ def arm_concurrent(c, n, reps):
     for rep in range(reps):
         res = [None] * n
         def go(k):
-            res[k] = c.chat([{"role": "system", "content": nonce()},
+            res[k] = c.chat([{"role": "system", "content": nonce(seed, rnd, level, k)},
                              {"role": "user", "content": ESSAY}], 256)
         t0 = time.perf_counter()
         ts = [threading.Thread(target=go, args=(k,)) for k in range(n)]
@@ -419,7 +427,7 @@ def request_digest(r):
                                   "decode_tok_s", "itl_s", "finish", "text_sha")}
 
 
-def arm_sweep(c, levels, reps, tokens, rss=None):
+def arm_sweep(c, levels, reps, tokens, rss=None, seed=None):
     """One prompt and token budget at each concurrency; rounds interleaved."""
     rows = []
 
@@ -427,7 +435,7 @@ def arm_sweep(c, levels, reps, tokens, rss=None):
         res = [None] * level
 
         def go(k):
-            res[k] = c.chat([{"role": "system", "content": nonce()},
+            res[k] = c.chat([{"role": "system", "content": nonce(seed, rnd, level, k)},
                              {"role": "user", "content": ESSAY}], tokens, itl=True)
 
         s0 = swapouts()
@@ -580,6 +588,9 @@ def main():
     ap.add_argument("--concurrency", default="1,2,4,8")
     ap.add_argument("--sweep-reps", type=int, default=5)
     ap.add_argument("--sweep-tokens", type=int, default=256)
+    ap.add_argument("--nonce-seed", default=None,
+                    help="derive the sweep's conversation nonces from this text, so two "
+                         "servers get identical prompts (default: random per request)")
     a = ap.parse_args()
 
     levels = []
@@ -623,7 +634,7 @@ def main():
         "agent": lambda: arm_agent(c, 21600, a.reps),
         "concurrent": lambda: arm_concurrent(c, 4, 2),
         "long": lambda: arm_ttft(c, [57600], 1),
-        "sweep": lambda: arm_sweep(c, levels, a.sweep_reps, a.sweep_tokens, rss),
+        "sweep": lambda: arm_sweep(c, levels, a.sweep_reps, a.sweep_tokens, rss, a.nonce_seed),
     }
     code = 0
     try:
