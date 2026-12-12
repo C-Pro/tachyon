@@ -1176,8 +1176,13 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
                     _ => false,
                 };
             let architectures = catalog::architectures(&path);
+            // A partial download may not have its config.json yet; an unknown
+            // architecture is not an unsupported one.
             let supported = match e.kind {
-                Kind::Checkpoint => catalog::family(&architectures, supported_families).is_some(),
+                Kind::Checkpoint => {
+                    (architectures.is_empty() && status != Status::Ready)
+                        || catalog::family(&architectures, supported_families).is_some()
+                }
                 _ => true,
             };
             let found = if status == Status::Ready {
@@ -1375,19 +1380,7 @@ pub async fn model_add(state: State<'_, App>, repo: String, kind: String) -> Res
     }
     let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
     let conf = hub.config(&repo, "main").await?;
-    let families = catalog::supported(&cfg.profile());
-    let architectures: Vec<String> = catalog::architecture::names(&conf)
-        .map(String::from)
-        .collect();
-    let supported = catalog::family(&architectures, families).is_some();
-    if kind == "checkpoint" && !supported {
-        catalog::architecture::require(&conf, families)?;
-    }
-    let kind = match kind.as_str() {
-        "auto" if supported => Kind::Checkpoint,
-        "auto" => Kind::Other,
-        k => Kind::parse(k),
-    };
+    let (kind, architectures, supported) = catalog::classify(&conf, &kind)?;
     let kind_name = serde_json::to_value(kind)
         .unwrap()
         .as_str()
