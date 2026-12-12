@@ -908,7 +908,8 @@ mod tests {
                     _ => {}
                 }
             }
-            for (batch, id) in [(3, None), (1, Some(ty.id())), (2, Some(ty.id()))] {
+            for batch in [3, 1, 2, 4, 5, 6, 7, 8, 9] {
+                let id = (batch != 3).then_some(ty.id());
                 let x: Vec<_> = (0..batch * cols)
                     .map(|i| ((i % 37) as f32 - 18.) / 37.)
                     .collect();

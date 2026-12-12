@@ -50,7 +50,7 @@ struct Runtime {
     VkQueue queue = VK_NULL_HANDLE;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipelines[35]{};
+    VkPipeline pipelines[95]{};
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet sets[4]{};
     VkCommandPool command_pool = VK_NULL_HANDLE;
@@ -334,7 +334,8 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     pi.layout = r.pipeline_layout;
     VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
     VkResult result = VK_SUCCESS;
-    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u, 31u, 32u, 33u, 34u}) {
+    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u, 31u, 32u, 33u, 34u,
+                          64u, 65u, 72u, 76u, 77u, 78u, 84u, 87u, 94u}) {
         VkSpecializationInfo info{1, &entry, sizeof(type), &type};
         pi.stage.pSpecializationInfo = &info;
         result = vkCreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pi, nullptr, &r.pipelines[type]);
@@ -509,7 +510,7 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
                          size_t cap) {
     try {
         auto *r = static_cast<Runtime *>(ctx);
-        if (!r || r->poisoned || ty >= std::size(r->pipelines) || !r->pipelines[ty] || !jobs || !count ||
+        if (!r || r->poisoned || ty > 30 || !r->pipelines[ty] || !jobs || !count ||
             count > 28 || !bytes || !cols || !rows || !batch ||
             bytes > (std::numeric_limits<uint32_t>::max() - 3) / count ||
             (count > 1 && (cache_id || count != batch)) ||
@@ -562,7 +563,11 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
             std::memcpy(static_cast<char *>(r->buffers[1].mapped) + i * input_bytes, jobs[i].x, input_bytes);
         if (!begin_commands(r, error, cap))
             return 1;
-        record(r, r->sets[0], *weight_buffer, r->buffers[1], r->buffers[2], ty, constants, rows, batch);
+        const bool tile = count == 1 && batch > 1;
+        if (tile)
+            constants.offsets[1] = batch;
+        record(r, r->sets[0], *weight_buffer, r->buffers[1], r->buffers[2], tile ? ty + 64 : ty,
+               constants, rows, tile ? (batch + 3) / 4 : batch);
         if (!submit_commands(r, error, cap))
             return 1;
         const size_t output_bytes = sizes[2] / count;

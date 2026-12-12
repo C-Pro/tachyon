@@ -10,8 +10,19 @@ layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; }
 layout(set = 0, binding = 1, std430) readonly buffer Input { float x[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Params { uint cols; uint rows; uint indexed_rows; uint offsets[28]; } p;
-layout(constant_id = 0) const uint weight_type = 0;
-shared float partial[64];
+layout(constant_id = 0) const uint pipeline_id = 0;
+const uint weight_type = pipeline_id & 63;
+const bool prompt = pipeline_id >= 64;
+shared vec4 partial[64];
+
+// A prompt tile reuses each decoded weight across four input rows. Replicate
+// the last valid input for the tail, then store only the requested outputs.
+vec4 inputs(uint at) {
+    if (!prompt) return vec4(x[at], 0.0, 0.0, 0.0);
+    uint left = p.offsets[1] - 4 * gl_WorkGroupID.y - 1;
+    return vec4(x[at], x[at + min(1u, left) * p.cols],
+                x[at + min(2u, left) * p.cols], x[at + min(3u, left) * p.cols]);
+}
 
 // Packed signed bytes keep the nonlinear table in registers.
 float iq4(uint index) {
@@ -156,7 +167,8 @@ void main() {
         return;
     }
     uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
-    float sum = 0.0;
+    vec4 sum = vec4(0.0);
+    if (prompt) batch *= 4;
     uint base = p.indexed_rows == 2 ? 0 : batch * p.cols;
     if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {
         uint stride = weight_type == 23 ? 136 : weight_type == 12 ? 144 : weight_type == 13 ? 176 : 210;
@@ -166,33 +178,33 @@ void main() {
         for (; col + 256 < p.cols; col += 512, b += 2 * stride) {
             vec4 v = block_values(b, lane);
             vec4 w = block_values(b + stride, lane);
-            sum += v.x * x[base + col];
-            sum += v.y * x[base + col + 64];
-            sum += v.z * x[base + col + 128];
-            sum += v.w * x[base + col + 192];
-            sum += w.x * x[base + col + 256];
-            sum += w.y * x[base + col + 320];
-            sum += w.z * x[base + col + 384];
-            sum += w.w * x[base + col + 448];
+            sum += v.x * inputs(base + col);
+            sum += v.y * inputs(base + col + 64);
+            sum += v.z * inputs(base + col + 128);
+            sum += v.w * inputs(base + col + 192);
+            sum += w.x * inputs(base + col + 256);
+            sum += w.y * inputs(base + col + 320);
+            sum += w.z * inputs(base + col + 384);
+            sum += w.w * inputs(base + col + 448);
         }
         if (col < p.cols) {
             vec4 v = block_values(b, lane);
-            sum += v.x * x[base + col];
-            sum += v.y * x[base + col + 64];
-            sum += v.z * x[base + col + 128];
-            sum += v.w * x[base + col + 192];
+            sum += v.x * inputs(base + col);
+            sum += v.y * inputs(base + col + 64);
+            sum += v.z * inputs(base + col + 128);
+            sum += v.w * inputs(base + col + 192);
         }
     } else {
         uint col = lane;
         // Unroll full groups while retaining the original accumulation order.
         for (; col + 192 < p.cols; col += 256) {
-            sum += value_at(row, col, offset) * x[base + col];
-            sum += value_at(row, col + 64, offset) * x[base + col + 64];
-            sum += value_at(row, col + 128, offset) * x[base + col + 128];
-            sum += value_at(row, col + 192, offset) * x[base + col + 192];
+            sum += value_at(row, col, offset) * inputs(base + col);
+            sum += value_at(row, col + 64, offset) * inputs(base + col + 64);
+            sum += value_at(row, col + 128, offset) * inputs(base + col + 128);
+            sum += value_at(row, col + 192, offset) * inputs(base + col + 192);
         }
         for (; col < p.cols; col += 64)
-            sum += value_at(row, col, offset) * x[base + col];
+            sum += value_at(row, col, offset) * inputs(base + col);
     }
 #ifdef MATVEC_SHUFFLE
     if (gl_SubgroupSize == 32) {
@@ -201,10 +213,9 @@ void main() {
         if (lane < 32) sum += partial[lane + 32];
     }
     for (uint stride = gl_SubgroupSize / 2; stride > 0; stride >>= 1) {
-        float other = subgroupShuffleXor(sum, stride);
+        vec4 other = subgroupShuffleXor(sum, stride);
         sum += other;
     }
-    if (lane == 0) y[batch * p.rows + row] = sum;
 #else
     partial[lane] = sum;
     barrier();
@@ -212,6 +223,13 @@ void main() {
         if (lane < stride) partial[lane] += partial[lane + stride];
         barrier();
     }
-    if (lane == 0) y[batch * p.rows + row] = partial[0];
+    sum = partial[0];
 #endif
+    if (lane == 0) {
+        y[batch * p.rows + row] = sum.x;
+        if (prompt) {
+            for (uint i = 1; i < 4 && batch + i < p.offsets[1]; ++i)
+                y[(batch + i) * p.rows + row] = sum[i];
+        }
+    }
 }
