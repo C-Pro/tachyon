@@ -1237,6 +1237,11 @@ fn model_identity_rev(
             c.update(b"\0");
         }
     }
+    // `TACHYON_PREFIX_LIVE` lets a prefill go on from a reply's decode rows, so
+    // its snapshots differ from a cold prefill's; mixed in only when on, as above.
+    if std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1") {
+        c.update(b"prefix-live\0");
+    }
     // A snapshot holds the bits one MLX release and our kernels produced on
     // one GPU; another release (0.32.4 -> 0.32.5 changed bits), another GPU
     // or a change to the model, kernel or bridge sources may not reproduce

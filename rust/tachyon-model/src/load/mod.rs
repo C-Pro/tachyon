@@ -11,11 +11,13 @@
 //! and pickle containers are refused before a header is trusted.
 
 pub mod aligned;
+mod identity;
 mod safetensors;
 mod sanitize;
 #[cfg(test)]
 mod tests;
 
+pub use identity::{checkpoint_id, store_id};
 pub use safetensors::{Shard, Store, TensorInfo, load_dir, load_file};
 pub use sanitize::{Fold, SanitizeOptions, Segment, TensorView, WeightMap, sanitize};
 

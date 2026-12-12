@@ -55,10 +55,26 @@ body:
       description: Checkpoint and quantization.
       placeholder: Qwen4-35B-A3B, 4-bit MLX
   - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor output
+      description: Output of `tachyon-cli doctor` (or `tachyon-cli doctor --json`). It checks the OS, chip, memory, swap, disk, CPU features, MLX and Metal, and gives a fix for each problem.
+      render: text
+  - type: textarea
     id: logs
     attributes:
       label: Logs
-      description: Server output around the failure. Remove anything private from prompts.
+      description: Server output around the failure. The desktop app's Log page has Copy diagnostics, which includes the last 200 lines. Remove anything private from prompts.
+      render: text
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        Desktop app: open the Log page and press Copy diagnostics. It copies
+        the app and engine versions, the OS and chip, the backend, the active
+        profile with its tokens masked, and the last 200 log lines. Paste it
+        here after reading it for private paths.
       render: text
   - type: checkboxes
     id: checks

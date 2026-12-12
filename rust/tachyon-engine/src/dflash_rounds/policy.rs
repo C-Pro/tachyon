@@ -299,6 +299,14 @@ impl RoundPolicy {
         }
     }
 
+    /// Whether the next [`Self::begin`] plans a plain step whatever its
+    /// token: the guard still calibrates or holds.
+    pub fn plain_next(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|g| g.calibrate_left > 0 || g.hold_left > 0)
+    }
+
     /// Plan the round that starts with `next` (the token the caller passed).
     pub fn begin(&mut self, next: u32) -> Plan {
         if self.proposer.is_some() {
