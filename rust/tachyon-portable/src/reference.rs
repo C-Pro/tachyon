@@ -608,14 +608,38 @@ pub fn route(bank: &ExpertBank, x: &[f32], rows: usize) -> Vec<Vec<(usize, f32)>
     let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
     let mut order: Vec<usize> = (0..ne).collect();
     for (r, logits) in logits.chunks_exact(ne).enumerate() {
-        order.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
-        let max = logits[order[0]];
-        let sum: f32 = order[..top].iter().map(|&e| (logits[e] - max).exp()).sum();
-        for &e in &order[..top] {
+        let selected = top_experts(logits, &mut order, top);
+        let max = logits[selected[0]];
+        let sum: f32 = selected.iter().map(|&e| (logits[e] - max).exp()).sum();
+        for &e in selected {
             groups[e].push((r, (logits[e] - max).exp() / sum));
         }
     }
     groups
+}
+
+fn top_experts<'a>(logits: &[f32], order: &'a mut [usize], top: usize) -> &'a [usize] {
+    let rank = |&i: &usize, &j: &usize| logits[j].total_cmp(&logits[i]).then(i.cmp(&j));
+    if top < order.len() {
+        order.select_nth_unstable_by(top, rank);
+    }
+    order[..top].sort_unstable_by(rank);
+    &order[..top]
+}
+
+#[test]
+fn partial_router_ranking_matches_full_sort_across_rows_and_ties() {
+    let mut order: Vec<_> = (0..256).collect();
+    for top in [1, 8, 14, 255, 256] {
+        for row in 0..8 {
+            let logits: Vec<_> = (0..256)
+                .map(|i| ((i * row * 17) % 37) as f32 - 3.)
+                .collect();
+            let mut expected = order.clone();
+            expected.sort_by(|&i, &j| logits[j].total_cmp(&logits[i]).then(i.cmp(&j)));
+            assert_eq!(top_experts(&logits, &mut order, top), &expected[..top]);
+        }
+    }
 }
 
 /// [`moe`] over a routing from [`route`].
