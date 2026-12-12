@@ -31,6 +31,34 @@ pub(crate) mod bridge {
         tokens: Vec<u32>,
         /// The head's drafts for the next pass; empty without an MTP head.
         drafts: Vec<u32>,
+        /// With a DFlash draft: its top-k candidate ids per proposal slot
+        /// (`slots * top_k`) and the transition scores `[slots][top_k][top_k]`
+        /// of the next block; empty otherwise.
+        cands: Vec<u32>,
+        scores: Vec<f32>,
+    }
+
+    /// A DFlash 2 block draft's shape (`tachyon_model::qwen4::dflash_plan`).
+    struct DflashCfg {
+        layers: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        eps: f32,
+        rope_theta: f32,
+        /// Rows a block drafts, the anchor included.
+        block: usize,
+        /// Sliding window of the draft's attention.
+        window: usize,
+        causal: bool,
+        conv_taps: usize,
+        conv_group: usize,
+        selector_rank: usize,
+        top_k: usize,
+        mask_token: u32,
+        /// Target layers whose mixer input the draft's context reads.
+        capture: Vec<usize>,
     }
 
     /// The text config the forward pass needs, flattened.
@@ -94,6 +122,10 @@ pub(crate) mod bridge {
             data: &[u8],
         ) -> Status;
 
+        /// Declares the DFlash draft whose tensors (`dflash.*`) were registered;
+        /// call before [`model_finalize`].
+        fn model_set_dflash(model: Pin<&mut Model>, cfg: &DflashCfg) -> Status;
+
         /// Builds the device weights from the registered tensors.
         fn model_finalize(model: Pin<&mut Model>) -> Status;
         fn model_device(model: &Model) -> String;
@@ -136,6 +168,18 @@ pub(crate) mod bridge {
             state: Pin<&mut State>,
             cur: u32,
             drafts: &[u32],
+            out: &mut SpecOut,
+        ) -> Status;
+
+        /// Test hook: the draft's block for `anchor` over the given context rows
+        /// (`rows` x taps x hidden, f32 values of bf16) as positions 0 ..
+        /// `rows`; fills `out.cands` and `out.scores`. Resets the state.
+        fn draft_probe(
+            model: &Model,
+            state: Pin<&mut State>,
+            aux: &[f32],
+            rows: u32,
+            anchor: u32,
             out: &mut SpecOut,
         ) -> Status;
 

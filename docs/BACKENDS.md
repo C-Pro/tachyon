@@ -232,8 +232,35 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   runs different kernels from the one-row step, so greedy tokens are the
   model's own choices up to the same rounding noise as the graph decode, not
   bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. With
-  `TACHYON_TORCH_TK=1` they are the plain greedy tokens. Fewer than
-  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
+  `TACHYON_TORCH_TK=1` they are the plain greedy tokens. A verify pass (at
+  most 8 rows) always runs the deltanet on its recurrence, so the state after
+  every row is there to rewind to.
+- `TACHYON_TORCH_DFLASH=<dir>` loads a DFlash 2 block draft (a checkpoint
+  directory with `config.json` and `model.safetensors`, e.g.
+  `RadixArk/Qwen4-35B-A3B-Dflash2`; bf16, about 0.8 GB on the device) in place
+  of the MTP head. The draft proposes a whole block (8 rows: the anchor and 7
+  proposals) in one forward from the target's hidden states, so every verify
+  pass takes 8 rows and greedy decode runs it by default
+  (`TACHYON_TORCH_SPEC=0` turns it off, `n` makes it verify only the first `n`
+  of the 7 proposals). The target records the mixer input of
+  the draft's tapped layers inside the verify pass, the draft's context (a
+  sliding window of 2048 positions, kept as a ring a block wider than the
+  window) is appended and the next block proposed in the same captured graph,
+  and the pass returns the block's candidates and transition scores to the
+  host, which walks the greedy path as on MLX. The 8-row pass
+  reads the routed experts of every row, so it pays off with
+  `TACHYON_TORCH_GRAPH=1`. The same rounding-level difference from plain
+  decode as the MTP head applies; opt-in like it. The draft's maths follow the
+  MLX implementation (`TACHYON_DFLASH`); `tests/dflash_parity.rs` checks both
+  agree on the same context rows.
+  On an RTX 5090 (graph on, greedy chat, 160 tokens) a round costs about
+  `14.2 + 1.8 * K` ms for K verified proposals (a plain step is 12 ms; the
+  per-row part is the expert gather of `moe_rows`), so the whole block (K=7)
+  is slower than a short one: `TACHYON_TORCH_SPEC=3` is the best setting
+  measured, 132 tok/s against 83.5 plain (1.59x; 1.80x of plain with
+  `TACHYON_TORCH_FUSED_NORM=1`, 151 tok/s), K=7 gives 1.23x. The prefill cost
+  of the draft is 10..40 ms per request. `TACHYON_TORCH_TK=1` refuses a
+  draft: its fused verify pass drafts with the MTP head only.
 
 ## Adding an accelerator
 
