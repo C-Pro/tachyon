@@ -143,6 +143,22 @@ pub trait Engine: 'static {
         Admission::Alone(request, sink)
     }
 
+    /// [`Self::run`] for a request served alone. The engine may move it into
+    /// its held requests mid-generation, taking `sink`; a sink left in place
+    /// is the caller's to fail with the returned error.
+    fn run_alone(
+        &mut self,
+        request: EngineRequest,
+        sink: &mut Option<Sink>,
+    ) -> Result<(), BackendError> {
+        let s = sink.as_mut().expect("run_alone needs the request's sink");
+        self.run(request, &mut |delta| s.emit(delta))
+    }
+
+    /// `pending`: the worker's count of generations not started yet, read by
+    /// engines that serve a request alone only while nobody waits.
+    fn watch_queue(&mut self, _pending: Arc<AtomicUsize>) {}
+
     /// One decode step of every held request; finished ones leave.
     fn step(&mut self) {}
 
@@ -331,7 +347,8 @@ impl EngineBackend {
                         )))
                     });
                 let mut engine = match loaded {
-                    Ok(engine) => {
+                    Ok(mut engine) => {
+                        engine.watch_queue(Arc::clone(&thread_pending));
                         thread_status.store(STATUS_READY, Ordering::SeqCst);
                         engine
                     }
@@ -643,15 +660,24 @@ fn serve_commands<E: Engine>(
                         }
                     };
                     pending.fetch_sub(1, Ordering::SeqCst);
-                    let (request, mut sink) = alone;
+                    let (request, sink) = alone;
+                    let mut slot = Some(sink);
                     let ran = guarded(status, "generation", || {
-                        engine.run(request, &mut |delta| sink.emit(delta))
+                        engine.run_alone(request, &mut slot)
                     });
+                    // A request the engine took into its held ones is failed
+                    // by `abandon`, not here.
                     match ran {
                         Ok(Ok(())) => {}
-                        Ok(Err(err)) => sink.fail(err),
+                        Ok(Err(err)) => {
+                            if let Some(mut sink) = slot {
+                                sink.fail(err);
+                            }
+                        }
                         Err(err) => {
-                            sink.fail(err.clone());
+                            if let Some(mut sink) = slot {
+                                sink.fail(err.clone());
+                            }
                             return Err((err, queue));
                         }
                     }
@@ -890,6 +916,8 @@ pub struct GraphEngine<G> {
     /// The prompt of the request at the head of the queue that waits for
     /// room in the batch, by request id: rendered once, not every step.
     waiting: Option<(String, Prepared)>,
+    /// The worker's count of generations not started yet ([`Engine::watch_queue`]).
+    queued: Option<Arc<AtomicUsize>>,
 }
 
 /// Model-id suffix that selects the abliterated mode of the same weights.
@@ -1033,6 +1061,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             batch: BatchConfig::from_env(),
             held: Vec::new(),
             waiting: None,
+            queued: None,
         }
     }
 
@@ -1208,8 +1237,28 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         req: GenerateRequest,
         emit: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(), BackendError> {
+        self.generate_alone(req, emit, false).map(|_| ())
+    }
+
+    /// Generations queued behind the one running ([`Engine::watch_queue`]).
+    fn queued(&self) -> usize {
+        self.queued.as_ref().map_or(0, |p| p.load(Ordering::SeqCst))
+    }
+
+    /// [`Self::generate`]. With `may_yield`, a drafting request that could
+    /// batch parks as soon as another generation waits, after the step in
+    /// hand, and comes back to be held: drafting serves one request, a batch
+    /// serves them all.
+    fn generate_alone(
+        &mut self,
+        req: GenerateRequest,
+        emit: &mut dyn FnMut(Delta) -> bool,
+        may_yield: bool,
+    ) -> Result<Option<Live>, BackendError> {
+        let may_yield =
+            may_yield && self.batch.is_some() && self.graph.drafts() && self.batchable(&req);
         let Some(mut live) = self.begin(req, emit, None)? else {
-            return Ok(());
+            return Ok(None);
         };
         while let Next::Feed {
             token,
@@ -1248,8 +1297,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             let step_t = graph_t0.elapsed();
             live.graph_time += step_t;
             self.nice_step(step_t);
+            if may_yield && self.queued() > 0 {
+                live.parked = Some(self.graph.park().map_err(map_core)?);
+                return Ok(Some(live));
+            }
         }
-        self.finish(live, emit)
+        self.finish(live, emit)?;
+        Ok(None)
     }
 
     /// Nice mode after one decode step of `elapsed`: shed memory when due,
@@ -2101,11 +2155,44 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
             .map_err(BackendError::Internal)
     }
 
+    fn run_alone(
+        &mut self,
+        request: EngineRequest,
+        slot: &mut Option<Sink>,
+    ) -> Result<(), BackendError> {
+        let mut sink = slot.take().expect("run_alone needs the request's sink");
+        let ran = self.generate_alone(request, &mut |delta| sink.emit(delta), true);
+        match ran {
+            Ok(Some(live)) => {
+                self.held.push(Held { live, sink });
+                Ok(())
+            }
+            Ok(None) => {
+                *slot = Some(sink);
+                Ok(())
+            }
+            Err(err) => {
+                *slot = Some(sink);
+                Err(err)
+            }
+        }
+    }
+
+    fn watch_queue(&mut self, pending: Arc<AtomicUsize>) {
+        self.queued = Some(pending);
+    }
+
     fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
         let Some(cfg) = self.batch else {
             return Admission::Alone(request, sink);
         };
         if !self.batchable(&request) {
+            return Admission::Alone(request, sink);
+        }
+        // A drafting graph serves a lone request alone, with its rounds; the
+        // request joins a batch only beside held requests or others queued
+        // (`queued` still counts this one).
+        if self.graph.drafts() && self.held.is_empty() && self.queued() <= 1 {
             return Admission::Alone(request, sink);
         }
         if self.held.len() >= cfg.max {
