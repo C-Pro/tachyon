@@ -267,7 +267,9 @@ class MainTest(unittest.TestCase):
         self.assertFalse(report["summary"]["valid"])
 
     def test_swap_outs_past_the_limit_mark_the_run_invalid(self):
-        self.swapouts = iter([0, 20000])  # pages; 20000 * page size > 256 MiB
+        # One page past 256 MiB at this host's page size (16 KiB on Apple
+        # silicon, 4 KiB on most Linux runners).
+        self.swapouts = iter([0, eb.SWAP_LIMIT_BYTES // os.sysconf("SC_PAGE_SIZE") + 1])
         code, report = self.run_main("--reps", "2")
         self.assertEqual(code, 3)
         self.assertFalse(report["validation"]["quiet_host"])
