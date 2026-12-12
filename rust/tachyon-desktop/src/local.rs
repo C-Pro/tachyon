@@ -1,15 +1,18 @@
 //! The phone's own models: a short list of GGUF files that run well on a
-//! phone, plus any GGUF file of a public Hugging Face repo. They download
-//! into the app's storage, pinned to a commit and checked against their
-//! SHA-256, and run with llama.cpp on the phone's NPU, GPU or CPU, without a
-//! computer. The runtime is in builds with the `ondevice` feature; without it
-//! the commands answer that this build has none.
+//! phone, plus any GGUF file of a public Hugging Face repo, and MLX
+//! checkpoints for tachyon's own runtime. They download into the app's
+//! storage, pinned to a commit and checked against their SHA-256, and run
+//! without a computer: GGUF files with llama.cpp on the phone's NPU, GPU or
+//! CPU, checkpoints with tachyon's portable runtime on the CPU. llama.cpp is
+//! in builds with the `ondevice` feature and tachyon's runtime in builds with
+//! `tachyon`; without them the commands answer that this build has none.
 
 #![cfg_attr(desktop, allow(dead_code))]
 
 use crate::chat::Event;
 use crate::config;
 use crate::gguf_hub;
+use crate::text_only;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +23,11 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use tauri::ipc::Channel;
 use tokio::io::AsyncWriteExt;
+
+#[cfg(feature = "tachyon")]
+mod tachyon;
+#[cfg(feature = "tachyon")]
+use tachyon::answer_tachyon;
 
 type Res<T> = Result<T, String>;
 
@@ -46,6 +54,32 @@ pub struct Model {
     pub params: u64,
     #[serde(default)]
     pub architecture: String,
+    /// [`TACHYON`] for an MLX checkpoint tachyon's runtime runs; empty for a
+    /// GGUF file llama.cpp runs.
+    #[serde(default)]
+    pub runtime: String,
+    /// Small files a checkpoint needs besides its weights.
+    #[serde(default)]
+    pub extra: Vec<Extra>,
+}
+
+/// A small file downloaded whole next to a checkpoint's weights.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Extra {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// [`Model::runtime`] of a checkpoint for tachyon's portable runtime. Its
+/// `file` is a folder; `bytes` and `sha256` are those of the text-only copy
+/// of its weights ([`text_only`]).
+pub const TACHYON: &str = "tachyon";
+
+impl Model {
+    pub fn tachyon(&self) -> bool {
+        self.runtime == TACHYON
+    }
 }
 
 struct Known {
@@ -58,11 +92,16 @@ struct Known {
     license: &'static str,
     params: u64,
     architecture: &'static str,
+    runtime: &'static str,
+    /// Path, size and SHA-256 of each [`Extra`].
+    extra: &'static [(&'static str, u64, &'static str)],
 }
 
-/// Models known to run on phones, all Q4_0: the format the CPU (KleidiAI),
-/// GPU (Adreno OpenCL) and NPU (Hexagon) kernels of the runtime are made
-/// for. Sizes, hashes and commits are Hugging Face's.
+/// Models known to run on phones. The GGUF files are all Q4_0: the format
+/// the CPU (KleidiAI), GPU (Adreno OpenCL) and NPU (Hexagon) kernels of
+/// llama.cpp are made for. The MLX checkpoints are 4-bit, for tachyon's
+/// runtime. Sizes, hashes and commits are Hugging Face's, except a
+/// checkpoint's weights, pinned as the app's text-only copy.
 const KNOWN: &[Known] = &[
     Known {
         name: "Qwen3.5 2B",
@@ -74,6 +113,8 @@ const KNOWN: &[Known] = &[
         license: "apache-2.0",
         params: 1_881_825_088,
         architecture: "qwen35",
+        runtime: "",
+        extra: &[],
     },
     Known {
         name: "Qwen3.5 0.8B",
@@ -85,6 +126,8 @@ const KNOWN: &[Known] = &[
         license: "apache-2.0",
         params: 752_393_024,
         architecture: "qwen35",
+        runtime: "",
+        extra: &[],
     },
     Known {
         name: "Qwen3.5 4B",
@@ -96,6 +139,8 @@ const KNOWN: &[Known] = &[
         license: "apache-2.0",
         params: 4_205_751_296,
         architecture: "qwen35",
+        runtime: "",
+        extra: &[],
     },
     Known {
         name: "Gemma 3 1B",
@@ -107,6 +152,8 @@ const KNOWN: &[Known] = &[
         license: "gemma",
         params: 999_885_952,
         architecture: "gemma3",
+        runtime: "",
+        extra: &[],
     },
     Known {
         name: "LFM2 1.2B",
@@ -118,6 +165,8 @@ const KNOWN: &[Known] = &[
         license: "lfm1.0",
         params: 1_170_340_608,
         architecture: "lfm2",
+        runtime: "",
+        extra: &[],
     },
     Known {
         name: "Llama 3.2 3B",
@@ -129,6 +178,56 @@ const KNOWN: &[Known] = &[
         license: "llama3.2",
         params: 3_212_749_888,
         architecture: "llama",
+        runtime: "",
+        extra: &[],
+    },
+    Known {
+        name: "Qwen3.5 0.8B",
+        repo: "mlx-community/Qwen3.5-0.8B-4bit",
+        revision: "da28692b5f139cb0ec58a356b437486b7dac7462",
+        path: text_only::WEIGHTS,
+        bytes: 424_026_856,
+        sha256: "908129db3a1020341160a8add60bffe9189d960634fb020529126529c368a1f1",
+        license: "apache-2.0",
+        params: 752_393_024,
+        architecture: "qwen3_5",
+        runtime: TACHYON,
+        extra: &[
+            (
+                "config.json",
+                3112,
+                "ba7770da23eae5ebd6827571f086e331956b33f4442a9e876fb4aa10969a6772",
+            ),
+            (
+                "tokenizer.json",
+                19_989_343,
+                "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+            ),
+        ],
+    },
+    Known {
+        name: "Qwen3.5 2B",
+        repo: "mlx-community/Qwen3.5-2B-4bit",
+        revision: "674aaa7240b91e8012fcad5d791b7dfe5ba90207",
+        path: text_only::WEIGHTS,
+        bytes: 1_059_404_944,
+        sha256: "26da1b00465830b7b6a3b219dbe565f4db83f4dde178246fec7cac84d83514c4",
+        license: "apache-2.0",
+        params: 1_881_825_088,
+        architecture: "qwen3_5",
+        runtime: TACHYON,
+        extra: &[
+            (
+                "config.json",
+                3113,
+                "beb7fc5a6e0405fe332821cf1a8ef7b69bb390a8c8933171647de5579debf949",
+            ),
+            (
+                "tokenizer.json",
+                19_989_343,
+                "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+            ),
+        ],
     },
 ];
 
@@ -138,19 +237,40 @@ pub const DEFAULT: &str = "unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_0.gguf";
 fn known() -> Vec<Model> {
     KNOWN
         .iter()
-        .map(|k| Model {
-            id: format!("{}/{}", k.repo, k.path),
-            name: k.name.into(),
-            repo: k.repo.into(),
-            revision: k.revision.into(),
-            path: k.path.into(),
-            file: gguf_hub::base_name(k.path).into(),
-            bytes: k.bytes,
-            sha256: k.sha256.into(),
-            quant: gguf_hub::quant_of(k.path),
-            license: k.license.into(),
-            params: k.params,
-            architecture: k.architecture.into(),
+        .map(|k| {
+            let tachyon = k.runtime == TACHYON;
+            Model {
+                id: format!("{}/{}", k.repo, k.path),
+                name: k.name.into(),
+                repo: k.repo.into(),
+                revision: k.revision.into(),
+                path: k.path.into(),
+                file: if tachyon {
+                    k.repo.replace('/', "--")
+                } else {
+                    gguf_hub::base_name(k.path).into()
+                },
+                bytes: k.bytes,
+                sha256: k.sha256.into(),
+                quant: if tachyon {
+                    "4-bit".into()
+                } else {
+                    gguf_hub::quant_of(k.path)
+                },
+                license: k.license.into(),
+                params: k.params,
+                architecture: k.architecture.into(),
+                runtime: k.runtime.into(),
+                extra: k
+                    .extra
+                    .iter()
+                    .map(|&(path, bytes, sha256)| Extra {
+                        path: path.into(),
+                        bytes,
+                        sha256: sha256.into(),
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -220,6 +340,8 @@ pub struct ModelView {
     license: String,
     params: u64,
     architecture: String,
+    /// [`TACHYON`], or empty for llama.cpp.
+    runtime: String,
     bytes: u64,
     have: u64,
     ready: bool,
@@ -232,6 +354,10 @@ pub struct ModelView {
 #[derive(Serialize)]
 pub struct View {
     built: bool,
+    /// The build has tachyon's runtime.
+    tachyon: bool,
+    /// The active model's [`Model::runtime`].
+    runtime: String,
     problem: Option<String>,
     /// The id, name and state of the model chats run on.
     active: String,
@@ -272,6 +398,21 @@ struct Loaded {
     prefill_ms: Option<u64>,
 }
 
+/// A checkpoint loaded in tachyon's runtime.
+#[cfg(feature = "tachyon")]
+struct Portable {
+    graph: tachyon_portable::PortableGraph,
+    tokenizer: tachyon_model::tokenizer::Tokenizer,
+    /// Ids that end an answer: the config's and ChatML's end markers.
+    stops: Vec<u32>,
+    model: String,
+    load_ms: u64,
+}
+
+/// The chat that is answering, its stop flag (llama.cpp's) and its cancel
+/// flag (tachyon's).
+type Running = (u64, Arc<AtomicI32>, Arc<AtomicBool>);
+
 #[derive(Clone)]
 pub struct Local(Arc<Inner>);
 
@@ -293,7 +434,7 @@ pub struct Inner {
     added_path: PathBuf,
     added: Mutex<Vec<Model>>,
     download: Mutex<Option<(String, Arc<AtomicBool>)>>,
-    running: Mutex<Option<(u64, Arc<AtomicI32>)>>,
+    running: Mutex<Option<Running>>,
     last: Mutex<Option<Run>>,
     /// Changes whenever the loaded engine is dropped, so a GPU copy that
     /// finishes loading late does not attach to a newer engine.
@@ -303,6 +444,8 @@ pub struct Inner {
     http: reqwest::Client,
     #[cfg(feature = "ondevice")]
     engine: Mutex<Option<Loaded>>,
+    #[cfg(feature = "tachyon")]
+    portable: Mutex<Option<Portable>>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
@@ -333,6 +476,8 @@ impl Local {
             http: gguf_hub::client(),
             #[cfg(feature = "ondevice")]
             engine: Mutex::new(None),
+            #[cfg(feature = "tachyon")]
+            portable: Mutex::new(None),
         }))
     }
 }
@@ -343,10 +488,16 @@ impl Inner {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         *self.prefill_problem.lock().unwrap() = None;
         *self.engine.lock().unwrap() = None;
+        #[cfg(feature = "tachyon")]
+        {
+            *self.portable.lock().unwrap() = None;
+        }
     }
 
     fn models(&self) -> Vec<Model> {
         let mut all = known();
+        // A build without tachyon's runtime cannot run its checkpoints.
+        all.retain(|m| cfg!(feature = "tachyon") || !m.tachyon());
         all.extend(self.added.lock().unwrap().iter().cloned());
         all
     }
@@ -383,31 +534,59 @@ impl Inner {
         Ok(())
     }
 
-    fn target(&self, m: &Model) -> PathBuf {
+    /// A checkpoint's folder.
+    fn folder(&self, m: &Model) -> PathBuf {
         self.store.join(&m.file)
     }
 
+    /// The model file, or a checkpoint's weights.
+    fn target(&self, m: &Model) -> PathBuf {
+        if m.tachyon() {
+            self.folder(m).join(text_only::WEIGHTS)
+        } else {
+            self.store.join(&m.file)
+        }
+    }
+
     fn partial(&self, m: &Model) -> PathBuf {
-        self.store.join(format!("{}.part", m.file))
+        with_suffix(&self.target(m), ".part")
     }
 
     fn importing(&self, m: &Model) -> PathBuf {
-        self.store.join(format!("{}.import", m.file))
+        with_suffix(&self.target(m), ".import")
     }
 
-    /// A file pushed over adb keeps its name on Hugging Face.
+    /// A file pushed over adb keeps its name on Hugging Face. Checkpoints
+    /// only download.
     fn pushed_file(&self, m: &Model) -> Option<PathBuf> {
+        if m.tachyon() {
+            return None;
+        }
         self.pushed
             .as_ref()
             .map(|p| p.join(gguf_hub::base_name(&m.path)))
     }
 
+    fn extra_path(&self, m: &Model, x: &Extra) -> PathBuf {
+        self.folder(m).join(gguf_hub::base_name(&x.path))
+    }
+
     /// The complete model file, downloaded or pushed. A pushed file is only
-    /// a candidate: [`Inner::adopt`] checks it before anything reads it.
+    /// a candidate: [`Inner::adopt`] checks it before anything reads it. A
+    /// checkpoint also needs its extra files.
     fn present(&self, m: &Model) -> Option<PathBuf> {
+        let complete = |p: &Path, bytes| std::fs::metadata(p).is_ok_and(|f| f.len() == bytes);
+        if m.tachyon()
+            && !m
+                .extra
+                .iter()
+                .all(|x| complete(&self.extra_path(m, x), x.bytes))
+        {
+            return None;
+        }
         std::iter::once(self.target(m))
             .chain(self.pushed_file(m))
-            .find(|p| std::fs::metadata(p).is_ok_and(|f| f.len() == m.bytes))
+            .find(|p| complete(p, m.bytes))
     }
 
     fn have(&self, m: &Model) -> u64 {
@@ -453,18 +632,27 @@ impl Inner {
 
     /// Stops the local generation of chat `id`, if that is what runs.
     pub fn stop_all(&self) {
-        if let Some((_, stop)) = self.running.lock().unwrap().as_ref() {
+        if let Some((_, stop, cancel)) = self.running.lock().unwrap().as_ref() {
             stop.store(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn stop(&self, id: u64) {
-        if let Some((running, stop)) = self.running.lock().unwrap().as_ref()
+        if let Some((running, stop, cancel)) = self.running.lock().unwrap().as_ref()
             && *running == id
         {
             stop.store(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// `path` with `suffix` added to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
 }
 
 fn problem() -> Option<String> {
@@ -574,6 +762,7 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
                 license: m.license,
                 params: m.params,
                 architecture: m.architecture,
+                runtime: m.runtime,
                 bytes: m.bytes,
             }
         })
@@ -593,9 +782,16 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
     };
     #[cfg(not(feature = "ondevice"))]
     let (loaded, load_ms, prefill, prefill_ms) = (None, None, None, None);
+    #[cfg(feature = "tachyon")]
+    let (loaded, load_ms) = match local.portable.try_lock().ok().as_deref() {
+        Some(Some(p)) => (Some(TACHYON.to_string()), Some(p.load_ms)),
+        _ => (loaded, load_ms),
+    };
     let have = local.have(&active);
     Ok(View {
         built: cfg!(feature = "ondevice"),
+        tachyon: cfg!(feature = "tachyon"),
+        runtime: active.runtime.clone(),
         problem: problem(),
         ready: have == active.bytes,
         have,
@@ -718,7 +914,99 @@ async fn sha256_of(path: PathBuf) -> Res<String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Downloads a checkpoint's extra files whole, then the text-only copy of
+/// its weights ([`text_only`]), resuming a partial copy.
+async fn fetch_checkpoint(
+    local: &Local,
+    m: &Model,
+    cancel: &AtomicBool,
+    on: &Channel<Progress>,
+) -> Res<()> {
+    let folder = local.folder(m);
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    let part = local.partial(m);
+    let have = tokio::fs::metadata(&part).await.map_or(0, |f| f.len());
+    let extras: u64 = m.extra.iter().map(|x| x.bytes).sum();
+    let need = m.bytes.saturating_sub(have) + extras + FREE_SPACE_MARGIN;
+    if let Some(free) = free_space(&local.store)
+        && free < need
+    {
+        return Err(format!(
+            "The phone has {:.1} GB free; the download needs {:.1} GB.",
+            free as f64 / 1e9,
+            need as f64 / 1e9
+        ));
+    }
+    for x in &m.extra {
+        let dst = local.extra_path(m, x);
+        if std::fs::metadata(&dst).is_ok_and(|f| f.len() == x.bytes) {
+            continue;
+        }
+        let resp = local
+            .http
+            .get(gguf_hub::file_url(&m.repo, &m.revision, &x.path))
+            .send()
+            .await
+            .map_err(|e| format!("Cannot reach Hugging Face: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("Hugging Face answered {}.", resp.status()));
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("The download broke off: {}", e.without_url()))?;
+        let sum: String = Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if body.len() as u64 != x.bytes || sum != x.sha256 {
+            return Err(format!(
+                "{} of {} is not the expected file; download it again.",
+                x.path, m.name
+            ));
+        }
+        let tmp = with_suffix(&dst, ".part");
+        tokio::fs::write(&tmp, &body)
+            .await
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        tokio::fs::rename(&tmp, &dst)
+            .await
+            .map_err(|e| format!("cannot finish the download: {e}"))?;
+    }
+    let url = gguf_hub::file_url(&m.repo, &m.revision, &m.path);
+    text_only::download(
+        &local.http,
+        &url,
+        &part,
+        Some(m.bytes),
+        cancel,
+        |have, total| {
+            let _ = on.send(Progress {
+                id: m.id.clone(),
+                have,
+                total,
+            });
+        },
+    )
+    .await?;
+    let sum = sha256_of(part.clone()).await?;
+    if sum != m.sha256 {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(
+            "The downloaded file is damaged (checksum mismatch); download it again.".into(),
+        );
+    }
+    tokio::fs::rename(&part, local.target(m))
+        .await
+        .map_err(|e| format!("cannot finish the download: {e}"))
+}
+
 async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progress>) -> Res<()> {
+    if m.tachyon() {
+        return fetch_checkpoint(local, m, cancel, on).await;
+    }
     tokio::fs::create_dir_all(&local.store)
         .await
         .map_err(|e| format!("cannot create {}: {e}", local.store.display()))?;
@@ -878,10 +1166,14 @@ pub async fn phone_local_delete(local: State<'_, Local>, id: String) -> Res<()> 
         local.unload();
         *local.last.lock().unwrap() = None;
     }
-    let mut files = vec![local.target(&m), local.partial(&m), local.importing(&m)];
-    files.extend(local.pushed_file(&m));
-    for f in files {
-        let _ = std::fs::remove_file(f);
+    if m.tachyon() {
+        let _ = std::fs::remove_dir_all(local.folder(&m));
+    } else {
+        let mut files = vec![local.target(&m), local.partial(&m), local.importing(&m)];
+        files.extend(local.pushed_file(&m));
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
     }
     let added = local.added.lock().unwrap().clone();
     if added.iter().any(|a| a.id == m.id) {
@@ -941,6 +1233,8 @@ pub async fn phone_local_add(local: State<'_, Local>, repo: String, path: String
         license: info.license,
         params: info.params,
         architecture: info.architecture,
+        runtime: String::new(),
+        extra: Vec::new(),
     };
     let mut added = local.added.lock().unwrap().clone();
     added.push(m);
@@ -1216,6 +1510,7 @@ pub async fn phone_local_chat(
         return Ok(());
     }
     let stop = Arc::new(AtomicI32::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut r = local.running.lock().unwrap();
         if r.is_some() {
@@ -1224,7 +1519,7 @@ pub async fn phone_local_chat(
             });
             return Ok(());
         }
-        *r = Some((req.id, stop.clone()));
+        *r = Some((req.id, stop.clone(), cancel.clone()));
     }
     let t0 = Instant::now();
     let backend = local.backend();
@@ -1240,6 +1535,13 @@ pub async fn phone_local_chat(
                 }
                 send(e)
             };
+            if model.tachyon() {
+                #[cfg(feature = "tachyon")]
+                return answer_tachyon(&local, &model, req, stop, cancel, &send, &progress);
+                #[cfg(not(feature = "tachyon"))]
+                return Err("This build of the app has no tachyon runtime.".into());
+            }
+            let _ = cancel;
             let path = local.adopt(&model, &send)?;
             answer(&local, &model, path, backend, req, stop, &send, &progress)
         })
@@ -1249,7 +1551,7 @@ pub async fn phone_local_chat(
     };
     #[cfg(not(feature = "ondevice"))]
     let out: Res<Run> = {
-        let _ = (backend, req, stop, model);
+        let _ = (backend, req, stop, cancel, model);
         Err("This build of the app has no on-device runtime.".into())
     };
     *local.running.lock().unwrap() = None;
@@ -1323,6 +1625,8 @@ mod tests {
             license: String::new(),
             params: 0,
             architecture: "llama".into(),
+            runtime: String::new(),
+            extra: Vec::new(),
         };
         local.save_added(vec![added.clone()]).unwrap();
         local
@@ -1334,7 +1638,11 @@ mod tests {
         let again = Local::new(dir.join("store"), None, &dir);
         assert_eq!(again.active(), added);
         assert_eq!(again.backend(), "CPU");
-        assert_eq!(again.models().len(), KNOWN.len() + 1);
+        let listed = KNOWN
+            .iter()
+            .filter(|k| cfg!(feature = "tachyon") || k.runtime != TACHYON)
+            .count();
+        assert_eq!(again.models().len(), listed + 1);
         // A chosen model that left the list falls back to the default.
         again.save_added(Vec::new()).unwrap();
         assert_eq!(again.active().id, DEFAULT);
@@ -1352,17 +1660,57 @@ mod tests {
     }
 
     #[test]
-    fn known_models_are_q4_0_with_distinct_files() {
+    fn known_models_are_pinned_with_distinct_files() {
         let all = known();
         assert!(all.iter().any(|m| m.id == DEFAULT));
+        assert!(all.iter().any(Model::tachyon));
         for m in &all {
-            assert_eq!(m.quant, "Q4_0", "{}", m.id);
             assert_eq!(m.sha256.len(), 64, "{}", m.id);
             assert_eq!(m.revision.len(), 40, "{}", m.id);
+            assert!(m.bytes > 0, "{}", m.id);
             assert!(gguf_hub::valid_repo(&m.repo), "{}", m.id);
-            assert!(gguf_hub::runnable(&m.path), "{}", m.id);
             assert_eq!(all.iter().filter(|o| o.file == m.file).count(), 1);
+            assert_eq!(all.iter().filter(|o| o.id == m.id).count(), 1);
+            if m.tachyon() {
+                assert_eq!(m.path, text_only::WEIGHTS, "{}", m.id);
+                for x in &m.extra {
+                    assert_eq!(x.sha256.len(), 64, "{} {}", m.id, x.path);
+                    assert!(x.bytes > 0, "{} {}", m.id, x.path);
+                }
+                assert!(m.extra.iter().any(|x| x.path == "tokenizer.json"));
+                assert!(m.extra.iter().any(|x| x.path == "config.json"));
+            } else {
+                assert_eq!(m.quant, "Q4_0", "{}", m.id);
+                assert!(gguf_hub::runnable(&m.path), "{}", m.id);
+                assert!(m.extra.is_empty(), "{}", m.id);
+            }
         }
+    }
+
+    #[test]
+    fn a_checkpoint_counts_only_with_its_extra_files() {
+        let dir = scratch("checkpoint");
+        let local = Local::new(dir.join("store"), Some(dir.join("pushed")), &dir);
+        let m = known().into_iter().find(Model::tachyon).unwrap();
+        assert!(local.pushed_file(&m).is_none());
+        let folder = local.folder(&m);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(local.target(&m), folder.join("model.safetensors"));
+        assert_eq!(local.partial(&m), folder.join("model.safetensors.part"));
+        std::fs::File::create(local.target(&m))
+            .unwrap()
+            .set_len(m.bytes)
+            .unwrap();
+        assert!(local.present(&m).is_none());
+        for x in &m.extra {
+            std::fs::File::create(local.extra_path(&m, x))
+                .unwrap()
+                .set_len(x.bytes)
+                .unwrap();
+        }
+        assert_eq!(local.present(&m), Some(local.target(&m)));
+        assert_eq!(local.have(&m), m.bytes);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

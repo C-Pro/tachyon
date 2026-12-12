@@ -57,6 +57,7 @@ mod sys;
 mod terminal;
 #[cfg(desktop)]
 mod tern;
+mod text_only;
 #[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]

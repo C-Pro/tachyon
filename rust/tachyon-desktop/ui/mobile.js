@@ -623,6 +623,7 @@
   }
 
   function runsOn(st) {
+    if (st.runtime === "tachyon") return "CPU, tachyon runtime";
     if (!st.loaded) return deviceLabel(st.backend);
     if (st.prefill) return "CPU, GPU for long prompts";
     if (st.backend === "auto" && st.loaded === "CPU" && !st.prefill_problem) return "CPU (GPU still loading)";
@@ -651,8 +652,10 @@
     const card = $("#local-card");
     card.hidden = !st || !st.built;
     if (card.hidden) return;
+    const where = st.runtime === "tachyon" ? "CPU with tachyon's own runtime"
+      : `${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU`;
     $("#local-hint").textContent = st.problem
-      || `${st.model} answers on the phone's ${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU, without a computer and, once downloaded, without a network. It takes ${gb(st.bytes)} GB; Models has others.`;
+      || `${st.model} answers on the phone's ${where}, without a computer and, once downloaded, without a network. It takes ${gb(st.bytes)} GB; Models has others.`;
     const downloading = st.download === st.active;
     const partial = st.have > 0 && !st.ready;
     $("#local-progress").hidden = !(downloading || partial);
@@ -727,6 +730,7 @@
     const partial = m.have > 0 && !m.ready;
     const fit = FIT[m.fit];
     const tags = [
+      m.runtime === "tachyon" ? tag("tachyon", "accent") : "",
       m.quant ? tag(m.quant, m.quant === "Q4_0" ? "ok" : "") : "",
       tag(`${gb(m.bytes)} GB`),
       fit && !m.ready ? tag(fit[1], fit[0]) : "",
@@ -761,7 +765,8 @@
     const opts = ["auto", ...st.devices.map((d) => d.name)];
     sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
     sel.value = opts.includes(st.backend) ? st.backend : "auto";
-    $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2;
+    // The device choice is llama.cpp's; tachyon's runtime runs on the CPU.
+    $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2 || st.runtime === "tachyon";
     $("#models-hint").textContent = st.problem
       || "Chats on this phone run on the active model. The fit is an estimate against the phone's memory; a model that does not fit makes Android close other apps, or this one.";
     $("#models-list").innerHTML = st.models.map(modelRow).join("");

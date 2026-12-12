@@ -17,6 +17,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 ondevice = ["dep:tachyon-ggml"]
 npu = ["ondevice", "tachyon-ggml/hexagon"]
+# tachyon's own portable runtime for MLX checkpoints; it shares the chat
+# format and the model screens with the llama.cpp runtime.
+tachyon = ["ondevice", "dep:tachyon-portable", "dep:tachyon-model", "dep:tachyon-engine", "dep:tachyon-core", "dep:rayon"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -35,6 +38,11 @@ mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 tachyon-ggml = { path = "../tachyon-ggml", optional = true }
+tachyon-portable = { path = "../tachyon-portable", optional = true }
+tachyon-model = { path = "../tachyon-model", optional = true, default-features = false }
+tachyon-engine = { path = "../tachyon-engine", optional = true, default-features = false }
+tachyon-core = { path = "../tachyon-core", optional = true }
+rayon = { version = "1", optional = true }
 flate2 = "1"
 tar = "0.4"
 minisign-verify = "0.2"
