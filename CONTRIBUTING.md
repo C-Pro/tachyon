@@ -21,6 +21,10 @@ cargo build --workspace --all-targets
 
 `build.rs` finds MLX in `.venv` at the repo root; `MLX_ROOT` overrides it.
 
+MLX is pinned in the workflows and in these docs. A change to the pin has to
+update every place and commit the version report of
+`bench/mlx-versions/run.sh` (`docs/BENCH.md`, "Bumping MLX"); CI checks both.
+
 On any other platform, or to check that a change keeps the build portable,
 build without MLX: no Python, Metal or native library is involved.
 
