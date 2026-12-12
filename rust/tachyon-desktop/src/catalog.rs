@@ -169,11 +169,17 @@ pub fn read_config(dir: &Path) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn supported(profile: &Profile) -> &'static [Architecture] {
+pub fn supported(profile: &Profile) -> Vec<Architecture> {
+    use architecture::{Backend, serving};
     match settings::value(profile, "--backend").unwrap_or(settings::DEFAULT_BACKEND) {
-        "mlx" if settings::mesh_workers(profile).is_empty() => architecture::MLX,
-        "mlx" | "cpu" | "torch" => architecture::QWEN4,
-        _ => &[],
+        "mlx" if settings::mesh_workers(profile).is_empty() => serving(Backend::Mlx),
+        "mlx" => serving(Backend::Mesh),
+        "cpu" => serving(Backend::Portable),
+        // The desktop offers the Qwen4 graph on torch only; the CLI also
+        // serves ZAYA there (`Backend::Torch`), which the desktop does not
+        // list yet, so it keeps the portable set.
+        "torch" => serving(Backend::Portable),
+        _ => Vec::new(),
     }
 }
 
@@ -186,9 +192,13 @@ pub fn classify(
     requested: &str,
 ) -> Result<(Kind, Vec<String>, bool), String> {
     let architectures: Vec<String> = architecture::names(conf).map(String::from).collect();
-    let supported = family(&architectures, architecture::MLX).is_some();
+    let supported = family(
+        &architectures,
+        &architecture::serving(architecture::Backend::Mlx),
+    )
+    .is_some();
     if requested == "checkpoint" && !supported {
-        architecture::require(conf, architecture::MLX)?;
+        architecture::require(conf, &architecture::serving(architecture::Backend::Mlx))?;
     }
     let kind = match requested {
         "auto" if supported => Kind::Checkpoint,

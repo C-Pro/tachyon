@@ -2,6 +2,7 @@
 //! MoE, loaded from the bf16 checkpoint and optionally quantized at load.
 
 pub mod config;
+pub mod family;
 #[cfg(feature = "mlx")]
 pub mod fused;
 #[cfg(feature = "mlx")]

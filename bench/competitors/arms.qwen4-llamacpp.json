@@ -1,0 +1,20 @@
+{
+  "model": "qwen4-35b",
+  "arms": [
+    {
+      "name": "tachyon",
+      "command": "${TACHYON_CLI} serve --addr 127.0.0.1:{port}",
+      "base_url": "http://127.0.0.1:9100/v1"
+    },
+    {
+      "name": "mlx-lm",
+      "command": "${MLX_LM_PYTHON} bench/competitors/mlx_lm_server.py --model ${TACHYON_QWEN4_DIR} --host 127.0.0.1 --port {port} --chat-template-args '{\"enable_thinking\":false}'",
+      "base_url": "http://127.0.0.1:9101/v1"
+    },
+    {
+      "name": "llama-cpp",
+      "command": "llama-server -m ${QWEN4_GGUF} --host 127.0.0.1 --port {port} --parallel 8 --ctx-size 16384 --gpu-layers 99 --jinja --chat-template-kwargs '{\"enable_thinking\":false}'",
+      "base_url": "http://127.0.0.1:9103/v1"
+    }
+  ]
+}

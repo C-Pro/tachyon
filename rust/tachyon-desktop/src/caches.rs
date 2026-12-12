@@ -164,10 +164,11 @@ pub fn scan_in(hub: &Path, studio: &[PathBuf], supported: &[Architecture]) -> Ve
             }
         }
     }
-    out.retain(|f| match catalog::family(&f.architectures, supported) {
-        Some(Architecture::Qwen4) => f.bits == Some(4),
-        Some(Architecture::Zaya) => f.bits.is_none(), // MLX quantizes the bf16 weights on load.
-        None => false,
+    // A family's `cache_bits` is the quantization its engine loads as is
+    // (`None`: MLX quantizes the unquantized weights on load).
+    out.retain(|f| {
+        catalog::family(&f.architectures, supported)
+            .is_some_and(|family| f.bits == family.spec().cache_bits.map(u64::from))
     });
     out.sort_by(|a, b| (!a.complete, &a.repo).cmp(&(!b.complete, &b.repo)));
     out
@@ -237,11 +238,19 @@ mod tests {
             r#"{"architectures":["ZayaForCausalLM"]}"#,
         );
         assert!(
-            scan_in(&hub, &[], architecture::MLX)
-                .iter()
-                .any(|f| f.repo == "Zyphra/ZAYA")
+            scan_in(
+                &hub,
+                &[],
+                &architecture::serving(architecture::Backend::Mlx)
+            )
+            .iter()
+            .any(|f| f.repo == "Zyphra/ZAYA")
         );
-        let all = scan_in(&hub, &[studio], architecture::QWEN4);
+        let all = scan_in(
+            &hub,
+            &[studio],
+            &architecture::serving(architecture::Backend::Portable),
+        );
         let repos: Vec<_> = all.iter().map(|f| (f.repo.as_str(), f.complete)).collect();
         assert_eq!(
             repos,

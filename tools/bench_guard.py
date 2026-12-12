@@ -12,6 +12,7 @@ CONTRIBUTING.md ("Performance claims").
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import threading
@@ -28,8 +29,14 @@ class GuardRefused(RuntimeError):
     """The preflight refused to start the bench."""
 
 
+def _script() -> str:
+    # TACHYON_BENCH_GUARD points at another copy of the script (or a stub in
+    # tests), as it does for the Rust probes.
+    return os.environ.get("TACHYON_BENCH_GUARD") or str(SCRIPT)
+
+
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True)
+    return subprocess.run([_script(), *args], capture_output=True, text=True)
 
 
 def _json_line(text: str) -> dict[str, Any] | None:

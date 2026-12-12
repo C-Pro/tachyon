@@ -24,8 +24,8 @@ import bench_guard  # the one host preflight, shared with the Rust probes
 GOLDEN = REPO / "rust/tachyon-bench/golden"
 
 
-def load_model(path):
-    from mlx_lm import load
+def patch_qwen4():
+    """Teach a mlx-lm dev build that carries `qwen4_exp` to read this checkpoint."""
     from mlx_lm import utils as mlx_utils
     import mlx_lm.models.qwen4_exp.checkpoint as checkpoint
 
@@ -37,6 +37,12 @@ def load_model(path):
         return orig_sanitize(model, weights)
 
     checkpoint.sanitize = sanitize
+
+
+def load_model(path):
+    from mlx_lm import load
+
+    patch_qwen4()
     return load(path)
 
 
