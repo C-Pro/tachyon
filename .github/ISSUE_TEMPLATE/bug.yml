@@ -55,6 +55,12 @@ body:
       description: Checkpoint and quantization.
       placeholder: Qwen4-35B-A3B, 4-bit MLX
   - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor output
+      description: Output of `tachyon-cli doctor` (or `tachyon-cli doctor --json`). It checks the OS, chip, memory, swap, disk, CPU features, MLX and Metal, and gives a fix for each problem.
+      render: text
+  - type: textarea
     id: logs
     attributes:
       label: Logs

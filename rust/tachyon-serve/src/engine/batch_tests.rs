@@ -577,8 +577,15 @@ fn the_scheduler_keeps_controls_and_lone_requests_in_order() {
     drop(tx);
     let mut engine = Order::default();
     let pending = AtomicUsize::new(5);
-    let status = AtomicU8::new(STATUS_READY);
-    assert!(serve_commands(&mut engine, &mut rx, &pending, &status).is_ok());
+    assert!(
+        serve_commands(
+            &mut engine,
+            &mut rx,
+            &pending,
+            &crate::crash::EngineLog::default()
+        )
+        .is_ok()
+    );
     assert_eq!(
         engine.log,
         [
@@ -631,8 +638,15 @@ fn a_request_cancelled_while_queued_never_starts() {
     drop(tx);
     let mut engine = Order::default();
     let pending = AtomicUsize::new(2);
-    let status = AtomicU8::new(STATUS_READY);
-    assert!(serve_commands(&mut engine, &mut rx, &pending, &status).is_ok());
+    assert!(
+        serve_commands(
+            &mut engine,
+            &mut rx,
+            &pending,
+            &crate::crash::EngineLog::default()
+        )
+        .is_ok()
+    );
     assert_eq!(engine.log, ["admit kept", "done kept"]);
     assert_eq!(pending.load(Ordering::SeqCst), 0);
 }
@@ -652,15 +666,18 @@ fn a_panic_in_a_step_fails_every_request_and_kills_the_engine() {
         ..Default::default()
     };
     let pending = AtomicUsize::new(3);
-    let status = AtomicU8::new(STATUS_READY);
-    let Err((err, queue)) = serve_commands(&mut engine, &mut rx, &pending, &status) else {
+    let Err((err, queue)) = serve_commands(
+        &mut engine,
+        &mut rx,
+        &pending,
+        &crate::crash::EngineLog::default(),
+    ) else {
         panic!("the panic must stop the loop");
     };
     for command in queue {
         refuse(command, &pending, &err);
     }
     refuse_all(&mut rx, &pending, &err);
-    assert_eq!(status.load(Ordering::SeqCst), STATUS_DEAD);
     assert_eq!(pending.load(Ordering::SeqCst), 0);
     assert_eq!(engine.log, ["admit a", "admit b"]);
     // `a` was in the step (its sink dropped while unwinding), `b` was held,

@@ -1815,6 +1815,22 @@ mod tests {
                 "its vectors feed interventions, which the portable graph refuses",
             ),
             (
+                "TACHYON_PREFIX_DISK",
+                "only `doctor` reads it here; the cpu backend has no prefix snapshots",
+            ),
+            (
+                "TACHYON_PREFIX_DISK_DIR",
+                "only `doctor` reads it here; the cpu backend has no prefix snapshots",
+            ),
+            (
+                "TACHYON_PREFIX_DISK_RESERVE_GB",
+                "only `doctor` reads it here; the cpu backend has no prefix snapshots",
+            ),
+            (
+                "TACHYON_MAX_CONTEXT",
+                "the crash bundle allow-list names it; portable serve never reads it",
+            ),
+            (
                 "--ablation",
                 "parsed, then refused unless the backend is mlx",
             ),
