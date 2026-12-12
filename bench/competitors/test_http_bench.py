@@ -28,8 +28,11 @@ BENCH = os.path.join(HERE, "http_bench.py")
 class FakeServer:
     """Streams `tokens` text deltas per request and records the request bodies."""
 
-    def __init__(self, tokens=4, usage=True, fail=False):
+    def __init__(self, tokens=4, usage=True, fail=False, done=True, finish="stop", tokens_per_chunk=1):
         self.tokens = tokens
+        self.done = done
+        self.tokens_per_chunk = tokens_per_chunk
+        self.finish = finish
         self.usage = usage
         self.fail = fail
         self.bodies = []
@@ -52,11 +55,13 @@ class FakeServer:
                     time.sleep(0.002)
                     ev = {"choices": [{"index": 0, "delta": {"content": "tok%d" % i}}]}
                     self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode())
-                final = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                final = {"choices": [{"index": 0, "delta": {}, "finish_reason": outer.finish}]}
                 if outer.usage:
-                    final["usage"] = {"prompt_tokens": 7, "completion_tokens": outer.tokens}
-                self.wfile.write(("data: " + json.dumps(final) + "\n\n").encode())
-                self.wfile.write(b"data: [DONE]\n\n")
+                    final["usage"] = {"prompt_tokens": 7, "completion_tokens": outer.tokens * outer.tokens_per_chunk}
+                if outer.finish is not None or outer.usage:
+                    self.wfile.write(("data: " + json.dumps(final) + "\n\n").encode())
+                if outer.done:
+                    self.wfile.write(b"data: [DONE]\n\n")
 
             def log_message(self, *args):
                 pass
@@ -160,16 +165,95 @@ class SweepTest(BenchCase):
         self.assertIsNone(s["aggregate_tok_s_median"])
         with open(os.path.join(self.tmp, "fake.md")) as f:
             md = f.read()
-        self.assertIn("| 1 | - |", md)
+        self.assertIn("| 1 | 0/1 INVALID | - |", md)
+        self.assertIn("1 of 1 rounds left out", md)
 
-    def test_missing_usage_falls_back_to_streamed_chunks(self):
-        self.start_fake(usage=False)
+    def sweep_summary_of(self, **kwargs):
+        self.start_fake(**kwargs)
         r = self.run_bench("--arms", "sweep", "--concurrency", "1",
                            "--sweep-reps", "1", "--sweep-tokens", "4")
         self.assertEqual(r.returncode, 0, r.stderr)
-        s = self.load("fake.json")["sweep"]["summary"][0]
-        self.assertGreater(s["aggregate_tok_s_median"], 0)
-        self.assertEqual(s["completion_tokens"], 4)
+        return self.load("fake.json")["sweep"]["summary"][0]
+
+    def test_stream_without_a_terminal_event_is_not_a_valid_round(self):
+        # EOF with no [DONE] and no finish_reason: a dropped connection.
+        s = self.sweep_summary_of(done=False, finish=None, usage=False)
+        self.assertEqual((s["rounds"], s["invalid_rounds"]), (0, 1))
+        self.assertEqual(s["invalid_request_rounds"], 1)
+
+    def test_finished_stream_without_tokens_is_not_a_valid_round(self):
+        s = self.sweep_summary_of(tokens=0)
+        self.assertEqual((s["rounds"], s["invalid_rounds"]), (0, 1))
+
+    def test_done_alone_is_a_terminal_event(self):
+        s = self.sweep_summary_of(finish=None)
+        self.assertEqual((s["rounds"], s["invalid_rounds"]), (1, 0))
+
+    def test_table_shows_sample_counts_and_chunk_ratio(self):
+        s = self.sweep_summary_of()
+        self.assertEqual(s["ttft_n"], 1)
+        self.assertEqual(s["itl_n"], 3)
+        self.assertEqual(s["chunks_per_token"], 1.0)
+        with open(os.path.join(self.tmp, "fake.md")) as f:
+            md = f.read()
+        self.assertIn("| 1 | 1/1 |", md)
+        self.assertIn("TTFT p99 ms (n)", md)
+        self.assertIn("(1) |", md)
+
+    def test_short_requests_are_flagged(self):
+        # The fake streams 4 tokens; the sweep asks for 16.
+        self.start_fake(tokens=4)
+        r = self.run_bench("--arms", "sweep", "--concurrency", "1",
+                           "--sweep-reps", "1", "--sweep-tokens", "16")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.load("fake.json")["sweep"]["summary"][0]["short_requests"], 1)
+        with open(os.path.join(self.tmp, "fake.md")) as f:
+            self.assertIn("stopped before 16 tokens", f.read())
+
+    def test_multi_token_chunks_are_flagged(self):
+        # Each chunk carries two tokens: ITL is per chunk, not per token.
+        s = self.sweep_summary_of(tokens=4, tokens_per_chunk=2)
+        self.assertEqual(s["chunks_per_token"], 0.5)
+        with open(os.path.join(self.tmp, "fake.md")) as f:
+            self.assertIn("ITL is per chunk and not per token", f.read())
+
+
+class SwapInvalidTest(unittest.TestCase):
+    PAGE = 16384
+
+    def test_limit_is_256_mib(self):
+        limit_pages = 256 * 1024 * 1024 // self.PAGE
+        self.assertFalse(hb.swap_invalid(limit_pages, self.PAGE))
+        self.assertTrue(hb.swap_invalid(limit_pages + 1, self.PAGE))
+        self.assertFalse(hb.swap_invalid(0, self.PAGE))
+
+    def test_moderate_swap_below_the_watchdog_rate_invalidates_the_round(self):
+        # Warmup round reads 0 -> 0; the measured round reads 0 -> 90000 pages,
+        # about 1.4 GiB at 16 KiB, spread thin enough to stay under the
+        # 2000 pages/s watchdog.
+        reads = iter([0, 0, 0, 90_000])
+        orig_swapouts, orig_invalid = hb.swapouts, hb.swap_invalid
+        hb.swapouts = lambda: next(reads)
+        hb.swap_invalid = lambda pages, page_bytes=None: orig_invalid(pages, self.PAGE)
+        self.addCleanup(setattr, hb, "swapouts", orig_swapouts)
+        self.addCleanup(setattr, hb, "swap_invalid", orig_invalid)
+
+        class Watch:
+            tripped = None
+
+        class Client:
+            watch = Watch()
+
+            def chat(self, *args, **kwargs):
+                return {"ok": True, "completion_tokens": 4, "chunks": 4, "ttft_s": 0.01,
+                        "itl_s": [0.01] * 3}
+
+        rows = hb.arm_sweep(Client(), [1], 1, 4)
+        self.assertEqual([r["swap_invalid"] for r in rows], [False, True])
+        summary = hb.sweep_summary(rows)[0]
+        self.assertEqual((summary["rounds"], summary["invalid_rounds"]), (0, 1))
+        self.assertEqual(summary["invalid_swap_rounds"], 1)
+        self.assertIsNone(summary["aggregate_tok_s_median"])
 
 
 class PercentileTest(unittest.TestCase):

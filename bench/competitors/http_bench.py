@@ -18,11 +18,28 @@ The sweep arm sends one prompt and one completion budget at `--concurrency`
 levels (1,2,4,8 by default) for `--sweep-reps` measured rounds. Rounds are
 interleaved across levels (the starting level rotates), so thermal drift and
 background load hit every level equally, and each level gets one warmup pass
-before the measured rounds. It reports aggregate tok/s, per-request TTFT and
-inter-delta latency (ITL) as p50/p99, plus server peak RSS and swap delta, to
-`<label>.json` and a Markdown table at `<label>.md`. ITL is the gap between
-successive streamed text deltas, which is one token per chunk for a typical
-OpenAI-compatible server. Numbers are one run on one host, not a baseline.
+before the measured rounds. Use a `--sweep-reps` that is a multiple of the
+number of levels, otherwise some levels lead more rounds than others. It
+reports aggregate tok/s, per-request TTFT and inter-delta latency (ITL) as
+p50/p99, plus server peak RSS (only with `--server-pid`) and swap delta, to
+`<label>.json` and a Markdown table at `<label>.md`.
+
+A round is invalid, and left out of the median like a failed one, when a
+request failed, a stream ended without `[DONE]` or a finish reason, a request
+produced no tokens, or the host swapped out more than 256 MiB during the
+round (the limit in CONTRIBUTING.md). The table shows valid/total rounds per
+level and the sample count behind every percentile. TTFT has one sample per
+request, so with the default 5 rounds a level has 5 x concurrency samples and
+its p99 is close to the maximum; read it as the worst case seen, or raise
+`--sweep-reps`. ITL is the gap between successive streamed text deltas, i.e.
+per SSE chunk, not per token: an engine that sends several tokens per chunk
+(speculative decoding, detokenizer hold-back) shows a different ITL for the
+same decode speed, so ITL is only comparable between servers that stream one
+token per chunk. The table reports chunks per completion token to make that
+visible. Numbers are one run on one host. This script ran no baseline: to
+compare engines (mlx-lm, llama.cpp, ...) point the same command at each
+OpenAI-compatible server in turn with the same model, prompt and
+`--sweep-tokens`; engines cannot be interleaved in one process.
 
 usage: http_bench.py --base-url http://127.0.0.1:9000/v1 --model qwen4-35b \
          --label tachyon --out DIR \
@@ -111,11 +128,12 @@ class SwapWatch(threading.Thread):
         self.rate, self.n, self.period = rate, n, period
         self.tripped = None
         self.start_swapouts = swapouts()
-        self._stop = threading.Event()
+        # Not `_stop`: Thread.join() calls self._stop() on Python <= 3.12.
+        self._halt = threading.Event()
 
     def run(self):
         last, hot = swapouts(), 0
-        while not self._stop.wait(self.period):
+        while not self._halt.wait(self.period):
             cur = swapouts()
             r = (cur - last) / self.period
             last = cur
@@ -125,7 +143,16 @@ class SwapWatch(threading.Thread):
                 return
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
+
+
+# CONTRIBUTING.md: a run is invalid past 256 MiB of swap-outs.
+SWAP_LIMIT_BYTES = 256 * 1024 * 1024
+
+
+def swap_invalid(pages, page_bytes=None):
+    """True when `pages` swapped-out pages exceed the invalid-run limit."""
+    return pages * (page_bytes or os.sysconf("SC_PAGE_SIZE")) > SWAP_LIMIT_BYTES
 
 
 def swapouts():
@@ -146,10 +173,10 @@ class RssPeak(threading.Thread):
     def __init__(self, pid, period=0.5):
         super().__init__(daemon=True)
         self.pid, self.period, self.peak = pid, period, rss_kb(pid)
-        self._stop = threading.Event()
+        self._halt = threading.Event()
 
     def run(self):
-        while not self._stop.wait(self.period):
+        while not self._halt.wait(self.period):
             self.peak = max(self.peak, rss_kb(self.pid))
 
     def take(self):
@@ -157,7 +184,7 @@ class RssPeak(threading.Thread):
         return p
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
 
 
 def rss_kb(pid):
@@ -240,7 +267,7 @@ class Client:
             return {"ok": False, "status": resp.status, "error": err, "total_s": time.perf_counter() - t0}
         stamps = []
         chunks, text, usage, finish = 0, [], None, None
-        buf = b""
+        saw_done = False
         while True:
             if self.watch.tripped:
                 conn.close()
@@ -253,6 +280,7 @@ class Client:
                 continue
             data = line[5:].strip()
             if data == b"[DONE]":
+                saw_done = True
                 break
             try:
                 ev = json.loads(data)
@@ -277,8 +305,16 @@ class Client:
         ctoks = (usage or {}).get("completion_tokens")
         n = ctoks if ctoks else chunks
         rate = (n - 1) / (last - first) if first and last and last > first and n > 1 else None
+        # A dropped connection or an SSE error event also ends the loop; only a
+        # terminal event plus at least one token counts as a finished request.
+        problem = None
+        if not (saw_done or finish):
+            problem = "stream ended without [DONE] or finish_reason"
+        elif not n:
+            problem = "stream finished with no completion tokens"
         result = {
-            "ok": True,
+            "ok": problem is None,
+            "error": problem,
             "ttft_s": (first - t0) if first else None,
             "total_s": t_end - t0,
             "prompt_tokens": (usage or {}).get("prompt_tokens"),
@@ -408,9 +444,14 @@ def arm_sweep(c, levels, reps, tokens, rss=None):
         toks = sum(r.get("completion_tokens") or r.get("chunks") or 0 for r in good)
         ttft = [r["ttft_s"] for r in good if r.get("ttft_s") is not None]
         itl = [x for r in good for x in (r.get("itl_s") or [])]
+        swapped = swapouts() - s0
         rows.append({
             "round": rnd, "warmup": warmup, "concurrency": level,
             "wall_s": wall, "requests": level, "ok": len(good),
+            "swap_invalid": swap_invalid(swapped),
+            "chunks": sum(r.get("chunks") or 0 for r in good),
+            "short_requests": sum(1 for r in good
+                                  if (r.get("completion_tokens") or r.get("chunks") or 0) < tokens),
             "completion_tokens": toks,
             "aggregate_tok_s": toks / wall if wall else None,
             "ttft_p50_ms": ms(percentile(ttft, 0.50)),
@@ -418,7 +459,7 @@ def arm_sweep(c, levels, reps, tokens, rss=None):
             "itl_p50_ms": ms(percentile(itl, 0.50)),
             "itl_p99_ms": ms(percentile(itl, 0.99)),
             "rss_peak_mb": (rss.take() / 1024) if rss else None,
-            "swapouts": swapouts() - s0,
+            "swapouts": swapped,
             "requests_detail": [request_digest(r or {}) for r in res],
         })
 
@@ -437,7 +478,8 @@ def sweep_summary(rows):
     levels = sorted({r["concurrency"] for r in rows if not r["warmup"]})
     for level in levels:
         rr = [r for r in rows if r["concurrency"] == level and not r["warmup"]]
-        good = [r for r in rr if r["ok"] == r["requests"]]
+        # Failed, truncated and swapped rounds are excluded the same way.
+        good = [r for r in rr if r["ok"] == r["requests"] and not r["swap_invalid"]]
         agg = [r["aggregate_tok_s"] for r in good if r["aggregate_tok_s"] is not None]
         det = [q for r in good for q in r["requests_detail"] if q["ok"]]
         ttft = [q["ttft_s"] for q in det if q["ttft_s"] is not None]
@@ -447,6 +489,14 @@ def sweep_summary(rows):
             "concurrency": level,
             "rounds": len(good),
             "invalid_rounds": len(rr) - len(good),
+            "invalid_swap_rounds": sum(1 for r in rr if r["swap_invalid"]),
+            "invalid_request_rounds": sum(1 for r in rr if r["ok"] != r["requests"]),
+            "short_requests": sum(r["short_requests"] for r in good),
+            "ttft_n": len(ttft),
+            "itl_n": len(itl),
+            "chunks_per_token": (round(sum(r["chunks"] for r in good)
+                                       / sum(r["completion_tokens"] for r in good), 3)
+                                 if good and sum(r["completion_tokens"] for r in good) else None),
             "aggregate_tok_s_median": round(statistics.median(agg), 3) if agg else None,
             "aggregate_tok_s_min": round(min(agg), 3) if agg else None,
             "aggregate_tok_s_max": round(max(agg), 3) if agg else None,
@@ -473,20 +523,45 @@ def sweep_markdown(result, model):
         "Client-side timing on one host: one run, not a baseline. "
         "Aggregate tok/s is completion tokens divided by wall time, prefill included.",
         "",
-        "| concurrency | aggregate tok/s (median, min..max) | TTFT p50 ms | TTFT p99 ms | "
-        "ITL p50 ms | ITL p99 ms | peak RSS MB | swap-outs (pages) |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| concurrency | valid rounds | aggregate tok/s (median, min..max) | "
+        "TTFT p50 ms | TTFT p99 ms (n) | ITL p50 ms | ITL p99 ms (n) | chunks/token | "
+        "peak RSS MB | swap-outs (pages) |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    notes = []
     for s in sw["summary"]:
         agg = "-"
         if s["aggregate_tok_s_median"] is not None:
             agg = (f"{s['aggregate_tok_s_median']:.1f} "
                    f"({s['aggregate_tok_s_min']:.1f}..{s['aggregate_tok_s_max']:.1f})")
-        row = [str(s["concurrency"]), agg,
-               number(s["ttft_p50_ms"]), number(s["ttft_p99_ms"]),
-               number(s["itl_p50_ms"]), number(s["itl_p99_ms"]),
+        total = s["rounds"] + s["invalid_rounds"]
+        rounds = f"{s['rounds']}/{total}" + (" INVALID" if s["invalid_rounds"] else "")
+        row = [str(s["concurrency"]), rounds, agg,
+               number(s["ttft_p50_ms"]),
+               f"{number(s['ttft_p99_ms'])} ({s['ttft_n']})",
+               number(s["itl_p50_ms"]),
+               f"{number(s['itl_p99_ms'])} ({s['itl_n']})",
+               number(s["chunks_per_token"], 2),
                number(s["rss_peak_mb"], 0), str(s["swapouts"])]
         lines.append("| " + " | ".join(row) + " |")
+        if s["invalid_rounds"]:
+            notes.append(f"concurrency {s['concurrency']}: {s['invalid_rounds']} of {total} "
+                         f"rounds left out ({s['invalid_request_rounds']} with a failed or "
+                         f"incomplete request, {s['invalid_swap_rounds']} with more than "
+                         f"{SWAP_LIMIT_BYTES >> 20} MiB of swap-outs); the row covers "
+                         f"{s['rounds']} round(s) only.")
+        if s["short_requests"]:
+            notes.append(f"concurrency {s['concurrency']}: {s['short_requests']} request(s) "
+                         f"stopped before {sw['tokens']} tokens, so levels may not be "
+                         "comparable.")
+        if s["chunks_per_token"] is not None and s["chunks_per_token"] < 0.95:
+            notes.append(f"concurrency {s['concurrency']}: {s['chunks_per_token']:.2f} chunks "
+                         "per token, so ITL is per chunk and not per token.")
+    lines += ["",
+              "(n) is the number of samples behind a percentile: TTFT has one per request, so "
+              "its p99 is close to the maximum at small n. ITL is per streamed chunk. "
+              "Peak RSS needs `--server-pid`.", ]
+    lines += [f"- {n}" for n in notes]
     lines += ["",
               f"Overall: peak RSS {number(sw['rss_peak_mb'], 0)} MB, "
               f"swap-out delta {sw['swapouts_delta']} pages."]
