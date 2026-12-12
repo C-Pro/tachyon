@@ -304,6 +304,7 @@ details.think summary { cursor: pointer; color: var(--ink-faint); }
 /* server extras */
 .spark { width: 100%; height: 44px; display: block; margin-top: var(--space-2); }
 .spark path { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.spark path.dot { stroke-width: 5; stroke-linecap: round; }
 .spark .a { stroke: var(--accent); }
 .spark .b { stroke: var(--signal-warn); }
 .legend-key { display: inline-block; width: 10px; height: 2px; margin: 0 4px 3px 8px; vertical-align: middle; }

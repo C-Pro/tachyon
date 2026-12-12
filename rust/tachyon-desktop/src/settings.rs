@@ -1831,6 +1831,10 @@ mod tests {
                 "only `doctor` reads it here; the cpu backend has no prefix snapshots",
             ),
             (
+                "TACHYON_MAX_CONTEXT",
+                "the crash bundle allow-list names it; portable serve never reads it",
+            ),
+            (
                 "--ablation",
                 "parsed, then refused unless the backend is mlx",
             ),

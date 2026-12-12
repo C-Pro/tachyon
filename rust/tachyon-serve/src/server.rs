@@ -692,6 +692,9 @@ struct ReadyBody {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    /// Why the engine is restarting or stayed down; absent when ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 async fn health() -> impl IntoResponse {
@@ -699,32 +702,28 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(state): State<AppState>) -> Response {
-    match state.backend.health() {
-        Health::Ready => (
-            StatusCode::OK,
-            Json(ReadyBody {
-                status: "ready",
-                reason: None,
-            }),
-        )
-            .into_response(),
+    let (status, reason, code) = match state.backend.health() {
+        Health::Ready => ("ready", None, StatusCode::OK),
         Health::ModelUnloaded => (
+            "not_ready",
+            Some("model_unloaded"),
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ReadyBody {
-                status: "not_ready",
-                reason: Some("model_unloaded"),
-            }),
-        )
-            .into_response(),
+        ),
         Health::EngineDead => (
+            "not_ready",
+            Some("engine_dead"),
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ReadyBody {
-                status: "not_ready",
-                reason: Some("engine_dead"),
-            }),
-        )
-            .into_response(),
-    }
+        ),
+    };
+    (
+        code,
+        Json(ReadyBody {
+            status,
+            reason,
+            detail: state.backend.health_detail(),
+        }),
+    )
+        .into_response()
 }
 
 async fn not_found() -> ApiError {
