@@ -426,6 +426,14 @@ impl EngineBackend {
         )
     }
 
+    pub fn spawn_graph_with_tokenizer<G, F>(make: F, models: Vec<String>) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnOnce() -> Result<(G, Tokenizer), tachyon_core::Error> + Send + 'static,
+    {
+        Self::spawn(move || GraphEngine::load_graph_with_tokenizer(make), models)
+    }
+
     /// Spawn a ZAYA engine (`tachyon_engine::zaya`); weights quantize at load
     /// per `TACHYON_ZAYA_BITS`.
     #[cfg(feature = "mlx")]
@@ -905,6 +913,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     ) -> Result<Self, BackendError> {
         let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
         let graph = make_graph().map_err(map_core)?;
+        Self::new(graph, tokenizer).with_env_sampling_defaults()
+    }
+
+    pub fn load_graph_with_tokenizer(
+        make: impl FnOnce() -> Result<(G, Tokenizer), tachyon_core::Error>,
+    ) -> Result<Self, BackendError> {
+        let (graph, tokenizer) = make().map_err(map_core)?;
         Self::new(graph, tokenizer).with_env_sampling_defaults()
     }
 

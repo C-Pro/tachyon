@@ -661,19 +661,30 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             if ablation.is_some() {
                 fail("--ablation needs --backend mlx");
             }
-            let tokenizer = tokenizer
-                .clone()
-                .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("config.json").is_file() {
+            let has_gguf = tachyon_portable::weights::has_gguf(&model_dir);
+            if !has_gguf && !model_dir.join("config.json").is_file() {
                 fail(format!(
                     "checkpoint absent at {} (pass --model)",
                     model_dir.display()
                 ));
             }
-            if !tokenizer.is_file() {
+            let explicit_tokenizer = tokenizer.clone();
+            if !has_gguf {
+                let tok_path = explicit_tokenizer
+                    .clone()
+                    .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+                if !tok_path.is_file() {
+                    fail(format!(
+                        "tokenizer absent at {} (pass --tokenizer)",
+                        tok_path.display()
+                    ));
+                }
+            } else if let Some(ref tok_path) = explicit_tokenizer
+                && !tok_path.is_file()
+            {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
-                    tokenizer.display()
+                    tok_path.display()
                 ));
             }
             eprintln!(
@@ -682,9 +693,20 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             );
             let name = name.to_string();
             let dir = model_dir;
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_portable::PortableGraph::load(&dir, &name),
-                tokenizer,
+            let backend = EngineBackend::spawn_graph_with_tokenizer(
+                move || {
+                    let graph = tachyon_portable::PortableGraph::load(&dir, &name)?;
+                    let tok = match explicit_tokenizer {
+                        Some(p) => tachyon_model::tokenizer::Tokenizer::from_file(&p)?,
+                        None => match graph.gguf_tokenizer()? {
+                            Some(t) => t,
+                            None => tachyon_model::tokenizer::Tokenizer::from_file(
+                                dir.join("tokenizer.json"),
+                            )?,
+                        },
+                    };
+                    Ok((graph, tok))
+                },
                 vec![model_id],
             );
             if !backend.wait_ready(LOAD_TIMEOUT) {
