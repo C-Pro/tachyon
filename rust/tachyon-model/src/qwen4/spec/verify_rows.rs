@@ -40,6 +40,20 @@ const CHUNK: usize = 2;
 /// Positions of one threadgroup of `tachyon_v_mix_up`.
 const UP_CHUNK: usize = 4;
 
+/// `TACHYON_VERIFY_EXACT=0`: the dense projections (GDN and attention
+/// projections, the LM head) run as MLX's multi-row quantized matmul, which
+/// reads each weight tile once for every row. Its per-row reduction differs
+/// from the one-row kernel's in a few outputs per thousand (one bf16 ulp), so
+/// a drafted round can accept a token plain decoding would not pick. The
+/// one-row kernels instead pay a weight's unpacking for every row.
+fn mlx_rows() -> bool {
+    !crate::qwen4::rows::verify_exact()
+}
+
+fn mlx_qmm(x: &MlxArray, w: &MlxArray, s: &MlxArray, b: &MlxArray) -> R<MlxArray> {
+    tachyon_mlx::qmm(x, w, s, Some(b), true, 64, 4, "affine")
+}
+
 /// The compiled kernels for `rows` positions.
 pub(crate) struct RowKernels {
     pub rows: usize,
@@ -133,6 +147,9 @@ impl RowKernels {
         biases: &MlxArray,
         x: &MlxArray,
     ) -> R<MlxArray> {
+        if mlx_rows() {
+            return mlx_qmm(x, weight, scales, biases);
+        }
         self.qmv_chunked(&self.qmv, self.chunk, weight, scales, biases, x)
     }
 
@@ -164,6 +181,16 @@ impl RowKernels {
 
     /// [`Fused::gdn_proj`] for `x` `[1, rows, hidden]`.
     pub fn gdn_proj(&self, fused: &Fused, g: &GatedDeltaNet, x: &MlxArray) -> R<GdnProj> {
+        if mlx_rows() {
+            let f = |l: &QuantLinear| mlx_qmm(x, &l.weight, &l.scales, biases(l)?);
+            let z = f(&g.in_proj_z)?;
+            return Ok(GdnProj {
+                qkv: f(&g.in_proj_qkv)?,
+                z: crate::qwen4::ops::reshape(&z, &[1, self.rows, g.n_v, g.dv])?,
+                b: f(&g.in_proj_b)?,
+                a: f(&g.in_proj_a)?,
+            });
+        }
         let rows = g.conv_dim + g.value_dim + 2 * g.n_v;
         let tiles = rows.div_ceil(8) as u32;
         let (qkv, z, b, a) = (&g.in_proj_qkv, &g.in_proj_z, &g.in_proj_b, &g.in_proj_a);
