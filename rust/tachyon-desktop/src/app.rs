@@ -342,7 +342,7 @@ pub async fn logs(state: State<'_, App>, since: u64) -> Res<LogChunk> {
     Ok(LogChunk { lines, next })
 }
 
-/// The machine facts a bug report asks for, without the host or user name.
+/// The machine facts a bug report asks for, without the host name.
 struct Machine {
     os: String,
     arch: String,
@@ -380,7 +380,10 @@ fn on_off(on: bool) -> &'static str {
 }
 
 /// What Copy diagnostics puts on the clipboard: versions, the machine, the
-/// active profile with the settings' secrets masked, and the log lines.
+/// active profile with the settings' secrets masked, and the log lines. The
+/// home folder is written as `~` everywhere, so the user name in it stays
+/// out of the text; other paths (a model on another disk) are left as they
+/// are, which is why the text is for reading before it is pasted.
 fn diagnostic_text(
     cfg: &Config,
     desktop_version: &str,
@@ -388,6 +391,7 @@ fn diagnostic_text(
     machine: &Machine,
     checkpoint: Option<&str>,
     lines: &[server::LogLine],
+    home: &str,
 ) -> String {
     let p = cfg.profile();
     let mut out = String::new();
@@ -449,22 +453,57 @@ fn diagnostic_text(
         out.push_str(&line.text);
         out.push('\n');
     }
+    // A home of "/" or nothing would rewrite every path.
+    if home.len() > 1 {
+        out = out.replace(home, "~");
+    }
     out
 }
 
+/// How long a diagnostic run of `tachyon-cli` may take before it is killed.
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The last stdout line of `tachyon-cli <arg>`, or `None` when the binary
-/// is missing or fails.
+/// is missing, fails or does not finish within [`CLI_PROBE_TIMEOUT`]. Blocks:
+/// call it off the async executor.
 fn last_line(cli: &Option<PathBuf>, path_env: &str, arg: &str) -> Option<String> {
-    let out = std::process::Command::new(cli.as_deref()?)
+    last_line_within(cli, path_env, arg, CLI_PROBE_TIMEOUT)
+}
+
+fn last_line_within(
+    cli: &Option<PathBuf>,
+    path_env: &str,
+    arg: &str,
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(cli.as_deref()?)
         .arg(arg)
         .env("PATH", path_env)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
         return None;
     }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
     Some(
-        String::from_utf8_lossy(&out.stdout)
+        String::from_utf8_lossy(&out)
             .lines()
             .last()?
             .trim()
@@ -479,11 +518,20 @@ pub async fn diagnostics(state: State<'_, App>) -> Res<String> {
     let cfg = state.store.get();
     let cli = state.cli(&cfg);
     let path_env = state.path_env();
-    let cli_version = last_line(&cli, &path_env, "--version");
-    let probe = last_line(&cli, &path_env, "probe");
+    let (version, probe) = {
+        let (cli, path_env) = (cli.clone(), path_env.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            (
+                last_line(&cli, &path_env, "--version"),
+                last_line(&cli, &path_env, "probe"),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
     let cli = Cli {
         path: cli,
-        version: cli_version,
+        version,
         probe,
     };
     let p = cfg.profile();
@@ -496,6 +544,7 @@ pub async fn diagnostics(state: State<'_, App>) -> Res<String> {
         &machine(),
         Some(&checkpoint),
         &lines,
+        &config::home().display().to_string(),
     ))
 }
 
@@ -509,8 +558,9 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     start_server_with(state, force, true)
 }
 
-/// A start this app makes on its own (the launch preference): the user does
-/// not get a ready notification for it.
+/// A start the user did not ask for as such: the launch preference, a
+/// client's request that wakes an idle server, a chat or an agent launch that
+/// waits for the model itself. No ready notification for it.
 pub fn start_server_quiet(state: &App, force: bool) -> Res<StartOutcome> {
     start_server_with(state, force, false)
 }
@@ -623,7 +673,9 @@ fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutco
     if let Some(i) = launch.args.iter().position(|a| a == "--addr") {
         launch.args[i + 1] = addr.clone();
     }
-    state.server.start(Spawn {
+    // Set before the spawn: the poll loop can see Ready within a tick of it.
+    let before = state.server.set_ready_alert(announce);
+    if let Err(e) = state.server.start(Spawn {
         binary: cli,
         args: launch.args,
         env: launch.env,
@@ -633,9 +685,9 @@ fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutco
         take_lock: backend != "mock",
         ready_line: server::SERVE_READY,
         on_line: None,
-    })?;
-    if announce {
-        state.server.request_ready_alert();
+    }) {
+        state.server.set_ready_alert(before);
+        return Err(e);
     }
     Ok(StartOutcome {
         started: true,
@@ -1711,7 +1763,7 @@ pub fn launch_agent(
         _ if remote => Err("The remote server does not answer.".into()),
         phase => {
             if phase != Phase::Starting {
-                let out = start_server(&state, false)?;
+                let out = start_server_quiet(&state, false)?;
                 if !out.started {
                     return Err(format!(
                         "{} Start the server from the window first.",
@@ -2621,7 +2673,10 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_omit_tokens_and_keep_the_log_lines() {
+    fn diagnostics_mask_the_profile_secrets_and_keep_the_log_lines() {
+        // The secret settings are the ones the diagnostics read; the tokens
+        // kept elsewhere in the config are never read, which the last loop
+        // checks against the whole text.
         let mut cfg = Config::default();
         cfg.hf_token = "hf-secret".into();
         cfg.remote_token = "remote-secret".into();
@@ -2631,11 +2686,15 @@ mod tests {
             token: "client-secret".into(),
             created: 0,
         });
-        cfg.profiles
+        let values = &mut cfg
+            .profiles
             .get_mut("Default")
             .expect("default profile")
-            .values
-            .insert("--mcp-token".into(), "mcp-secret".into());
+            .values;
+        values.insert("--mcp-token".into(), "mcp-secret".into());
+        // A mesh run puts the token in the launch environment.
+        values.insert("--mesh".into(), "worker.local:9101".into());
+        values.insert("TACHYON_MESH_TOKEN".into(), "mesh-secret-0123456789".into());
         let machine = Machine {
             os: "macOS 26.1".into(),
             arch: "aarch64".into(),
@@ -2650,25 +2709,71 @@ mod tests {
             })
             .collect();
         let cli = Cli {
-            path: None,
-            version: None,
+            path: Some(PathBuf::from("/work/ann/bin/tachyon-cli")),
+            version: Some("tachyon-cli 0.1.0".into()),
             probe: Some(r#"{"backends":["mlx"],"mlx":"0.32.5"}"#.into()),
         };
-        let text = diagnostic_text(&cfg, "0.1.0", &cli, &machine, None, &lines);
+        let text = diagnostic_text(
+            &cfg,
+            "0.1.0",
+            &cli,
+            &machine,
+            Some("/work/ann/models/qwen"),
+            &lines,
+            "/work/ann",
+        );
         for secret in [
             "hf-secret",
             "remote-secret",
             "share-secret",
             "client-secret",
             "mcp-secret",
+            "mesh-secret",
         ] {
             assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
         }
         assert!(text.contains("TACHYON_MCP_TOKEN='***'"), "{text}");
+        assert!(text.contains("TACHYON_MESH_TOKEN='***'"), "{text}");
         assert!(text.contains("\"mlx\":\"0.32.5\""), "{text}");
         assert!(text.contains("Apple M4 Pro"), "{text}");
         assert!(text.contains("48.0 GB"), "{text}");
         assert!(text.contains("line 0"), "{text}");
         assert!(text.contains("line 199"), "{text}");
+        // The user name in the home folder stays out; the path keeps its tail.
+        assert!(!text.contains("ann"), "{text}");
+        assert!(text.contains("~/bin/tachyon-cli"), "{text}");
+        assert!(text.contains("~/models/qwen"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_cli_probe_is_killed_and_a_working_one_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tachyon-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Some(p)
+        };
+        let ok = script("ok", "echo noise; echo tachyon-cli 1.2.3");
+        assert_eq!(
+            last_line(&ok, "/usr/bin:/bin", "--version").as_deref(),
+            Some("tachyon-cli 1.2.3")
+        );
+        let fails = script("fails", "echo x; exit 3");
+        assert_eq!(last_line(&fails, "/usr/bin:/bin", "probe"), None);
+        let hung = script("hung", "exec sleep 60");
+        let t0 = Instant::now();
+        let short = Duration::from_millis(300);
+        assert_eq!(
+            last_line_within(&hung, "/usr/bin:/bin", "probe", short),
+            None
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(last_line(&None, "", "probe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

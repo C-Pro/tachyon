@@ -8,6 +8,8 @@ A small tray app for macOS, Windows and Linux that downloads models, configures 
 - Server: preflight before start (binary found, port free, checkpoint on disk, memory against the checkpoint size), live metrics from `/metrics`, logs, a test prompt. The server is stopped with SIGTERM so it can write prefix snapshots, then SIGKILL after 15 s.
 - One copy of the weights: the app takes the same `/tmp/tachyon-qwen4.lock` as the on-demand launcher, refuses a busy port, and shows a server it did not start as "External".
 - Chat: a plain chat tab over `/v1/chat/completions` with streaming, folded reasoning, Markdown and code copy, per-chat temperature, max tokens and reasoning effort. Sending starts the server if it is stopped. Chats stay in memory unless Keep chats is on.
+- Notifications: the app tells you, in the window and, while the window is not in front, as a system notification, when the server is ready after a start you asked for (Start or Restart in the window, the tray or `tachyon-desktop` control; not the start on launch, a client's request that wakes an idle server, a chat or an agent launch, which show their own progress), when it stops unexpectedly, and once when a model download finishes or fails.
+- Logs: the Logs page shows the server's output. Copy diagnostics puts a text for a bug report on the clipboard: the app and engine versions, the OS, chip and memory, the backend and the active profile's settings with secrets (the MCP and mesh tokens) masked, the launch command, the engine's `probe` line and the last 200 log lines. The home folder is written as `~`; other paths and the log lines can still name folders and models, so read it before you paste it. Hugging Face, remote and client tokens and the pins are not in it.
 - Quick prompt: a global shortcut opens a small window over any app; Enter asks, Enter again copies the answer and closes, Esc stops or closes.
 - Memory guard: watches swap growth while the server runs and warns at 1 GB a minute; at 3 GB a minute, or with almost no memory left, it warns again or, if set to, stops a server the app started. Idle stop frees the model's memory after a set time without requests. With nice mode on (Settings, Nice mode) the server backs off by itself, the guard only warns, and a server that gave its memory back under pressure (exit code 75) shows as stopped with a notice; the Server page shows the nice level and its reasons.
 - Start on the first request: the app listens at the profile's address and runs the server on a loopback port of its own. A request that needs the model starts it and waits for it; health checks and model lists get an answer from the app while it is stopped, so polling clients do not load it. Idle stop unloads it again (turning this on sets 15 min when idle stop was off).
@@ -90,8 +92,9 @@ when the server starts. Unpin, or removing the client, deletes the file at
 once, and Storage's Clear deletes every pin, and the leftover of an
 interrupted write, whether the server runs or not.
 
-The app does not copy pins anywhere else: the server log on the Logs page
-holds only a line saying how many pinned prefixes were warmed.
+The app does not copy pins anywhere else: neither the server log on the Logs
+page, which holds only a line saying how many pinned prefixes were warmed, nor
+Copy diagnostics includes them.
 
 ## Preferences
 

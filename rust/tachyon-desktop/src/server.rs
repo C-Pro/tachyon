@@ -478,10 +478,11 @@ impl Server {
         std::mem::take(&mut self.inner.lock().unwrap().nice_exit)
     }
 
-    /// A start the user asked for instead of the launch preference: the
-    /// poll loop announces the next Ready.
-    pub fn request_ready_alert(&self) {
-        self.inner.lock().unwrap().announce_ready = true;
+    /// Whether the next Ready is announced: true for a start the user asked
+    /// for, false for one the app or a client's request made. Returns the
+    /// previous value so a start that fails to spawn can put it back.
+    pub fn set_ready_alert(&self, on: bool) -> bool {
+        std::mem::replace(&mut self.inner.lock().unwrap().announce_ready, on)
     }
 
     /// Takes the ready alert; one request is announced once.
@@ -912,8 +913,12 @@ mod tests {
     fn a_ready_alert_is_delivered_once() {
         let server = Server::named("test");
         assert!(!server.take_ready_alert());
-        server.request_ready_alert();
+        assert!(!server.set_ready_alert(true));
         assert!(server.take_ready_alert());
+        assert!(!server.take_ready_alert());
+        // A later start that is not the user's withdraws an earlier request.
+        server.set_ready_alert(true);
+        assert!(server.set_ready_alert(false));
         assert!(!server.take_ready_alert());
     }
 }
