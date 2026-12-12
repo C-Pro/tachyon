@@ -21,7 +21,6 @@ use tachyon_serve::{
 mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
-#[cfg(feature = "mlx")]
 mod plan;
 mod report;
 
@@ -68,13 +67,7 @@ fn main() {
         "probe" => probe(),
         "knobs" => knobs(),
         "serve" => serve(),
-        #[cfg(feature = "mlx")]
         "plan" => plan::run(),
-        #[cfg(not(feature = "mlx"))]
-        "plan" => {
-            eprintln!("tachyon plan: needs the mlx backend");
-            std::process::exit(2);
-        }
         "report" => report::run(),
         "doctor" => doctor::run(),
         #[cfg(feature = "mlx")]
@@ -229,8 +222,9 @@ fn usage() {
          and the routed experts it reads on demand, the KV cache at the configured\n\
          context, and the runtime overhead, checked against TACHYON_MEM_BUDGET or\n\
          this machine's memory. An over-budget plan fails before a weight byte is\n\
-         read; --force-load loads anyway and says so. `tachyon-cli plan` prints the\n\
-         same plan without loading (--json for the desktop).\n\
+         read and exits 1 (2 for an invalid knob); --force-load loads anyway and says\n\
+         so. `tachyon-cli plan` prints the same plan without loading (exit 0 fits,\n\
+         1 does not fit, 2 error; --json for the desktop).\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
@@ -464,6 +458,11 @@ fn serve() {
         fail("--ablation-default needs --ablation FILE");
     }
 
+    match tachyon_engine::nice::start_from_env(nice) {
+        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
+        Ok(None) => {}
+        Err(e) => fail(format!("nice mode: {e}")),
+    }
     #[cfg(feature = "mesh")]
     let mesh_on = !mesh_args.peers.is_empty();
     #[cfg(not(feature = "mesh"))]
@@ -490,23 +489,21 @@ fn serve() {
                 eprintln!("tachyon serve: memory plan: {advice}");
             }
         }
-        let decision = match &described {
-            Ok(plan) => plan::verdict(plan, force_load),
-            Err(error) => plan::failed_verdict(error, force_load),
-        };
-        match decision {
-            plan::Verdict::Load => {}
-            plan::Verdict::Override(why) => {
+        match plan::decide(&described, force_load) {
+            plan::Decision::Load => {}
+            plan::Decision::Override(why) => {
                 eprintln!("tachyon serve: --force-load: ignoring the memory plan: {why}");
             }
-            plan::Verdict::Refuse(why) => fail(why),
+            // The planner could not read this checkpoint: that is its gap, so
+            // serve loads and lets the loader judge the files.
+            plan::Decision::Unplanned(why) => {
+                eprintln!("tachyon serve: memory plan unavailable ({why}); loading without it");
+            }
+            plan::Decision::Refuse { why, code } => {
+                eprintln!("tachyon serve: {why}");
+                std::process::exit(code);
+            }
         }
-    }
-
-    match tachyon_engine::nice::start_from_env(nice) {
-        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
-        Ok(None) => {}
-        Err(e) => fail(format!("nice mode: {e}")),
     }
     let state = match backend_kind.as_str() {
         #[cfg(feature = "mesh")]

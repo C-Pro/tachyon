@@ -8,39 +8,34 @@
 //! the load, fed sizes read from the checkpoint's row layout instead of MLX's
 //! allocator. Without a budget the plan is the resident one: every weight in
 //! memory, checked against this machine's RAM.
+//!
+//! This file is plain arithmetic and the decisions built on it (what `plan`
+//! prints and exits with, whether `serve` loads), so it builds and is tested
+//! without MLX. Reading the checkpoint headers needs the MLX build's model
+//! crate and lives in `plan/headers.rs`.
 
-use std::path::{Path, PathBuf};
+// Without MLX nothing calls `serve`'s half of this file; the tests still do.
+#![cfg_attr(not(feature = "mlx"), allow(dead_code))]
+
+#[cfg(feature = "mlx")]
+mod headers;
+
+#[cfg(feature = "mlx")]
+pub use headers::resolve;
+
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tachyon_core::config::LayerType;
-use tachyon_engine::decode::{DEFAULT_PREFILL_CHUNK, MAX_PREFILL_CHUNK};
-use tachyon_model::load::{SanitizeOptions, WeightMap, load_dir, sanitize};
-use tachyon_model::qwen4::Qwen4Config;
-use tachyon_model::qwen4::budget::{
-    ACT_BYTES_PER_ROW, BudgetRequest, DEFAULT_MAX_CONTEXT, ModelSizes, OVERHEAD_BYTES,
-    Plan as Split, context_cap, process_footprint,
-};
-use tachyon_model::qwen4::moe_cache::{ExpertLayout, SideMode};
 
-/// MLX's cache of freed buffers without `TACHYON_CACHE_LIMIT_MB`, as the
-/// engine caps it ([`tachyon_engine::decode`]).
-const DEFAULT_CACHE_MB: usize = 1024;
 /// Kept free for the system and other apps when the plan is checked against
 /// this machine's RAM: what the desktop's old start check reserved.
-const SYSTEM_RESERVE: usize = 2_000_000_000;
-
-/// What the checkpoint's headers say it needs, and the bytes of its routed
-/// experts (the part a budget can keep on disk).
-struct Sizes {
-    model: ModelSizes,
-    expert_bytes: usize,
-}
+pub const SYSTEM_RESERVE: usize = 2_000_000_000;
 
 /// This machine's memory, bytes.
 #[derive(Clone, Copy, Debug, Default)]
-struct Machine {
-    total: Option<usize>,
-    available: Option<usize>,
+pub struct Machine {
+    pub total: Option<usize>,
+    pub available: Option<usize>,
 }
 
 /// One plan, ready to print and compare.
@@ -59,6 +54,9 @@ pub struct Plan {
     pub expert_bytes: usize,
     pub resident_weights: usize,
     pub streamed_weights: usize,
+    /// The speculative draft model (`TACHYON_DFLASH`, else `TACHYON_MTP`): its
+    /// weights are resident on top of the checkpoint's.
+    pub drafter: usize,
     pub records: usize,
     pub records_resident: usize,
     pub kv: usize,
@@ -72,20 +70,92 @@ pub struct Plan {
     pub max_context: usize,
     pub prefill_chunk: usize,
     pub prefix_slots: usize,
-    /// Memory the plan holds: resident weights plus state and runtime.
+    /// Memory the plan holds: resident weights, draft model, state and runtime.
     pub total: usize,
     pub fits: bool,
     pub advice: Option<String>,
     pub warnings: Vec<String>,
 }
 
-fn gb(bytes: usize) -> f64 {
+/// Why no plan came out; `serve` and `plan` treat the kinds differently.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanError {
+    /// A knob the plan reads has an invalid value (`TACHYON_MEM_BUDGET=abc`).
+    /// The loader would reject it too.
+    Invalid(String),
+    /// The planner ran and the budget cannot hold the model: a computed
+    /// over-budget plan, with the breakdown.
+    DoesNotFit(String),
+    /// The checkpoint's headers could not be turned into a plan (an unknown
+    /// layout, an unreadable shard header): a gap in the planner, not a
+    /// verdict on the machine. The loader gives the authoritative error.
+    Unavailable(String),
+}
+
+impl PlanError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(m) | Self::DoesNotFit(m) | Self::Unavailable(m) => m,
+        }
+    }
+}
+
+/// Everything an unbudgeted plan needs, as plain numbers resolved from the
+/// checkpoint and the environment.
+#[derive(Clone, Debug, Default)]
+pub struct Resident {
+    pub dense: usize,
+    pub expert_bytes: usize,
+    /// Weight bytes the loader serves as file-backed views
+    /// (`TACHYON_WEIGHTS_MMAP=1`); a subset of `dense + expert_bytes`.
+    pub mapped: usize,
+    pub drafter: usize,
+    pub host: usize,
+    pub records: usize,
+    pub kv: usize,
+    pub state: usize,
+    pub snapshots: usize,
+    pub scratch: usize,
+    pub mlx_cache: usize,
+    pub overhead: usize,
+    pub max_context: usize,
+    pub prefill_chunk: usize,
+    pub prefix_slots: usize,
+}
+
+/// A budgeted plan: the split `TACHYON_MEM_BUDGET` produced and what it keeps
+/// of the experts.
+#[derive(Clone, Debug, Default)]
+pub struct Budgeted {
+    pub budget: usize,
+    pub dense: usize,
+    pub expert_bytes: usize,
+    /// Expert bytes the cache holds in memory (pinned sides plus slots).
+    pub resident_experts: usize,
+    pub drafter: usize,
+    pub records: usize,
+    pub records_resident: usize,
+    pub kv: usize,
+    pub state: usize,
+    pub snapshots: usize,
+    pub scratch: usize,
+    pub mlx_cache: usize,
+    pub prefetch: usize,
+    pub overhead: usize,
+    pub host: usize,
+    pub max_context: usize,
+    pub prefill_chunk: usize,
+    pub prefix_slots: usize,
+    pub warnings: Vec<String>,
+}
+
+pub fn gb(bytes: usize) -> f64 {
     bytes as f64 / 1e9
 }
 
 impl Plan {
-    /// Everything but the resident weights: the KV/state copies, snapshots,
-    /// scratch, MLX cache, read buffers, process overhead and host footprint.
+    /// Everything but the weights: the KV/state copies, snapshots, scratch,
+    /// MLX cache, read buffers, process overhead and host footprint.
     fn runtime(&self) -> usize {
         self.state
             + self.snapshots
@@ -105,6 +175,11 @@ impl Plan {
                 self.records_resident, self.records
             )
         };
+        let drafter = if self.drafter == 0 {
+            String::new()
+        } else {
+            format!(" + {:.2} GB draft model", gb(self.drafter))
+        };
         let on_disk = if self.streamed_weights == 0 {
             String::new()
         } else {
@@ -114,7 +189,7 @@ impl Plan {
             )
         };
         format!(
-            "memory plan: {:.2} GB resident = {:.2} GB weights{resident} + {:.2} GB KV at {} tokens \
+            "memory plan: {:.2} GB resident = {:.2} GB weights{resident}{drafter} + {:.2} GB KV at {} tokens \
              + {:.2} GB state and runtime{on_disk}; budget {:.2} GB ({}) {}",
             gb(self.total),
             gb(self.resident_weights),
@@ -145,8 +220,13 @@ impl Plan {
             "set TACHYON_MEM_BUDGET to keep cold experts on disk, or lower TACHYON_PREFIX_SLOTS \
              or TACHYON_PREFILL_CHUNK"
         };
+        let drafter = if self.drafter == 0 {
+            String::new()
+        } else {
+            format!(", {:.2} GB draft model", gb(self.drafter))
+        };
         format!(
-            "the memory plan needs {:.2} GB ({:.2} GB weights resident, {:.2} GB KV at {} tokens, \
+            "the memory plan needs {:.2} GB ({:.2} GB weights resident{drafter}, {:.2} GB KV at {} tokens, \
              {:.2} GB state and runtime) and {limit}; {flags}, or pass --force-load to load anyway",
             gb(self.total),
             gb(self.resident_weights),
@@ -168,6 +248,7 @@ impl Plan {
             "weights_bytes": self.dense + self.expert_bytes,
             "resident_weights_bytes": self.resident_weights,
             "streamed_weights_bytes": self.streamed_weights,
+            "drafter_bytes": self.drafter,
             "kv_bytes": self.kv,
             "max_context": self.max_context,
             "prefill_chunk": self.prefill_chunk,
@@ -182,56 +263,58 @@ impl Plan {
     }
 
     /// The split over `TACHYON_MEM_BUDGET`, as the loader applies it.
-    fn budgeted(split: Split, sizes: &Sizes, machine: Machine) -> Self {
-        let m = &sizes.model;
-        let records = split.layers * split.layer_experts;
-        let records_resident = split.capacity.min(records);
-        let (record, pinned) = match split.side_mode {
-            SideMode::Layer => (m.record_layer, m.total_side),
-            SideMode::Expert => (m.record_expert, 0),
-        };
-        let resident_experts = (pinned + records_resident * record).min(sizes.expert_bytes);
-        let resident_weights = split.dense + resident_experts;
-        let streamed_weights = sizes.expert_bytes - resident_experts;
+    pub fn budgeted(b: Budgeted, machine: Machine) -> Self {
+        let resident_weights = b.dense + b.resident_experts;
+        let streamed_weights = b.expert_bytes.saturating_sub(b.resident_experts);
         let total = resident_weights
-            + split.state
-            + split.snapshots
-            + split.scratch
-            + split.mlx_cache
-            + split.prefetch
-            + split.overhead
-            + split.host;
+            + b.drafter
+            + b.state
+            + b.snapshots
+            + b.scratch
+            + b.mlx_cache
+            + b.prefetch
+            + b.overhead
+            + b.host;
         let mut plan = Self {
-            budget: split.budget,
+            budget: b.budget,
             source: "TACHYON_MEM_BUDGET",
             machine_total: machine.total,
             budgeted: true,
-            dense: split.dense,
-            expert_bytes: sizes.expert_bytes,
+            dense: b.dense,
+            expert_bytes: b.expert_bytes,
             resident_weights,
             streamed_weights,
-            records,
-            records_resident,
-            kv: m.kv_bytes_per_token * split.max_context,
-            state: split.state,
-            snapshots: split.snapshots,
-            scratch: split.scratch,
-            mlx_cache: split.mlx_cache,
-            prefetch: split.prefetch,
-            overhead: split.overhead,
-            host: split.host,
-            max_context: split.max_context,
-            prefill_chunk: split.prefill_chunk,
-            prefix_slots: split.prefix_slots,
+            drafter: b.drafter,
+            records: b.records,
+            records_resident: b.records_resident,
+            kv: b.kv,
+            state: b.state,
+            snapshots: b.snapshots,
+            scratch: b.scratch,
+            mlx_cache: b.mlx_cache,
+            prefetch: b.prefetch,
+            overhead: b.overhead,
+            host: b.host,
+            max_context: b.max_context,
+            prefill_chunk: b.prefill_chunk,
+            prefix_slots: b.prefix_slots,
             total,
             fits: true,
             advice: None,
-            warnings: split.warnings(tachyon_mlx::recommended_working_set()),
+            warnings: b.warnings,
         };
-        plan.fits = plan.total <= plan.budget
+        // The budget sizes the loader's cache and does not know the draft
+        // model, so only the machine limit sees it.
+        plan.fits = total - b.drafter <= plan.budget
             && machine
                 .total
-                .is_none_or(|t| plan.total <= t.saturating_sub(SYSTEM_RESERVE));
+                .is_none_or(|t| total <= t.saturating_sub(SYSTEM_RESERVE));
+        if b.drafter > 0 {
+            plan.warnings.push(format!(
+                "the {:.2} GB draft model is held on top of TACHYON_MEM_BUDGET",
+                gb(b.drafter)
+            ));
+        }
         if let Some(total) = machine.total
             && plan.total > total.saturating_sub(SYSTEM_RESERVE)
         {
@@ -245,26 +328,22 @@ impl Plan {
         plan
     }
 
-    /// Every weight in memory: the no-budget plan.
-    fn resident(sizes: &Sizes, machine: Machine) -> Self {
-        let m = &sizes.model;
-        let max_context = m.context_cap.clamp(1, DEFAULT_MAX_CONTEXT);
-        let prefix_slots = prefix_slots();
-        let kv = m.kv_bytes_per_token * max_context;
-        let state = 2 * (m.state_bytes + kv);
-        let snapshots = prefix_slots * (m.state_bytes + kv);
-        let prefill_chunk = prefill_chunk();
-        let scratch = prefill_chunk * ACT_BYTES_PER_ROW;
-        let mlx_cache = cache_limit();
-        let records = m.n_layers * m.n_experts;
-        let total = m.dense
-            + sizes.expert_bytes
-            + state
-            + snapshots
-            + scratch
-            + mlx_cache
-            + OVERHEAD_BYTES
-            + m.host;
+    /// Every weight in memory, except what the loader maps from the files:
+    /// the no-budget plan.
+    pub fn resident(r: Resident, machine: Machine) -> Self {
+        let weights = r.dense + r.expert_bytes;
+        // File-backed views are paged in and out by the kernel, not held in
+        // memory the process owns, so they behave like streamed weights.
+        let mapped = r.mapped.min(weights);
+        let resident_weights = weights - mapped;
+        let total = resident_weights
+            + r.drafter
+            + r.state
+            + r.snapshots
+            + r.scratch
+            + r.mlx_cache
+            + r.overhead
+            + r.host;
         let budget = machine
             .total
             .map_or(total, |total| total.saturating_sub(SYSTEM_RESERVE));
@@ -273,23 +352,24 @@ impl Plan {
             source: "this machine, 2 GB reserved",
             machine_total: None,
             budgeted: false,
-            dense: m.dense,
-            expert_bytes: sizes.expert_bytes,
-            resident_weights: m.dense + sizes.expert_bytes,
-            streamed_weights: 0,
-            records,
-            records_resident: records,
-            kv,
-            state,
-            snapshots,
-            scratch,
-            mlx_cache,
+            dense: r.dense,
+            expert_bytes: r.expert_bytes,
+            resident_weights,
+            streamed_weights: mapped,
+            drafter: r.drafter,
+            records: r.records,
+            records_resident: r.records,
+            kv: r.kv,
+            state: r.state,
+            snapshots: r.snapshots,
+            scratch: r.scratch,
+            mlx_cache: r.mlx_cache,
             prefetch: 0,
-            overhead: OVERHEAD_BYTES,
-            host: m.host,
-            max_context,
-            prefill_chunk,
-            prefix_slots,
+            overhead: r.overhead,
+            host: r.host,
+            max_context: r.max_context,
+            prefill_chunk: r.prefill_chunk,
+            prefix_slots: r.prefix_slots,
             total,
             fits: machine
                 .total
@@ -300,6 +380,12 @@ impl Plan {
         if machine.total.is_none() {
             plan.warnings
                 .push("this machine's memory could not be read; the plan was not checked".into());
+        }
+        if mapped > 0 {
+            plan.warnings.push(format!(
+                "TACHYON_WEIGHTS_MMAP=1: {:.2} GB of weights are mapped from the checkpoint and paged by the system, not counted as resident; a machine below the plan's total runs with paging",
+                gb(mapped)
+            ));
         }
         plan.advice = available_advice(&plan, machine);
         plan
@@ -320,91 +406,7 @@ fn available_advice(plan: &Plan, machine: Machine) -> Option<String> {
         })
 }
 
-/// PLE n-gram tables the loader reads through a host file instead of MLX
-/// (`TACHYON_PLE_HOST`, on by default): 11.5 GB of the checkpoint that is never
-/// device memory. `TACHYON_PLE_HOST=0` keeps them on the device, so they count.
-fn host_mapped_bytes(map: &WeightMap, host_rows: bool) -> u64 {
-    if !host_rows {
-        return 0;
-    }
-    map.tensors
-        .iter()
-        .filter(|(name, _)| name.contains(".ngram_embedding."))
-        .map(|(_, view)| view.nbytes())
-        .sum()
-}
-
-fn context_for(cfg: &Qwen4Config, map: &WeightMap) -> usize {
-    context_cap(cfg.indexer_budget, dense_long_cap(), qsa_active(cfg, map))
-}
-
-/// `TACHYON_DENSE_LONG`, as the model reads it.
-fn dense_long_cap() -> usize {
-    match std::env::var("TACHYON_DENSE_LONG") {
-        Ok(v) if v == "1" => usize::MAX,
-        Ok(v) => v.parse().unwrap_or(0),
-        Err(_) => 0,
-    }
-}
-
-/// Every full-attention layer has its QSA indexer and QSA is on.
-fn qsa_active(cfg: &Qwen4Config, map: &WeightMap) -> bool {
-    if !tachyon_model::qwen4::qsa::enabled() {
-        return false;
-    }
-    let mut full = 0;
-    for (index, layer) in cfg.layer_types.iter().enumerate() {
-        if *layer != LayerType::FullAttention {
-            continue;
-        }
-        full += 1;
-        if map
-            .get(&format!(
-                "model.layers.{index}.self_attn.indexer.index_qk_proj.weight"
-            ))
-            .is_none()
-        {
-            return false;
-        }
-    }
-    full > 0
-}
-
-/// `TACHYON_PREFILL_CHUNK`, as the engine reads it.
-fn prefill_chunk() -> usize {
-    match std::env::var("TACHYON_PREFILL_CHUNK") {
-        Ok(v) => match v.trim().parse::<usize>() {
-            Ok(n) if (1..=MAX_PREFILL_CHUNK).contains(&n) => n,
-            Ok(n) if n > MAX_PREFILL_CHUNK => MAX_PREFILL_CHUNK,
-            _ => DEFAULT_PREFILL_CHUNK,
-        },
-        Err(_) => DEFAULT_PREFILL_CHUNK,
-    }
-}
-
-/// Prefix snapshots the engine keeps without a budget (`TACHYON_PREFIX_SLOTS`,
-/// default 8), none with `TACHYON_PREFIX=0`.
-fn prefix_slots() -> usize {
-    if std::env::var("TACHYON_PREFIX").is_ok_and(|v| v == "0") {
-        return 0;
-    }
-    std::env::var("TACHYON_PREFIX_SLOTS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(8)
-        .max(1)
-}
-
-/// `TACHYON_CACHE_LIMIT_MB` (default 1024), as the engine reads it.
-fn cache_limit() -> usize {
-    std::env::var("TACHYON_CACHE_LIMIT_MB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_CACHE_MB)
-        << 20
-}
-
-fn machine() -> Machine {
+pub fn machine() -> Machine {
     let memory = crate::report::device::memory();
     let get = |key: &str| memory[key].as_u64().and_then(|v| usize::try_from(v).ok());
     Machine {
@@ -413,74 +415,103 @@ fn machine() -> Machine {
     }
 }
 
-/// Read the checkpoint's headers and split the plan.
-pub fn resolve(dir: &Path) -> Result<Plan, String> {
-    let cfg = Qwen4Config::from_dir(dir).map_err(|e| e.to_string())?;
-    let store = load_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let map = sanitize(&store, &SanitizeOptions::default())
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let layout = ExpertLayout::from_store(&store, &map, &cfg).map_err(|e| e.to_string())?;
-    let expert_bytes = usize::try_from(
-        layout
-            .total_weight_bytes()
-            .map_err(|e| e.to_string())?
-            .checked_add(layout.total_side_bytes().map_err(|e| e.to_string())?)
-            .ok_or("the checkpoint's expert bytes overflow")?,
-    )
-    .map_err(|_| "the checkpoint's expert bytes do not fit this build")?;
-    let dense = usize::try_from(
-        map.total_bytes
-            .saturating_sub(expert_bytes as u64)
-            .saturating_sub(host_mapped_bytes(
-                &map,
-                std::env::var("TACHYON_PLE_HOST").map_or(true, |v| v != "0"),
-            )),
-    )
-    .map_err(|_| "the checkpoint's dense bytes do not fit this build")?;
-    let host = process_footprint().unwrap_or(0);
-    let sizes = ModelSizes::from_model(&cfg, &layout, dense, context_for(&cfg, &map), host)
-        .map_err(|e| e.to_string())?;
-    let sizes = Sizes {
-        model: sizes,
-        expert_bytes,
-    };
-    let machine = machine();
-    match BudgetRequest::from_env().map_err(|e| e.to_string())? {
-        Some(request) => {
-            let split = tachyon_model::qwen4::budget::plan(&request, &sizes.model)
-                .map_err(|e| e.to_string())?;
-            Ok(Plan::budgeted(split, &sizes, machine))
-        }
-        None => Ok(Plan::resident(&sizes, machine)),
-    }
+#[cfg(not(feature = "mlx"))]
+pub fn resolve(_dir: &std::path::Path) -> Result<Plan, PlanError> {
+    Err(PlanError::Unavailable("needs the mlx backend".into()))
 }
 
-/// What `serve` does with a plan.
+/// What `serve` does with the outcome of planning.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Verdict {
+pub enum Decision {
+    /// The plan fits: load.
     Load,
-    /// `--force-load`: the plan does not fit and the override was asked for.
+    /// `--force-load` and the plan does not fit (or its knobs are invalid):
+    /// load, and say why the plan was ignored.
     Override(String),
-    Refuse(String),
+    /// No plan could be made for a reason that is not the machine's: load
+    /// without the check, and warn. The loader reports its own errors.
+    Unplanned(String),
+    /// Stop before reading a weight byte, with the exit code of the contract
+    /// below.
+    Refuse { why: String, code: i32 },
 }
 
-pub fn verdict(plan: &Plan, force: bool) -> Verdict {
-    if plan.fits {
-        Verdict::Load
-    } else if force {
-        Verdict::Override(plan.failure())
+/// The exit contract of `plan` and of `serve`'s refusal: 0 fits (or no check
+/// was possible), 1 the computed plan does not fit, 2 an error: a bad
+/// argument, an invalid knob, or (for `plan` only) a checkpoint it cannot plan.
+pub const EXIT_DOES_NOT_FIT: i32 = 1;
+pub const EXIT_ERROR: i32 = 2;
+
+pub fn decide(planned: &Result<Plan, PlanError>, force: bool) -> Decision {
+    let (why, code) = match planned {
+        Ok(plan) if plan.fits => return Decision::Load,
+        Ok(plan) => (plan.failure(), EXIT_DOES_NOT_FIT),
+        Err(PlanError::DoesNotFit(m)) => (m.clone(), EXIT_DOES_NOT_FIT),
+        Err(PlanError::Invalid(m)) => (m.clone(), EXIT_ERROR),
+        // Fail open: the planner is a pre-flight check, and its own gaps must
+        // not block a serve the loader can run.
+        Err(PlanError::Unavailable(m)) => return Decision::Unplanned(m.clone()),
+    };
+    if force {
+        Decision::Override(why)
     } else {
-        Verdict::Refuse(plan.failure())
+        Decision::Refuse { why, code }
     }
 }
 
-/// No plan could be made (a malformed budget or a checkpoint whose headers do
-/// not split): `--force-load` still asks to load, and the message is logged.
-pub fn failed_verdict(error: &str, force: bool) -> Verdict {
-    if force {
-        Verdict::Override(error.to_string())
-    } else {
-        Verdict::Refuse(error.to_string())
+/// What `tachyon-cli plan` writes and exits with.
+#[derive(Debug, PartialEq)]
+pub struct Rendered {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: i32,
+}
+
+pub fn render(planned: &Result<Plan, PlanError>, json: bool) -> Rendered {
+    match planned {
+        Ok(plan) if json => Rendered {
+            stdout: format!("{}\n", plan.json()),
+            stderr: String::new(),
+            code: if plan.fits { 0 } else { EXIT_DOES_NOT_FIT },
+        },
+        Ok(plan) => {
+            let mut stdout = format!("{}\n", plan.summary());
+            if let Some(advice) = &plan.advice {
+                stdout.push_str(advice);
+                stdout.push('\n');
+            }
+            Rendered {
+                stdout,
+                stderr: if plan.fits {
+                    String::new()
+                } else {
+                    format!("tachyon plan: {}\n", plan.failure())
+                },
+                code: if plan.fits { 0 } else { EXIT_DOES_NOT_FIT },
+            }
+        }
+        Err(error) => {
+            let code = match error {
+                PlanError::DoesNotFit(_) => EXIT_DOES_NOT_FIT,
+                _ => EXIT_ERROR,
+            };
+            let message = error.message();
+            if json {
+                let body =
+                    json!({"schema": 1, "fits": false, "summary": message, "failure": message});
+                Rendered {
+                    stdout: format!("{body}\n"),
+                    stderr: String::new(),
+                    code,
+                }
+            } else {
+                Rendered {
+                    stdout: String::new(),
+                    stderr: format!("tachyon plan: {message}\n"),
+                    code,
+                }
+            }
+        }
     }
 }
 
@@ -499,38 +530,15 @@ pub fn run() {
             }
             other => {
                 eprintln!("tachyon plan: unknown argument {other:?}");
-                std::process::exit(2);
+                std::process::exit(EXIT_ERROR);
             }
         }
     }
-    match resolve(&dir) {
-        Ok(plan) => {
-            if json {
-                println!("{}", plan.json());
-            } else {
-                println!("{}", plan.summary());
-                if let Some(advice) = &plan.advice {
-                    println!("{advice}");
-                }
-            }
-            if !plan.fits {
-                if !json {
-                    eprintln!("tachyon plan: {}", plan.failure());
-                }
-                std::process::exit(1);
-            }
-        }
-        Err(error) => {
-            if json {
-                println!(
-                    "{}",
-                    json!({"schema": 1, "fits": false, "summary": error, "failure": error})
-                );
-            } else {
-                eprintln!("tachyon plan: {error}");
-            }
-            std::process::exit(2);
-        }
+    let out = render(&resolve(&dir), json);
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    if out.code != 0 {
+        std::process::exit(out.code);
     }
 }
 
@@ -538,184 +546,248 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    /// Qwen4-35B-A3B's numbers, as `budget.rs` tests them.
-    fn sizes() -> Sizes {
-        Sizes {
-            model: ModelSizes {
-                dense: 1_600_000_000,
-                record_expert: 3 * 524_288 + 6 * 32_768,
-                record_layer: 3 * 524_288,
-                total_side: 40 * 256 * 6 * 32_768,
-                n_experts: 256,
-                top_k: 8,
-                n_layers: 40,
-                kv_bytes_per_token: 10 * 2 * 2 * 256 * 2,
-                state_bytes: 30 * (32 * 128 * 128 * 4 + 3 * 8192 * 2),
-                context_cap: 2048,
-                host: 0,
-            },
-            expert_bytes: 40 * 256 * (3 * 524_288 + 6 * 32_768),
-        }
-    }
+    const GIB: usize = 1 << 30;
 
-    fn view(bytes: &[u64]) -> tachyon_model::load::TensorView {
-        tachyon_model::load::TensorView {
-            dtype: tachyon_core::DType::U32,
-            shape: vec![bytes.iter().map(|b| (b / 4) as usize).sum()],
-            segments: bytes
-                .iter()
-                .map(|b| tachyon_model::load::Segment {
-                    file: 0,
-                    offset: 0,
-                    len: *b,
-                })
-                .collect(),
-            fold: Default::default(),
-        }
-    }
-
-    #[test]
-    fn host_mapped_ngram_tables_are_not_device_memory() {
-        let mut tensors = std::collections::BTreeMap::new();
-        tensors.insert(
-            "model.layers.1.ple.ple_embedding.ngram_embedding.weight".into(),
-            view(&[100, 200]),
-        );
-        tensors.insert(
-            "model.layers.1.ple.ple_embedding.ngram_embedding.scales".into(),
-            view(&[10]),
-        );
-        tensors.insert("model.layers.1.ple.key_proj.weight".into(), view(&[7]));
-        let map = WeightMap {
-            total_bytes: 317,
-            tensors,
-            source_tensors: 4,
-            skipped_vision: 0,
-            skipped_vision_bytes: 0,
-            merged: 1,
-        };
-        assert_eq!(host_mapped_bytes(&map, true), 310);
-        assert_eq!(host_mapped_bytes(&map, false), 0);
-    }
-
-    #[test]
-    fn a_budgeted_plan_keeps_the_sum_inside_the_budget() {
-        let sizes = sizes();
-        let request = BudgetRequest {
-            budget: 8_000_000_000,
+    /// Qwen4-35B-A3B 4-bit: the resident plan is 28.5 GB.
+    fn qwen4() -> Resident {
+        Resident {
+            dense: 1_600_000_000,
+            expert_bytes: 24_200_000_000,
+            records: 40 * 256,
+            kv: 600_000_000,
+            state: 700_000_000,
+            snapshots: 400_000_000,
+            scratch: 400_000_000,
+            mlx_cache: 1 << 30,
+            overhead: 96 << 20,
+            host: 0,
+            max_context: 32_768,
+            prefill_chunk: 2048,
+            prefix_slots: 8,
             ..Default::default()
-        };
-        let split = tachyon_model::qwen4::budget::plan(&request, &sizes.model).unwrap();
-        let plan = Plan::budgeted(split, &sizes, Machine::default());
-        eprintln!("{}", plan.summary());
-        assert!(plan.fits, "{}", plan.summary());
-        assert!(plan.total <= plan.budget, "{}", plan.summary());
-        assert_eq!(plan.records, 40 * 256);
-        assert!(plan.records_resident < plan.records, "{}", plan.summary());
-        assert!(plan.streamed_weights > 0, "{}", plan.summary());
-        assert!(plan.summary().contains("read on demand"));
-        assert_eq!(
-            plan.streamed_weights,
-            plan.dense + sizes.expert_bytes - plan.resident_weights
-        );
+        }
+    }
+
+    fn machine_of(total: usize) -> Machine {
+        Machine {
+            total: Some(total),
+            available: None,
+        }
     }
 
     #[test]
-    fn an_over_budget_resident_plan_names_the_number_and_the_flag() {
-        let mut sizes = sizes();
-        // A 32 GB checkpoint on a 16 GB machine.
-        sizes.expert_bytes = 30_500_000_000;
-        let machine = Machine {
-            total: Some(16_000_000_000),
-            available: None,
-        };
-        let plan = Plan::resident(&sizes, machine);
-        eprintln!("{}", plan.summary());
-        assert!(!plan.fits);
-        assert_eq!(plan.records_resident, plan.records);
-        let failure = plan.failure();
-        assert!(failure.contains("32.1"), "{failure}");
-        assert!(failure.contains("14.00"), "{failure}");
+    fn the_qwen4_plan_fits_a_32_gib_mac_and_not_a_24_gib_one() {
+        let plan = Plan::resident(qwen4(), machine_of(32 * GIB));
+        assert!(plan.fits, "{}", plan.summary());
+        assert!((28.0e9..29.0e9).contains(&(plan.total as f64)), "{plan:?}");
+        let small = Plan::resident(qwen4(), machine_of(24 * GIB));
+        assert!(!small.fits, "{}", small.summary());
+        let failure = small.failure();
         assert!(failure.contains("TACHYON_MEM_BUDGET"), "{failure}");
         assert!(failure.contains("--force-load"), "{failure}");
+        assert!(failure.contains("TACHYON_PREFILL_CHUNK"), "{failure}");
         assert!(!failure.contains("TACHYON_MAX_CONTEXT"), "{failure}");
     }
 
     #[test]
-    fn a_budget_above_the_machine_still_fails_on_machine_memory() {
-        let sizes = sizes();
-        let request = BudgetRequest {
-            budget: 32_000_000_000,
-            ..Default::default()
-        };
-        let split = tachyon_model::qwen4::budget::plan(&request, &sizes.model).unwrap();
-        let plan = Plan::budgeted(
-            split,
-            &sizes,
-            Machine {
-                total: Some(16_000_000_000),
-                available: None,
+    fn mapped_weights_are_paged_not_resident() {
+        let weights = qwen4().dense + qwen4().expert_bytes;
+        let plan = Plan::resident(
+            Resident {
+                mapped: weights - 100_000_000,
+                ..qwen4()
             },
+            machine_of(24 * GIB),
         );
-        assert!(!plan.fits, "{}", plan.summary());
-        let failure = plan.failure();
+        assert!(plan.fits, "{}", plan.summary());
+        assert_eq!(plan.resident_weights, 100_000_000);
+        assert_eq!(plan.streamed_weights, weights - 100_000_000);
+        assert!(plan.summary().contains("read on demand"));
+        assert!(plan.warnings.iter().any(|w| w.contains("WEIGHTS_MMAP")));
+        // More mapped bytes than weights is clamped, never negative.
+        let all = Plan::resident(
+            Resident {
+                mapped: usize::MAX,
+                ..qwen4()
+            },
+            Machine::default(),
+        );
+        assert_eq!(all.resident_weights, 0);
+    }
+
+    #[test]
+    fn a_draft_model_counts_in_the_resident_plan() {
+        let without = Plan::resident(qwen4(), machine_of(32 * GIB));
+        let with = Plan::resident(
+            Resident {
+                drafter: 4_500_000_000,
+                ..qwen4()
+            },
+            machine_of(32 * GIB),
+        );
+        assert_eq!(with.total, without.total + 4_500_000_000);
+        // 28.5 GB fits 32 GiB (34.4 GB less 2 GB); the draft model tips it over.
+        assert!(without.fits && !with.fits, "{}", with.summary());
+        assert!(with.summary().contains("4.50 GB draft model"));
+        assert!(with.failure().contains("4.50 GB draft model"));
+        assert_eq!(with.json()["drafter_bytes"], 4_500_000_000u64);
+    }
+
+    fn budgeted(drafter: usize) -> Budgeted {
+        Budgeted {
+            budget: 20_000_000_000,
+            dense: 1_600_000_000,
+            expert_bytes: 25_000_000_000,
+            resident_experts: 12_000_000_000,
+            drafter,
+            records: 10240,
+            records_resident: 5000,
+            kv: 600_000_000,
+            state: 700_000_000,
+            snapshots: 100_000_000,
+            scratch: 100_000_000,
+            mlx_cache: 256 << 20,
+            prefetch: 100_000_000,
+            overhead: 96 << 20,
+            host: 0,
+            max_context: 32_768,
+            prefill_chunk: 512,
+            prefix_slots: 1,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_budgeted_plan_counts_the_draft_model_against_the_machine_not_the_budget() {
+        let plain = Plan::budgeted(budgeted(0), machine_of(32 * GIB));
+        assert!(plain.fits, "{}", plain.summary());
+        assert_eq!(plain.streamed_weights, 13_000_000_000);
+        assert!(plain.summary().contains("read on demand"));
+        // The budget does not know the draft model: it still fits the budget,
+        // and the machine limit sees the extra bytes.
+        let with = Plan::budgeted(budgeted(2_000_000_000), machine_of(32 * GIB));
+        assert_eq!(with.total, plain.total + 2_000_000_000);
+        assert!(with.fits, "{}", with.summary());
+        assert!(with.warnings.iter().any(|w| w.contains("draft model")));
+        let over = Plan::budgeted(budgeted(2_000_000_000), machine_of(16 * GIB));
+        assert!(!over.fits);
         assert!(
-            failure.contains("this machine's 16.00 GB less 2 GB"),
-            "{failure}"
+            over.failure().contains("this machine's"),
+            "{}",
+            over.failure()
         );
     }
 
     #[test]
-    fn the_context_sets_the_kv_bytes() {
-        let mut sizes = sizes();
-        sizes.model.context_cap = 8192;
-        let plan = Plan::resident(&sizes, Machine::default());
-        assert_eq!(plan.max_context, 8192);
-        assert_eq!(plan.kv, sizes.model.kv_bytes_per_token * 8192);
-        assert!(
-            plan.summary().contains("KV at 8192 tokens"),
-            "{}",
-            plan.summary()
+    fn a_budget_above_the_machine_still_fails_on_machine_memory() {
+        let plan = Plan::budgeted(
+            Budgeted {
+                budget: 32_000_000_000,
+                ..budgeted(0)
+            },
+            machine_of(16_000_000_000),
         );
+        assert!(!plan.fits, "{}", plan.summary());
+        assert!(
+            plan.failure().contains("this machine's 16.00 GB less 2 GB"),
+            "{}",
+            plan.failure()
+        );
+        assert!(plan.failure().contains("TACHYON_MAX_CONTEXT"));
     }
 
     #[test]
     fn a_machine_with_less_free_memory_only_advises() {
-        let sizes = sizes();
-        let machine = Machine {
-            total: Some(64_000_000_000),
-            available: Some(4_000_000_000),
-        };
-        let plan = Plan::resident(&sizes, machine);
+        let plan = Plan::resident(
+            qwen4(),
+            Machine {
+                total: Some(64_000_000_000),
+                available: Some(4_000_000_000),
+            },
+        );
         assert!(plan.fits, "{}", plan.summary());
-        assert!(plan.advice.is_some(), "{plan:?}");
-        assert!(plan.advice.unwrap().contains("free right now"));
+        assert!(plan.advice.as_ref().unwrap().contains("free right now"));
+        assert_eq!(decide(&Ok(plan), false), Decision::Load);
+    }
+
+    fn over() -> Plan {
+        Plan::resident(qwen4(), machine_of(16 * GIB))
     }
 
     #[test]
-    fn the_override_decides_only_when_forced() {
-        let mut sizes = sizes();
-        sizes.expert_bytes = 30_500_000_000;
-        let plan = Plan::resident(
-            &sizes,
-            Machine {
-                total: Some(16_000_000_000),
-                available: None,
-            },
-        );
-        assert!(matches!(verdict(&plan, false), Verdict::Refuse(_)));
-        assert!(matches!(verdict(&plan, true), Verdict::Override(_)));
-        assert!(matches!(
-            verdict(&Plan::resident(&sizes, Machine::default()), true),
-            Verdict::Load
+    fn serve_refuses_an_over_budget_plan_and_force_load_overrides_it() {
+        let plan = over();
+        assert!(!plan.fits);
+        match decide(&Ok(plan.clone()), false) {
+            Decision::Refuse { why, code } => {
+                assert_eq!(code, 1);
+                assert!(why.contains("--force-load"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match decide(&Ok(plan), true) {
+            Decision::Override(why) => assert!(why.contains("memory plan needs"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let fits = Plan::resident(qwen4(), machine_of(48 * GIB));
+        assert_eq!(decide(&Ok(fits.clone()), false), Decision::Load);
+        assert_eq!(decide(&Ok(fits), true), Decision::Load);
+    }
+
+    #[test]
+    fn a_planner_gap_fails_open_and_an_invalid_budget_does_not() {
+        let gap: Result<Plan, PlanError> = Err(PlanError::Unavailable("no switch_mlp".into()));
+        for force in [false, true] {
+            assert_eq!(
+                decide(&gap, force),
+                Decision::Unplanned("no switch_mlp".into())
+            );
+        }
+        let bad: Result<Plan, PlanError> = Err(PlanError::Invalid(
+            "TACHYON_MEM_BUDGET=abc is not a positive GB value".into(),
         ));
         assert!(matches!(
-            failed_verdict("too small", false),
-            Verdict::Refuse(m) if m == "too small"
+            decide(&bad, false),
+            Decision::Refuse { code: 2, .. }
         ));
+        assert!(matches!(decide(&bad, true), Decision::Override(_)));
+        let small: Result<Plan, PlanError> = Err(PlanError::DoesNotFit("budget too small".into()));
         assert!(matches!(
-            failed_verdict("too small", true),
-            Verdict::Override(m) if m == "too small"
+            decide(&small, false),
+            Decision::Refuse { code: 1, .. }
         ));
+        assert!(matches!(decide(&small, true), Decision::Override(_)));
+    }
+
+    #[test]
+    fn plan_exits_0_when_it_fits_1_when_it_does_not_and_2_on_an_error() {
+        let fits = render(&Ok(Plan::resident(qwen4(), machine_of(48 * GIB))), false);
+        assert_eq!(fits.code, 0);
+        assert!(fits.stdout.starts_with("memory plan:"), "{}", fits.stdout);
+        assert!(fits.stderr.is_empty());
+
+        let no = render(&Ok(over()), false);
+        assert_eq!(no.code, 1);
+        assert!(no.stderr.contains("--force-load"), "{}", no.stderr);
+        let no_json = render(&Ok(over()), true);
+        assert_eq!(no_json.code, 1);
+        let v: Value = serde_json::from_str(&no_json.stdout).expect("json");
+        assert_eq!(v["fits"], false);
+        assert!(v["failure"].as_str().is_some());
+
+        let computed = render(&Err(PlanError::DoesNotFit("too small".into())), false);
+        assert_eq!(computed.code, 1);
+        for error in [
+            PlanError::Invalid("bad budget".into()),
+            PlanError::Unavailable("no config.json".into()),
+        ] {
+            let text = render(&Err(error.clone()), false);
+            assert_eq!(text.code, 2, "{error:?}");
+            assert!(text.stderr.contains(error.message()), "{}", text.stderr);
+            let json = render(&Err(error), true);
+            assert_eq!(json.code, 2);
+            let v: Value = serde_json::from_str(&json.stdout).expect("json");
+            assert_eq!(v["fits"], false);
+        }
     }
 }

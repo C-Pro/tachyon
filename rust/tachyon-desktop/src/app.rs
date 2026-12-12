@@ -424,15 +424,21 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         // same `tachyon-cli plan` output, not a second estimate here.
         if backend == "mlx" && settings::mesh_workers(&p).is_empty() {
             match memory_plan(&cli, &launch.env, &ckpt) {
-                Some(plan) if !plan.fits => {
+                Ok(plan) if !plan.fits => {
                     warnings.push(plan.failure.clone().unwrap_or_else(|| plan.summary.clone()))
                 }
-                Some(plan) => {
-                    if let Some(advice) = plan.advice {
+                // The free-memory advice is for a resident load; a budget
+                // streams cold experts from disk and does not need the room.
+                Ok(plan) => {
+                    if settings::value(&p, "TACHYON_MEM_BUDGET").is_none()
+                        && let Some(advice) = plan.advice
+                    {
                         warnings.push(advice);
                     }
                 }
-                None => {}
+                Err(why) => warnings.push(format!(
+                    "The memory check could not run ({why}). Start anyway to load without it."
+                )),
             }
         }
     }
@@ -702,8 +708,11 @@ pub async fn mesh_discover(state: State<'_, App>) -> Res<Vec<mesh::Found>> {
 }
 
 #[tauri::command]
-pub async fn server_start(state: State<'_, App>, force: bool) -> Res<StartOutcome> {
-    start_server(&state, force)
+pub async fn server_start(app: AppHandle, force: bool) -> Res<StartOutcome> {
+    // The start check runs `tachyon-cli plan`, which blocks for a moment.
+    tauri::async_runtime::spawn_blocking(move || start_server(&app.state::<App>(), force))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -986,7 +995,10 @@ pub struct PlanView {
     pub advice: Option<String>,
 }
 
-fn memory_plan(cli: &Path, env: &[(String, String)], ckpt: &Path) -> Option<PlanView> {
+/// Run `tachyon-cli plan --json`. Blocking: the child initializes Metal and
+/// reads the shard headers, so call it from a blocking task, not an async
+/// command body.
+fn memory_plan(cli: &Path, env: &[(String, String)], ckpt: &Path) -> Result<PlanView, String> {
     let out = Command::new(cli)
         .arg("plan")
         .arg("--model")
@@ -995,8 +1007,20 @@ fn memory_plan(cli: &Path, env: &[(String, String)], ckpt: &Path) -> Option<Plan
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(std::process::Stdio::null())
         .output()
-        .ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+        .map_err(|e| format!("could not run {}: {e}", cli.display()))?;
+    plan_from_output(&out.stdout, &String::from_utf8_lossy(&out.stderr))
+}
+
+/// The plan JSON on stdout. `plan` prints one (`fits: false` for an error
+/// too); anything else means the command itself failed, which the caller shows.
+fn plan_from_output(stdout: &[u8], stderr: &str) -> Result<PlanView, String> {
+    serde_json::from_slice(stdout).map_err(|_| {
+        let tail = stderr.lines().rev().find(|l| !l.trim().is_empty());
+        format!(
+            "tachyon-cli plan printed no plan{}",
+            tail.map(|l| format!(": {l}")).unwrap_or_default()
+        )
+    })
 }
 
 #[derive(Serialize)]
@@ -1051,13 +1075,19 @@ fn profile_view(
             catalog::speed(&backend, budget, need, mem_total)
         })
         .flatten();
+    // A plan that could not be read still shows, as its reason, so the page
+    // does not look the same as "no plan".
     let plan = (with_plan && supported && backend == "mlx")
-        .then(|| {
-            cli_path
-                .as_deref()
-                .and_then(|cli| memory_plan(cli, &launch.env, &ckpt))
-        })
-        .flatten();
+        .then_some(cli_path.as_deref())
+        .flatten()
+        .map(|cli| {
+            memory_plan(cli, &launch.env, &ckpt).unwrap_or_else(|why| PlanView {
+                fits: false,
+                summary: format!("memory plan unavailable: {why}"),
+                failure: None,
+                advice: None,
+            })
+        });
     ProfileView {
         name: name.into(),
         values: p.values.clone(),
@@ -1070,15 +1100,21 @@ fn profile_view(
 }
 
 #[tauri::command]
-pub async fn profile_get(state: State<'_, App>) -> Res<ProfileView> {
-    let cfg = state.store.get();
-    Ok(profile_view(
-        &state,
-        &cfg,
-        &cfg.active_profile.clone(),
-        &cfg.profile(),
-        true,
-    ))
+pub async fn profile_get(app: AppHandle) -> Res<ProfileView> {
+    // `profile_view` runs `tachyon-cli plan`, which blocks for a moment.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<App>();
+        let cfg = state.store.get();
+        profile_view(
+            &state,
+            &cfg,
+            &cfg.active_profile.clone(),
+            &cfg.profile(),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1099,9 +1135,10 @@ pub async fn profile_check(
 
 #[tauri::command]
 pub async fn profile_save(
-    state: State<'_, App>,
+    app: AppHandle,
     values: std::collections::BTreeMap<String, String>,
 ) -> Res<ProfileView> {
+    let state = app.state::<App>();
     let values: std::collections::BTreeMap<String, String> = values
         .into_iter()
         .map(|(k, v)| (k, v.trim().to_string()))
@@ -1118,14 +1155,19 @@ pub async fn profile_save(
             Some("restart"),
         );
     }
-    let cfg = state.store.get();
-    Ok(profile_view(
-        &state,
-        &cfg,
-        &cfg.active_profile.clone(),
-        &cfg.profile(),
-        true,
-    ))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<App>();
+        let cfg = state.store.get();
+        profile_view(
+            &state,
+            &cfg,
+            &cfg.active_profile.clone(),
+            &cfg.profile(),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 pub fn select_profile(state: &App, name: &str) -> Res<()> {
@@ -2320,5 +2362,22 @@ mod tests {
             "http://mac.local:9000"
         );
         assert_eq!(remote_base("https://x.example"), "https://x.example");
+    }
+
+    #[test]
+    fn a_plan_on_stdout_is_read_and_a_silent_child_is_a_reason() {
+        let ok = plan_from_output(
+            br#"{"schema":1,"fits":true,"summary":"memory plan: fits"}"#,
+            "",
+        );
+        assert!(ok.expect("plan").fits);
+        // `plan` prints `fits: false` for an error too, with the reason.
+        let err = plan_from_output(br#"{"fits":false,"summary":"x","failure":"no config"}"#, "")
+            .expect("plan");
+        assert_eq!(err.failure.as_deref(), Some("no config"));
+        // A child that printed nothing (crashed, wrong binary): the stderr tail.
+        let why = plan_from_output(b"", "warming up\ntachyon: panicked\n\n").unwrap_err();
+        assert!(why.contains("printed no plan: tachyon: panicked"), "{why}");
+        assert!(plan_from_output(b"", "").unwrap_err().ends_with("no plan"));
     }
 }
