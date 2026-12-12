@@ -14,7 +14,8 @@ cargo build --release -p tachyon-cli
 ./target/release/tachyon-cli serve --model ~/.cache/zaya1.5-8b-diffusion --model-id zaya1.5-8b
 ```
 
-`serve` recognizes the checkpoint by `model_type` in `config.json`. The bf16
+`serve` recognizes the checkpoint by `architectures` in `config.json`
+(`ZayaForCausalLM`); `model_type` alone is not enough. The bf16
 checkpoint is 18 GB. Weights are quantized at load (`TACHYON_ZAYA_BITS`,
 default 8, which keeps 9.4 GB resident). Switches are listed in
 `docs/CONFIG.md`.

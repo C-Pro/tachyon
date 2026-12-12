@@ -1066,8 +1066,11 @@ fn profile_view(
         });
     }
     let need = safetensors_bytes(&ckpt);
-    let supported = need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt));
-    let speed = supported
+    // The speed table and the memory plan describe the Qwen4 checkpoint only.
+    let qwen4 = need > 0
+        && catalog::family(&catalog::architectures(&ckpt), catalog::supported(p))
+            == Some(catalog::architecture::Architecture::Qwen4);
+    let speed = qwen4
         .then(|| {
             let budget =
                 settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
@@ -1077,7 +1080,7 @@ fn profile_view(
         .flatten();
     // A plan that could not be read still shows, as its reason, so the page
     // does not look the same as "no plan".
-    let plan = (with_plan && supported && backend == "mlx")
+    let plan = (with_plan && qwen4 && backend == "mlx")
         .then_some(cli_path.as_deref())
         .flatten()
         .map(|cli| {
@@ -1246,7 +1249,8 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
     let cfg = state.store.get();
     let p = cfg.profile();
     let jobs = state.downloads.views();
-    let serves_model = settings::backend(&p) != "mock";
+    let supported_families = catalog::supported(&p);
+    let serves_model = !supported_families.is_empty();
     Ok(catalog::all(&cfg)
         .into_iter()
         .map(|e| {
@@ -1261,9 +1265,12 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
                     _ => false,
                 };
             let architectures = catalog::architectures(&path);
+            // A partial download may not have its config.json yet; an unknown
+            // architecture is not an unsupported one.
             let supported = match e.kind {
                 Kind::Checkpoint => {
-                    architectures.is_empty() || catalog::supported_architecture(&architectures)
+                    (architectures.is_empty() && status != Status::Ready)
+                        || catalog::family(&architectures, supported_families).is_some()
                 }
                 _ => true,
             };
@@ -1272,7 +1279,11 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
             } else {
                 crate::caches::find(&e.repo, e.kind)
                     .into_iter()
-                    .filter(|f| f.path != path)
+                    .filter(|f| {
+                        f.path != path
+                            && (e.kind != Kind::Checkpoint
+                                || catalog::family(&f.architectures, supported_families).is_some())
+                    })
                     .collect()
             };
             ModelView {
@@ -1343,7 +1354,14 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
         .kind
         .setting()
         .ok_or("This model cannot be served by tachyon.")?;
-    let path = catalog::path(&cfg, &e).display().to_string();
+    let path = catalog::path(&cfg, &e);
+    if e.kind == Kind::Checkpoint {
+        catalog::architecture::require(
+            &catalog::read_config(&path)?,
+            catalog::supported(&cfg.profile()),
+        )?;
+    }
+    let path = path.display().to_string();
     state.store.update(|c| {
         let name = c.active_profile.clone();
         let prof = c.profiles.entry(name).or_default();
@@ -1372,7 +1390,8 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
 pub async fn caches_scan(state: State<'_, App>) -> Res<Vec<crate::caches::Found>> {
     let cfg = state.store.get();
     let known: Vec<String> = catalog::all(&cfg).into_iter().map(|e| e.repo).collect();
-    let all = tauri::async_runtime::spawn_blocking(crate::caches::scan)
+    let supported = catalog::supported(&cfg.profile());
+    let all = tauri::async_runtime::spawn_blocking(move || crate::caches::scan(supported))
         .await
         .map_err(|e| e.to_string())?;
     Ok(all
@@ -1386,22 +1405,15 @@ pub async fn caches_scan(state: State<'_, App>) -> Res<Vec<crate::caches::Found>
 #[tauri::command]
 pub async fn model_adopt(state: State<'_, App>, repo: String, path: String) -> Res<String> {
     let dir = config::expand_home(path.trim());
-    let archs = catalog::architectures(&dir);
-    if !dir.join("config.json").is_file() {
-        return Err(format!("{} has no config.json.", dir.display()));
-    }
+    let config = catalog::read_config(&dir)?;
     let cfg = state.store.get();
-    let existing = catalog::all(&cfg)
-        .into_iter()
-        .find(|e| e.repo == repo)
-        .map(|e| e.id);
-    if existing.is_none() && !catalog::supported_architecture(&archs) {
-        return Err(format!(
-            "{repo} is not a model tachyon serves ({}).",
-            archs.join(", ")
-        ));
+    let existing = catalog::all(&cfg).into_iter().find(|e| e.repo == repo);
+    if existing.as_ref().is_none_or(|e| e.kind == Kind::Checkpoint) {
+        catalog::architecture::require(&config, catalog::supported(&cfg.profile()))?;
     }
-    let id = existing.clone().unwrap_or_else(|| repo.clone());
+    let id = existing
+        .as_ref()
+        .map_or_else(|| repo.clone(), |e| e.id.clone());
     let path = dir.display().to_string();
     state.store.update(|c| {
         if existing.is_none() {
@@ -1457,20 +1469,7 @@ pub async fn model_add(state: State<'_, App>, repo: String, kind: String) -> Res
     }
     let hub = hf::Hub::new(cfg.hf_endpoint(), cfg.hf_token());
     let conf = hub.config(&repo, "main").await?;
-    let architectures: Vec<String> = conf["architectures"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let supported = catalog::supported_architecture(&architectures);
-    let kind = match kind.as_str() {
-        "auto" if supported => Kind::Checkpoint,
-        "auto" => Kind::Other,
-        k => Kind::parse(k),
-    };
+    let (kind, architectures, supported) = catalog::classify(&conf, &kind)?;
     let kind_name = serde_json::to_value(kind)
         .unwrap()
         .as_str()
@@ -1902,14 +1901,13 @@ pub async fn hub_probe(state: State<'_, App>, repo: String) -> Res<Probe> {
     let bits = quant.and_then(|q| q["bits"].as_u64());
     let group_size = quant.and_then(|q| q["group_size"].as_u64());
     let architectures: Vec<String> = conf
-        .and_then(|c| c["architectures"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(String::from))
+        .iter()
+        .flat_map(catalog::architecture::names)
+        .map(String::from)
         .collect();
     let mem_total = state.probe.lock().unwrap().view(None).mem_total;
     Ok(Probe {
-        supported: catalog::supported_architecture(&architectures),
+        supported: catalog::family(&architectures, catalog::supported(&cfg.profile())).is_some(),
         bits,
         group_size,
         fit: catalog::fit(settings::DEFAULT_BACKEND, bytes, mem_total),

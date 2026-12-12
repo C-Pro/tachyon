@@ -11,7 +11,12 @@ in 7 safetensors shards, plus `config.json`, `tokenizer.json` and
 hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir ~/.cache/qwen4-35b
 ```
 
-Another directory works too: point `TACHYON_QWEN4_DIR` at it.
+Another directory works too: pass `--model DIR` or point `TACHYON_QWEN4_DIR`
+at it. Before reading weights, tachyon checks `architectures` in the root
+`config.json`. Qwen4 checkpoints declare `Qwen4MoeForConditionalGeneration`
+or `Qwen4MoeForCausalLM`. Single-machine MLX also serves `ZayaForCausalLM`
+from bf16 weights; portable, torch and mesh serve Qwen4 only. A missing or
+unrecognized architecture is an error, not a fallback to Qwen4.
 
 It needs ~28.5 GB resident (`tachyon-cli plan` prints the figure for your
 settings), so a 48 GB Mac is the practical minimum without a memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader

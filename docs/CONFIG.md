@@ -319,8 +319,10 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | `TACHYON_DFLASH_SAMPLE_DRAFT` | `walk` | proposals of sampled rounds: `walk` draws them from the draft's transition scores, `point` takes the greedy walk |
 | `TACHYON_DFLASH_DRAFT_T` | the request's temperature | temperature of the `walk` draws |
 | `TACHYON_DFLASH_VERIFY` | `block` | acceptance rule of sampled rounds: `block` (block verification) or `token` (token-wise rejection) |
+| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
 
-Both keep greedy output identical to plain decoding. Sampled DFlash rounds
+Both keep greedy output identical to plain decoding (unless
+`TACHYON_VERIFY_EXACT=0`). Sampled DFlash rounds
 keep the output distribution of plain sampling; for a given seed the text
 differs from a plain sampled run. Their speed on the model is not measured yet.
 
@@ -336,9 +338,9 @@ against 1.12x for a fixed width of 4. At 20k tokens of context and more, DFlash
 measured slower than plain decoding: a round verifying 8 rows costs about 3.7
 plain steps there. A give-up guard, always on, limits that loss. Each request
 starts with 4 plain steps that measure a plain step; after 12 rounds in a row
-that accept nothing, or once rounds cost more than 1.15 plain steps a token,
+that accept nothing, or once rounds cost more per token than a plain step,
 the request takes plain steps and tries drafting again after 64 tokens
-(doubling after each failed try, up to 1024). At 20.5-21.5k tokens of context
+(doubling after each try that is still slower, up to 1024). At 20.5-21.5k tokens of context
 (320 greedy tokens) it takes width 8 from 0.47x to 0.73x of plain decoding and
 width 4 from 0.73x to 0.84x; on short prompts it never fired.
 
