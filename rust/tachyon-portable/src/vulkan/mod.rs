@@ -329,8 +329,35 @@ impl Vulkan {
                 "unsupported Vulkan type {ty:?}"
             )));
         }
+        if self.fused
+            && ty == GgmlType::F32
+            && w.rows == 1
+            && batch == 1
+            && !x.is_empty()
+            && x.len() == w.cols
+            && bytes.len() == w.cols * 4
+        {
+            y[0] = scalar_gate(bytes.as_slice(), x);
+            return Ok(());
+        }
         self.dispatch(id, ty, bytes.as_slice(), w.cols, x, batch, y)
     }
+}
+
+// The shared-expert gate has a single output. Keep the shader's lane
+// accumulation and binary reduction order, avoiding a one-workgroup submit.
+fn scalar_gate(weights: &[u8], x: &[f32]) -> f32 {
+    let mut sums = [0.0; 64];
+    for (i, (w, &v)) in weights.chunks_exact(4).zip(x).enumerate() {
+        let a = f32::from_le_bytes(w.try_into().unwrap());
+        sums[i % 64] = a.mul_add(v, sums[i % 64]);
+    }
+    for stride in [32, 16, 8, 4, 2, 1] {
+        for i in 0..stride {
+            sums[i] += sums[i + stride];
+        }
+    }
+    sums[0]
 }
 
 impl Kernels for Vulkan {
@@ -706,6 +733,22 @@ mod tests {
             }),
         }
     }
+    #[test]
+    fn scalar_gate_matches_single_workgroup() {
+        let mut gpu = Vulkan::new().unwrap();
+        for n in [1, 63, 64, 65, 2048] {
+            let w = test_matrix(n, 1, n);
+            let x: Vec<_> = (0..n).map(|i| (i % 71) as f32 / 57. - 0.5).collect();
+            let mut expected = [0.];
+            let mut actual = [0.];
+            gpu.fused = false;
+            gpu.linear(&w, &x, 1, &mut expected).unwrap();
+            gpu.fused = true;
+            gpu.linear(&w, &x, 1, &mut actual).unwrap();
+            assert!((actual[0] - expected[0]).abs() < 1e-5);
+        }
+    }
+
     #[test]
     fn fused_dense_pairs_match_separate_projections() {
         let mut gpu = Vulkan::resident().unwrap();

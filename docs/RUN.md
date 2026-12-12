@@ -51,7 +51,9 @@ On systems with limited RAM or signs of swapping, use `--backend vulkan`.
 Set `TACHYON_VULKAN_FUSED=1` with `vulkan-resident` to chain dependent
 projections during single-token decode. Each resident routed expert group,
 shared expert pair and combining hyper-connection uses one submission.
-The GPU evaluates SiLU, mixes streams and combines selected experts. Its exponential can change logits
+The GPU evaluates SiLU, mixes streams and combines selected experts.
+The CPU evaluates single-output F32 gates in the shader’s reduction order.
+Floating-point contraction and GPU exponentials can change logits
 and generated tokens. Leave the variable unset for the exact path. Prompt
 batches and layers without compatible resident weights use the standard path.
 
