@@ -618,7 +618,7 @@ const modelsPage = {
     try { st = await invoke("storage_get"); } catch { return; }
     const row = (name, bytes, extra = "") => `<div class="row small"><span>${esc(name)}</span><span class="spacer"></span><span class="mono">${bytes ? gb(bytes) : "-"}</span>${extra}</div>`;
     const pinNames = (st.pins || []).map((p) => p.name);
-    const pinsLabel = pinNames.length ? `Pinned prompts: ${pinNames.slice(0, 6).join(", ")}${pinNames.length > 6 ? ` and ${pinNames.length - 6} more` : ""}; readable only by you` : "Pinned prompts: none";
+    const pinsLabel = pinNames.length ? `Pinned prompts: ${pinNames.slice(0, 6).join(", ")}${pinNames.length > 6 ? ` and ${pinNames.length - 6} more` : ""}${st.pins_private ? "; readable only by you" : ""}` : "Pinned prompts: none";
     morph($("#storage"), `
       <div class="row"><h3>Storage</h3>${st.low ? `<span class="chip warn">Disk nearly full</span>` : ""}<span class="spacer"></span>
         <span class="small muted">${st.models_free != null ? `${gb(st.models_free)} free on the models disk` : ""}</span></div>
