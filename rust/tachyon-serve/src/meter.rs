@@ -189,6 +189,10 @@ impl Backend for Metered {
         self.inner.health()
     }
 
+    fn health_detail(&self) -> Option<String> {
+        self.inner.health_detail()
+    }
+
     /// The backend's own figures, with the latencies measured here filling
     /// the ones it leaves at zero (the engine reports only its queue).
     fn metrics(&self) -> Metrics {

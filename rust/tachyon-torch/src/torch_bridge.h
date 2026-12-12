@@ -11,6 +11,7 @@ struct Status;
 struct ModelConfig;
 struct PleSite;
 struct SpecOut;
+struct DflashCfg;
 
 /// Device weights and config of one loaded checkpoint (pimpl: no ATen in this
 /// header, so the cxx-generated code compiles without libtorch's headers).
@@ -51,6 +52,7 @@ Status model_add_tensor(
     rust::Str dtype,
     rust::Slice<const int64_t> shape,
     rust::Slice<const uint8_t> data);
+Status model_set_dflash(Model& model, const DflashCfg& cfg);
 Status model_finalize(Model& model);
 rust::String model_device(const Model& model);
 uint64_t model_device_bytes(const Model& model);
@@ -81,6 +83,14 @@ Status spec_verify(
     State& state,
     uint32_t cur,
     rust::Slice<const uint32_t> drafts,
+    SpecOut& out);
+
+Status draft_probe(
+    const Model& model,
+    State& state,
+    rust::Slice<const float> aux,
+    uint32_t rows,
+    uint32_t anchor,
     SpecOut& out);
 
 Status selftest_int4(rust::Str device);

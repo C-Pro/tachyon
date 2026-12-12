@@ -8,7 +8,7 @@ the docs site, release images and slides.
 
 | file | what |
 |---|---|
-| `rust/tachyon-desktop/brand/*.svg` | the mark: `mark`, `mark-mono`, `app-icon`, `tray-tile`, `tray-tile-idle` |
+| `rust/tachyon-desktop/brand/*.svg` | the mark: `mark`, `mark-mono`, `app-icon`, `tray-tile`, `tray-tile-idle`, `tray-warning-mono`, `tray-warning-tile` |
 | `rust/tachyon-desktop/brand/render.sh` | renders the app and tray icons into `rust/tachyon-desktop/icons/` |
 | `rust/tachyon-desktop/ui/tokens.css` | colour, type, spacing, radius, shadow and motion tokens; the values below come from it |
 | `tools/brand/wake.html`, `tools/brand/banner.html` | sources of the social preview and the README banner |
