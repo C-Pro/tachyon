@@ -364,6 +364,8 @@ pub fn run() {
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
             #[cfg(target_os = "android")]
             app.handle().plugin(crate::work::init())?;
+            #[cfg(target_os = "android")]
+            app.handle().plugin(crate::device::init())?;
             let handle = app.handle().clone();
             crate::work::on_stop(move || {
                 if let Some(phone) = handle.try_state::<Phone>() {
@@ -380,11 +382,13 @@ pub fn run() {
             #[cfg(feature = "ondevice")]
             tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
             let models = app.path().app_data_dir()?.join("models");
-            app.manage(crate::local::Local::new(
-                models,
-                app.path().download_dir().ok(),
-                &config,
+            let local = crate::local::Local::new(models, app.path().download_dir().ok(), &config);
+            app.manage(crate::phone_agent::Agents::new(
+                std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),
+                std::sync::Arc::new(crate::device::call),
+                app.path().app_data_dir()?.join("workspace"),
             ));
+            app.manage(local);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -405,7 +409,8 @@ pub fn run() {
             crate::local::phone_local_add,
             crate::local::phone_hub_search,
             crate::local::phone_hub_files,
-            crate::local::phone_local_chat
+            crate::local::phone_local_chat,
+            crate::phone_agent::phone_local_agent
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

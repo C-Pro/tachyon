@@ -25,6 +25,7 @@
 //! The client offers the agent no file system or terminal: it uses its own
 //! tools, and asks through `session/request_permission` where it wants to.
 
+use crate::journal::Journal;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -33,7 +34,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How to start an agent.
 pub struct Spec {
@@ -43,12 +44,12 @@ pub struct Spec {
     pub cwd: PathBuf,
     /// `PATH` for the agent and the tools it runs.
     pub path: String,
+    /// MCP servers for `session/new`, in ACP's shape.
+    pub mcp: Vec<Value>,
 }
 
 const STOPPED: &str = "The agent has stopped.";
-const CLOSED: &str = "That agent session is closed.";
-/// Events kept per session; a reader further behind is told of the gap.
-const KEEP: usize = 50_000;
+pub const CLOSED: &str = "That agent session is closed.";
 /// Lines of stderr kept for the exit event and start errors.
 const TAIL: usize = 40;
 
@@ -67,45 +68,27 @@ struct Session {
     id: OnceLock<String>,
     busy: AtomicBool,
     stderr: Arc<Mutex<VecDeque<String>>>,
-    log: Mutex<Log>,
-    changed: tokio::sync::Notify,
+    log: Journal,
     /// `agent`, `name`, `cwd`, `title`, `started`: for the list of sessions.
     meta: Mutex<Value>,
 }
 
-#[derive(Default)]
-struct Log {
-    /// Number of the first event kept.
-    first: u64,
-    events: VecDeque<Value>,
-}
-
 impl Session {
     fn emit(&self, ev: Value) {
-        {
-            let mut log = self.log.lock().unwrap();
-            log.events.push_back(ev);
-            if log.events.len() > KEEP {
-                log.events.pop_front();
-                log.first += 1;
-            }
-        }
-        self.changed.notify_waiters();
+        self.log.emit(ev);
     }
 
-    /// The events numbered `after` and up, and the number to ask for next.
+    fn state(&self) -> (bool, bool) {
+        (
+            self.busy.load(Ordering::SeqCst),
+            self.gone.load(Ordering::SeqCst),
+        )
+    }
+
+    #[cfg(test)]
     fn since(&self, after: u64) -> Value {
-        let log = self.log.lock().unwrap();
-        let from = after.max(log.first);
-        let skip = (from - log.first) as usize;
-        let events: Vec<Value> = log.events.iter().skip(skip).cloned().collect();
-        json!({
-            "events": events,
-            "next": log.first + log.events.len() as u64,
-            "gap": after < log.first,
-            "busy": self.busy.load(Ordering::SeqCst),
-            "ended": self.gone.load(Ordering::SeqCst),
-        })
+        let (busy, ended) = self.state();
+        self.log.since(after, busy, ended)
     }
 
     fn send(&self, msg: &Value) -> Result<(), String> {
@@ -298,8 +281,7 @@ impl Host {
             id: OnceLock::new(),
             busy: AtomicBool::new(false),
             stderr: Arc::new(Mutex::new(VecDeque::new())),
-            log: Mutex::new(Log::default()),
-            changed: tokio::sync::Notify::new(),
+            log: Journal::default(),
             meta: Mutex::new(meta),
         });
         let (err_done, err_seen) = mpsc::channel::<()>();
@@ -357,9 +339,10 @@ impl Host {
                 }),
                 Duration::from_secs(60),
             )?;
+            let mcp = usable_mcp(&spec.mcp, &init);
             let new = session.call_wait(
                 "session/new",
-                json!({ "cwd": spec.cwd, "mcpServers": [] }),
+                json!({ "cwd": spec.cwd, "mcpServers": mcp }),
                 Duration::from_secs(600),
             )?;
             let sid = new
@@ -378,12 +361,7 @@ impl Host {
                     meta["started"] = crate::watch::unix_now().into();
                 }
                 // Before anything the agent sent while it opened the session.
-                session
-                    .log
-                    .lock()
-                    .unwrap()
-                    .events
-                    .push_front(json!({ "kind": "opened", "info": info }));
+                session.log.first(json!({ "kind": "opened", "info": info }));
                 self.open.lock().unwrap().insert(key, session);
                 Ok((key, info))
             }
@@ -440,21 +418,7 @@ impl Host {
     /// `ended`. Waits up to `limit` for one when there are none yet.
     pub async fn wait(&self, key: u32, after: u64, limit: Duration) -> Result<Value, String> {
         let s = self.get(key)?;
-        let end = Instant::now() + limit;
-        loop {
-            let changed = s.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let r = s.since(after);
-            let now = Instant::now();
-            if r["events"].as_array().is_some_and(|e| !e.is_empty())
-                || r["ended"] == true
-                || now >= end
-            {
-                return Ok(r);
-            }
-            let _ = tokio::time::timeout(end - now, changed).await;
-        }
+        Ok(s.log.wait(after, limit, || s.state()).await)
     }
 
     /// Sends a message. The answer streams as `update` events and ends with
@@ -557,6 +521,19 @@ impl Host {
     }
 }
 
+/// The servers of `mcp` an agent takes: ACP requires stdio of every agent,
+/// and `http` and `sse` only of one whose `initialize` answer says so.
+fn usable_mcp(mcp: &[Value], init: &Value) -> Vec<Value> {
+    let caps = &init["agentCapabilities"]["mcpCapabilities"];
+    mcp.iter()
+        .filter(|m| match m["type"].as_str() {
+            Some(t @ ("http" | "sse")) => caps[t] == true,
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
@@ -623,6 +600,7 @@ done
 
     fn start(host: &Host) -> (u32, Value) {
         let spec = Spec {
+            mcp: Vec::new(),
             program: "sh".into(),
             args: vec!["-c".into(), FAKE.into()],
             env: Vec::new(),
@@ -734,6 +712,7 @@ done
     fn a_start_failure_carries_the_agents_stderr() {
         let host = Host::default();
         let spec = Spec {
+            mcp: Vec::new(),
             program: "sh".into(),
             args: vec!["-c".into(), "echo 'no such model' >&2; exit 1".into()],
             env: Vec::new(),
@@ -744,6 +723,25 @@ done
         assert!(
             err.contains(STOPPED) && err.contains("no such model"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn an_agent_gets_http_servers_only_when_it_says_it_takes_them() {
+        let mcp = vec![
+            json!({ "type": "http", "name": "tachyon", "url": "http://h/mcp", "headers": [] }),
+            json!({ "name": "local", "command": "x", "args": [], "env": [] }),
+        ];
+        let names = |init: Value| -> Vec<String> {
+            usable_mcp(&mcp, &init)
+                .iter()
+                .map(|m| m["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(json!({})), ["local"]);
+        assert_eq!(
+            names(json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } })),
+            ["tachyon", "local"]
         );
     }
 }

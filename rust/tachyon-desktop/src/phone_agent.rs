@@ -1,0 +1,1747 @@
+//! The phone's own agent: the model on the phone answers in a loop and calls
+//! tools between answers: files in the agent's folder, web pages, MCP servers
+//! the user connects, and the phone itself (location, battery, speech).
+//! Sessions keep the same numbered event log as agents on a computer
+//! (`acp_host`), with the same event kinds and ACP's `session/update` shapes,
+//! and answer the same calls as a computer's `/agent` API, so the Agent tab
+//! shows both alike.
+//!
+//! The model writes tool calls as Qwen3.5's chat template asks
+//! (`<tool_call><function=NAME><parameter=P>value</parameter>...`), the
+//! tools are described in the system prompt as that template puts them, and
+//! results go back as `<tool_response>` blocks in a user turn, so the prompt
+//! is the one the model was trained on.
+
+use crate::chat::Event;
+use crate::journal::Journal;
+use crate::mcp_client::Mcp;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
+
+type Res<T> = Result<T, String>;
+
+pub const AGENT_ID: &str = "phone";
+const CLOSED: &str = "That agent session is closed.";
+/// Model calls in one turn before the agent stops and says so.
+const MAX_STEPS: usize = 16;
+/// Characters of a tool's result the model reads.
+const FOR_MODEL: usize = 6000;
+/// Characters of a tool's result the transcript shows.
+const FOR_PAGE: usize = 4000;
+const EVENTS_WAIT: Duration = Duration::from_secs(25);
+
+/// One answer of the model: streams `Status` and `Delta` events to the sink.
+pub trait Model: Send + Sync {
+    fn answer(
+        &self,
+        id: u64,
+        messages: Vec<Value>,
+        thinking: bool,
+        send: Sink,
+    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>>;
+    fn stop(&self, id: u64);
+    /// Why the agent cannot answer yet, such as no model on the phone.
+    fn missing(&self) -> Option<String>;
+    fn name(&self) -> String;
+}
+
+pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// The phone's model, through [`crate::local::generate`].
+pub struct PhoneModel(pub crate::local::Local);
+
+impl Model for PhoneModel {
+    fn answer(
+        &self,
+        id: u64,
+        messages: Vec<Value>,
+        thinking: bool,
+        send: Sink,
+    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>> {
+        let local = self.0.clone();
+        Box::pin(async move {
+            let req = crate::local::LocalChat {
+                id,
+                messages,
+                temperature: None,
+                max_tokens: Some(if thinking { 4096 } else { 2048 }),
+                reasoning: Some(if thinking { "medium" } else { "none" }.into()),
+            };
+            crate::local::generate(&local, req, move |e| send(e))
+                .await
+                .map(|_| ())
+        })
+    }
+    fn stop(&self, id: u64) {
+        self.0.stop(id);
+    }
+    fn missing(&self) -> Option<String> {
+        let m = self.0.active();
+        self.0.present(&m).is_none().then(|| {
+            format!(
+                "Download {} on the Models page first: the agent answers with it.",
+                m.name
+            )
+        })
+    }
+    fn name(&self) -> String {
+        self.0.active().name
+    }
+}
+
+/// How the phone does what the device tools ask; the Android plugin in the
+/// app, something else in tests.
+pub type Device = Arc<dyn Fn(&str, Value) -> Res<Value> + Send + Sync>;
+
+pub struct Agents(Arc<Inner>);
+
+struct Inner {
+    model: Arc<dyn Model>,
+    device: Device,
+    dir: PathBuf,
+    http: reqwest::Client,
+    next: AtomicU32,
+    open: Mutex<HashMap<u32, Arc<Session>>>,
+}
+
+struct Session {
+    key: u32,
+    dir: PathBuf,
+    log: Journal,
+    meta: Mutex<Value>,
+    busy: AtomicBool,
+    closed: AtomicBool,
+    cancel: AtomicBool,
+    /// The model answer running, for Stop.
+    answering: AtomicU64,
+    thinking: AtomicBool,
+    system: String,
+    history: Mutex<Vec<Value>>,
+    tools: Vec<ToolDef>,
+    servers: Vec<(String, Mcp)>,
+    asks: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
+    /// Tools the user allowed for the rest of the session.
+    allowed: Mutex<HashSet<String>>,
+    calls: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct ToolDef {
+    name: String,
+    description: String,
+    schema: Value,
+    kind: &'static str,
+    /// Asks the user before each call, unless allowed for the session.
+    ask: bool,
+    /// For an MCP tool: the server's index and the tool's own name.
+    mcp: Option<(usize, String)>,
+}
+
+fn builtin(
+    name: &str,
+    description: &str,
+    kind: &'static str,
+    ask: bool,
+    props: Value,
+    required: &[&str],
+) -> ToolDef {
+    ToolDef {
+        name: name.into(),
+        description: description.into(),
+        schema: json!({ "type": "object", "properties": props, "required": required }),
+        kind,
+        ask,
+        mcp: None,
+    }
+}
+
+fn builtins() -> Vec<ToolDef> {
+    let s = |d: &str| json!({ "type": "string", "description": d });
+    vec![
+        builtin(
+            "list_files",
+            "List the files and folders in a folder of your workspace.",
+            "search",
+            false,
+            json!({ "path": s("Folder, relative to the workspace; \".\" for its top") }),
+            &[],
+        ),
+        builtin(
+            "read_file",
+            "Read a text file from your workspace.",
+            "read",
+            false,
+            json!({ "path": s("File, relative to the workspace"),
+                    "first_line": { "type": "integer", "description": "First line to read, from 1" } }),
+            &["path"],
+        ),
+        builtin(
+            "write_file",
+            "Create or replace a text file in your workspace.",
+            "edit",
+            false,
+            json!({ "path": s("File, relative to the workspace"), "content": s("The whole new text of the file") }),
+            &["path", "content"],
+        ),
+        builtin(
+            "edit_file",
+            "Replace one exact piece of text in a file of your workspace.",
+            "edit",
+            false,
+            json!({ "path": s("File, relative to the workspace"), "old_text": s("Text in the file now; it must occur once"),
+                    "new_text": s("Text to put in its place") }),
+            &["path", "old_text", "new_text"],
+        ),
+        builtin(
+            "delete_file",
+            "Delete a file from your workspace.",
+            "delete",
+            true,
+            json!({ "path": s("File, relative to the workspace") }),
+            &["path"],
+        ),
+        builtin(
+            "fetch_url",
+            "Fetch a web page or file over HTTP(S) and return its text.",
+            "fetch",
+            true,
+            json!({ "url": s("The address, starting with http:// or https://") }),
+            &["url"],
+        ),
+        builtin(
+            "phone_location",
+            "Where the phone is now: latitude, longitude and accuracy.",
+            "other",
+            true,
+            json!({}),
+            &[],
+        ),
+        builtin(
+            "phone_status",
+            "The phone's battery level, whether it charges, and its model.",
+            "read",
+            false,
+            json!({}),
+            &[],
+        ),
+        builtin(
+            "speak",
+            "Say a short text out loud through the phone's speaker. Only when the user asks to hear something out loud; otherwise answer in text.",
+            "other",
+            false,
+            json!({ "text": s("What to say") }),
+            &["text"],
+        ),
+        builtin(
+            "calculate",
+            "Work out an arithmetic expression exactly: + - * / % ^, parentheses, sqrt, abs, round, floor, ceil, ln, log10, sin, cos, tan, pi, e.",
+            "think",
+            false,
+            json!({ "expression": s("For example (17*23 + 4) / 3") }),
+            &["expression"],
+        ),
+    ]
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// JSON as Python's `json.dumps` writes it (`", "` and `": "`), which is how
+/// the chat template renders tools for the model.
+fn py_json(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let parts: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("{}: {}", Value::from(k.as_str()), py_json(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+/// The system prompt: the tools as Qwen3.5's template lists them, then what
+/// the agent is for.
+fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str) -> String {
+    let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+    for t in tools {
+        s.push('\n');
+        s.push_str(&format!(
+            "{{\"type\": \"function\", \"function\": {{\"name\": {}, \"description\": {}, \"parameters\": {}}}}}",
+            Value::from(t.name.as_str()),
+            Value::from(t.description.as_str()),
+            py_json(&t.schema)
+        ));
+    }
+    s.push_str("\n</tools>");
+    s.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+    s.push_str(&format!(
+        "\n\nYou are an assistant that runs on the user's phone, on a model on the phone itself. Use the functions when the task needs them: they work on files in your workspace, fetch web pages, use the MCP servers the user connected, and ask the phone where it is, about its battery, or to speak. Paths are relative to your workspace ({}). Keep answers short and in the user's language.{}",
+        dir.display(),
+        if now.is_empty() { String::new() } else { format!(" The time on the phone: {now}.") }
+    ));
+    s
+}
+
+/// A tool call the model wrote.
+#[derive(Debug, PartialEq)]
+struct Call {
+    name: String,
+    args: Value,
+}
+
+/// The tool calls in an answer, in Qwen3.5's XML form or the JSON form of
+/// earlier Qwen models. A call cut off at the end still counts.
+fn parse_calls(text: &str, tools: &[ToolDef]) -> Vec<Call> {
+    let mut out = Vec::new();
+    for block in text.split("<tool_call>").skip(1) {
+        let body = block.split("</tool_call>").next().unwrap_or(block);
+        if let Some(f) = body.find("<function=") {
+            let rest = &body[f + 10..];
+            let Some(end) = rest.find('>') else { continue };
+            let name = rest[..end].trim().to_string();
+            let schema = tools
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| &t.schema["properties"]);
+            let mut args = serde_json::Map::new();
+            for p in rest[end + 1..].split("<parameter=").skip(1) {
+                let Some(close) = p.find('>') else { continue };
+                let key = p[..close].trim().to_string();
+                let mut value = &p[close + 1..];
+                for stop in ["</parameter>", "</function>"] {
+                    if let Some(i) = value.find(stop) {
+                        value = &value[..i];
+                    }
+                }
+                let value = value.strip_prefix('\n').unwrap_or(value);
+                let value = value.strip_suffix('\n').unwrap_or(value);
+                let string = schema
+                    .and_then(|s| s[&key]["type"].as_str())
+                    .is_none_or(|t| t == "string");
+                let v = if string {
+                    Value::String(value.to_string())
+                } else {
+                    serde_json::from_str(value.trim())
+                        .unwrap_or_else(|_| Value::String(value.to_string()))
+                };
+                args.insert(key, v);
+            }
+            out.push(Call {
+                name,
+                args: Value::Object(args),
+            });
+        } else if let Ok(v) = serde_json::from_str::<Value>(body.trim())
+            && let Some(name) = v["name"].as_str()
+        {
+            let args = match &v["arguments"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
+                Value::Null => json!({}),
+                a => a.clone(),
+            };
+            out.push(Call {
+                name: name.into(),
+                args,
+            });
+        }
+    }
+    out
+}
+
+/// What of a streamed answer the user reads: the text before its first tool
+/// call. Holds back an end that may be the start of `<tool_call>`.
+#[derive(Default)]
+struct Shown {
+    text: String,
+    sent: usize,
+    cut: bool,
+}
+
+const TAG: &str = "<tool_call>";
+
+impl Shown {
+    fn push(&mut self, piece: &str) -> String {
+        if self.cut {
+            return String::new();
+        }
+        self.text.push_str(piece);
+        if let Some(i) = self.text[self.sent..].find(TAG).map(|i| i + self.sent) {
+            self.cut = true;
+            let out = self.text[self.sent..i].to_string();
+            self.sent = i;
+            return out;
+        }
+        let held = (1..TAG.len())
+            .rev()
+            .find(|n| self.text.ends_with(&TAG[..*n]))
+            .unwrap_or(0);
+        let end = self.text.len() - held;
+        let out = self.text[self.sent..end].to_string();
+        self.sent = end;
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.cut {
+            return String::new();
+        }
+        let out = self.text[self.sent..].to_string();
+        self.sent = self.text.len();
+        out
+    }
+}
+
+/// The start of `s` for a title, on one line.
+fn short(s: &str, n: usize) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match one.char_indices().nth(n) {
+        None => one,
+        Some((i, _)) => format!("{}...", &one[..i]),
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        None => s.to_string(),
+        Some((i, _)) => format!(
+            "{}\n... ({} more characters)",
+            &s[..i],
+            s[i..].chars().count()
+        ),
+    }
+}
+
+/// `rel` inside `dir`: no absolute paths, no `..`.
+fn inside(dir: &Path, rel: &str) -> Res<PathBuf> {
+    let rel = rel.trim();
+    let p = Path::new(if rel.is_empty() { "." } else { rel });
+    let mut out = dir.to_path_buf();
+    for c in p.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "{rel} is outside the workspace; use a path relative to it."
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The text of an HTML page, roughly: no scripts, styles or tags.
+fn html_text(html: &str) -> String {
+    let mut s = html.to_string();
+    for tag in ["script", "style", "noscript", "svg"] {
+        loop {
+            let lower = s.to_ascii_lowercase();
+            let Some(a) = lower.find(&format!("<{tag}")) else {
+                break;
+            };
+            let close = format!("</{tag}>");
+            let b = lower[a..]
+                .find(&close)
+                .map_or(s.len(), |i| a + i + close.len());
+            s.replace_range(a..b, " ");
+        }
+    }
+    let mut out = String::with_capacity(s.len() / 2);
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let mut lines: Vec<String> = Vec::new();
+    for l in out.lines() {
+        let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !l.is_empty() {
+            lines.push(l);
+        }
+    }
+    lines.join("\n")
+}
+
+/// The value of an arithmetic expression. A small model gets sums wrong and
+/// would otherwise look them up on the web.
+fn calc(expr: &str) -> Res<f64> {
+    struct P<'a> {
+        s: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn eat(&mut self, c: u8) -> bool {
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+            if self.s.get(self.i) == Some(&c) {
+                self.i += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn sum(&mut self) -> Res<f64> {
+            let mut v = self.product()?;
+            loop {
+                if self.eat(b'+') {
+                    v += self.product()?;
+                } else if self.eat(b'-') {
+                    v -= self.product()?;
+                } else {
+                    return Ok(v);
+                }
+            }
+        }
+        fn product(&mut self) -> Res<f64> {
+            let mut v = self.power()?;
+            loop {
+                if self.eat(b'*') {
+                    v *= self.power()?;
+                } else if self.eat(b'/') {
+                    v /= self.power()?;
+                } else if self.eat(b'%') {
+                    v %= self.power()?;
+                } else {
+                    return Ok(v);
+                }
+            }
+        }
+        // `^` binds tighter than a sign before it, as in -2^2 = -4.
+        fn power(&mut self) -> Res<f64> {
+            if self.eat(b'-') {
+                return Ok(-self.power()?);
+            }
+            if self.eat(b'+') {
+                return self.power();
+            }
+            let base = self.atom()?;
+            if self.eat(b'^') {
+                return Ok(base.powf(self.power()?));
+            }
+            Ok(base)
+        }
+        fn close(&mut self) -> Res<()> {
+            if self.eat(b')') {
+                Ok(())
+            } else {
+                Err("a ( is not closed".into())
+            }
+        }
+        fn atom(&mut self) -> Res<f64> {
+            if self.eat(b'(') {
+                let v = self.sum()?;
+                self.close()?;
+                return Ok(v);
+            }
+            let start = self.i;
+            while self
+                .s
+                .get(self.i)
+                .is_some_and(|c| c.is_ascii_digit() || *c == b'.' || *c == b'_')
+            {
+                self.i += 1;
+            }
+            if self.i > start {
+                let n = String::from_utf8_lossy(&self.s[start..self.i]).replace('_', "");
+                return n.parse().map_err(|_| format!("{n} is not a number"));
+            }
+            while self
+                .s
+                .get(self.i)
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                self.i += 1;
+            }
+            let name = String::from_utf8_lossy(&self.s[start..self.i]).to_ascii_lowercase();
+            let f: fn(f64) -> f64 = match name.as_str() {
+                "pi" => return Ok(std::f64::consts::PI),
+                "e" => return Ok(std::f64::consts::E),
+                "" => return Err("a number is missing".into()),
+                "sqrt" => f64::sqrt,
+                "abs" => f64::abs,
+                "round" => f64::round,
+                "floor" => f64::floor,
+                "ceil" => f64::ceil,
+                "ln" => f64::ln,
+                "log10" | "log" => f64::log10,
+                "sin" => f64::sin,
+                "cos" => f64::cos,
+                "tan" => f64::tan,
+                n => return Err(format!("the calculator does not know {n}")),
+            };
+            if !self.eat(b'(') {
+                return Err(format!("{name} needs parentheses"));
+            }
+            let v = self.sum()?;
+            self.close()?;
+            Ok(f(v))
+        }
+    }
+    let mut p = P {
+        s: expr.as_bytes(),
+        i: 0,
+    };
+    let v = p.sum()?;
+    let rest = expr[p.i.min(expr.len())..].trim();
+    if !rest.is_empty() {
+        return Err(format!("cannot read the expression from \"{rest}\""));
+    }
+    Ok(v)
+}
+
+/// A number as people write it: no `.0` on a whole number.
+fn number(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// `s` in letters, digits, `_` and `-`, which any function name may hold.
+fn slug(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    out.trim_matches('_').to_string()
+}
+
+/// The name of an MCP tool among the agent's: the server's, then its own.
+fn tool_name(server: &str, tool: &str) -> String {
+    let mut n = format!("{}_{}", slug(server), slug(tool));
+    n.truncate(64);
+    n
+}
+
+/// Server entries the page sends: `{url, token}` objects or lines
+/// `URL [TOKEN]`.
+fn servers_from(v: &Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for e in v.as_array().into_iter().flatten() {
+        let (url, token) = match e {
+            Value::String(line) => {
+                let mut w = line.split_whitespace();
+                (
+                    w.next().unwrap_or_default().to_string(),
+                    w.next().map(String::from),
+                )
+            }
+            o => (
+                o["url"].as_str().unwrap_or_default().trim().to_string(),
+                o["token"].as_str().map(String::from),
+            ),
+        };
+        if url.starts_with("http://") || url.starts_with("https://") {
+            out.push((url, token.filter(|t| !t.is_empty())));
+        }
+    }
+    out
+}
+
+/// A server that gives no name goes by its host's first label; one at an IP
+/// address by `mcp`.
+fn server_label(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+        .filter(|h| !h.starts_with('[') && h.parse::<std::net::IpAddr>().is_err())
+        .and_then(|h| h.split('.').next().map(slug))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "mcp".into())
+}
+
+fn options() -> Value {
+    json!([
+        { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+        { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
+        { "optionId": "reject_once", "name": "Deny", "kind": "reject_once" },
+    ])
+}
+
+impl Session {
+    fn emit(&self, ev: Value) {
+        self.log.emit(ev);
+    }
+
+    fn update(&self, u: Value) {
+        self.emit(json!({ "kind": "update", "update": u }));
+    }
+
+    fn state(&self) -> (bool, bool) {
+        (
+            self.busy.load(Ordering::SeqCst),
+            self.closed.load(Ordering::SeqCst),
+        )
+    }
+
+    fn config(&self) -> Value {
+        json!([{
+            "id": "thinking",
+            "name": "Thinking",
+            "type": "select",
+            "currentValue": if self.thinking.load(Ordering::SeqCst) { "on" } else { "off" },
+            "options": [ { "value": "off", "name": "Off" }, { "value": "on", "name": "On" } ],
+        }])
+    }
+
+    /// Asks the user about a call; `true` to go ahead.
+    async fn allow(&self, def: &ToolDef, id: &str, title: &str, args: &Value) -> bool {
+        if !def.ask || self.allowed.lock().unwrap().contains(&def.name) {
+            return true;
+        }
+        let (tx, rx) = oneshot::channel();
+        let ask = format!("ask-{id}");
+        self.asks.lock().unwrap().insert(ask.clone(), tx);
+        if self.cancel.load(Ordering::SeqCst) {
+            self.asks.lock().unwrap().remove(&ask);
+            return false;
+        }
+        self.emit(json!({
+            "kind": "permission",
+            "id": ask,
+            "toolCall": { "toolCallId": id, "title": title, "kind": def.kind, "rawInput": args },
+            "options": options(),
+        }));
+        match rx.await.ok().flatten().as_deref() {
+            Some("allow_always") => {
+                self.allowed.lock().unwrap().insert(def.name.clone());
+                true
+            }
+            Some("allow_once") => true,
+            _ => false,
+        }
+    }
+}
+
+fn title_of(def: &ToolDef, args: &Value) -> String {
+    let p = args["path"].as_str().unwrap_or(".");
+    match def.name.as_str() {
+        "list_files" => format!("List {p}"),
+        "read_file" => format!("Read {p}"),
+        "write_file" => format!("Write {p}"),
+        "edit_file" => format!("Edit {p}"),
+        "delete_file" => format!("Delete {p}"),
+        "fetch_url" => format!("Fetch {}", args["url"].as_str().unwrap_or("?")),
+        "phone_location" => "Location of the phone".into(),
+        "phone_status" => "Battery and phone".into(),
+        "speak" => format!("Say \"{}\"", short(args["text"].as_str().unwrap_or(""), 60)),
+        "calculate" => format!(
+            "Calculate {}",
+            short(args["expression"].as_str().unwrap_or(""), 60)
+        ),
+        n => n.replacen('_', ": ", 1),
+    }
+}
+
+/// What a finished call gives the model and the transcript.
+struct Outcome {
+    text: String,
+    ok: bool,
+    /// A diff for the transcript in place of the text.
+    diff: Option<Value>,
+}
+
+impl Outcome {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ok: true,
+            diff: None,
+        }
+    }
+    fn err(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ok: false,
+            diff: None,
+        }
+    }
+}
+
+impl Inner {
+    async fn run_tool(&self, s: &Session, def: &ToolDef, args: &Value) -> Outcome {
+        let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+        let file = |k: &str| inside(&s.dir, &arg(k));
+        let r: Res<Outcome> = async {
+            match (def.mcp.as_ref(), def.name.as_str()) {
+                (Some((i, tool)), _) => {
+                    let (_, mcp) = &s.servers[*i];
+                    let (text, error) = mcp.call(tool, args.clone()).await?;
+                    Ok(if error { Outcome::err(text) } else { Outcome::ok(text) })
+                }
+                (None, "list_files") => {
+                    let dir = file("path")?;
+                    let mut names: Vec<String> = std::fs::read_dir(&dir)
+                        .map_err(|e| format!("cannot list {}: {e}", arg("path")))?
+                        .flatten()
+                        .map(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            match e.metadata() {
+                                Ok(m) if m.is_dir() => format!("{n}/"),
+                                Ok(m) => format!("{n} ({} bytes)", m.len()),
+                                Err(_) => n,
+                            }
+                        })
+                        .collect();
+                    names.sort();
+                    Ok(Outcome::ok(if names.is_empty() { "(empty)".into() } else { names.join("\n") }))
+                }
+                (None, "read_file") => {
+                    let text = std::fs::read_to_string(file("path")?).map_err(|e| format!("cannot read {}: {e}", arg("path")))?;
+                    let first = args["first_line"].as_u64().unwrap_or(1).max(1) as usize;
+                    let rest: Vec<&str> = text.lines().skip(first - 1).collect();
+                    let mut out = String::new();
+                    let mut shown = 0;
+                    for l in &rest {
+                        if out.len() + l.len() > FOR_MODEL {
+                            break;
+                        }
+                        out.push_str(l);
+                        out.push('\n');
+                        shown += 1;
+                    }
+                    if shown < rest.len() {
+                        out.push_str(&format!("... (lines {} to {} not shown; read on with first_line={})", first + shown, first + rest.len() - 1, first + shown));
+                    }
+                    Ok(Outcome::ok(out))
+                }
+                (None, "write_file") => {
+                    let path = file("path")?;
+                    let old = std::fs::read_to_string(&path).ok();
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let content = arg("content");
+                    std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", arg("path")))?;
+                    Ok(Outcome {
+                        text: format!("Wrote {} ({} bytes).", arg("path"), content.len()),
+                        ok: true,
+                        diff: Some(json!({ "type": "diff", "path": path, "oldText": old, "newText": content })),
+                    })
+                }
+                (None, "edit_file") => {
+                    let path = file("path")?;
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", arg("path")))?;
+                    let (old, new) = (arg("old_text"), arg("new_text"));
+                    match text.matches(old.as_str()).count() {
+                        0 => return Err(format!("old_text is not in {}; read the file and copy the text exactly.", arg("path"))),
+                        1 => {}
+                        n => return Err(format!("old_text occurs {n} times in {}; include more of the text around it.", arg("path"))),
+                    }
+                    let edited = text.replacen(old.as_str(), &new, 1);
+                    std::fs::write(&path, &edited).map_err(|e| format!("cannot write {}: {e}", arg("path")))?;
+                    Ok(Outcome {
+                        text: format!("Edited {}.", arg("path")),
+                        ok: true,
+                        diff: Some(json!({ "type": "diff", "path": path, "oldText": text, "newText": edited })),
+                    })
+                }
+                (None, "delete_file") => {
+                    std::fs::remove_file(file("path")?).map_err(|e| format!("cannot delete {}: {e}", arg("path")))?;
+                    Ok(Outcome::ok(format!("Deleted {}.", arg("path"))))
+                }
+                (None, "fetch_url") => self.fetch(&arg("url")).await.map(Outcome::ok),
+                (None, "calculate") => calc(&arg("expression")).map(|v| Outcome::ok(number(v))),
+                (None, "phone_location" | "phone_status" | "speak") => {
+                    let device = self.device.clone();
+                    let cmd = match def.name.as_str() {
+                        "phone_location" => "location",
+                        "phone_status" => "status",
+                        _ => "speak",
+                    };
+                    let a = json!({ "text": arg("text") });
+                    let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
+                    Ok(Outcome::ok(if v.is_null() || v == json!({}) { "Done.".into() } else { v.to_string() }))
+                }
+                (None, n) => Err(format!("There is no function {n}.")),
+            }
+        }
+        .await;
+        r.unwrap_or_else(Outcome::err)
+    }
+
+    async fn fetch(&self, url: &str) -> Res<String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("Only http:// and https:// addresses can be fetched.".into());
+        }
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| format!("cannot fetch {url}: {}", e.without_url()))?;
+        let status = resp.status();
+        let html = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("html"));
+        let mut body = Vec::new();
+        let mut resp = resp;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            body.extend_from_slice(&chunk);
+            if body.len() > 2 << 20 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&body);
+        let text = if html {
+            html_text(&text)
+        } else {
+            text.into_owned()
+        };
+        Ok(format!(
+            "HTTP {}\n\n{}",
+            status.as_u16(),
+            clip(&text, FOR_MODEL)
+        ))
+    }
+
+    /// One user message: model answers and tool calls until the model
+    /// answers without a call.
+    async fn turn(self: Arc<Self>, s: Arc<Session>, text: String) {
+        s.history
+            .lock()
+            .unwrap()
+            .push(json!({ "role": "user", "content": text }));
+        let mut stop = "end_turn";
+        let mut error = None;
+        for step in 0..=MAX_STEPS {
+            if step == MAX_STEPS {
+                stop = "max_turn_requests";
+                break;
+            }
+            if s.cancel.load(Ordering::SeqCst) {
+                stop = "cancelled";
+                break;
+            }
+            let mut messages = vec![json!({ "role": "system", "content": s.system })];
+            messages.extend(s.history.lock().unwrap().iter().cloned());
+            let id = (1u64 << 62) | ((s.key as u64) << 24) | s.calls.fetch_add(1, Ordering::SeqCst);
+            s.answering.store(id, Ordering::SeqCst);
+            let content = Arc::new(Mutex::new((String::new(), Shown::default())));
+            let sink: Sink = {
+                let s = s.clone();
+                let content = content.clone();
+                Arc::new(move |e: Event| match e {
+                    Event::Status { text } => s.emit(json!({ "kind": "status", "text": text })),
+                    Event::Delta {
+                        content: c,
+                        reasoning,
+                    } => {
+                        if !reasoning.is_empty() {
+                            s.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": reasoning } }));
+                        }
+                        if !c.is_empty() {
+                            let shown = {
+                                let mut g = content.lock().unwrap();
+                                g.0.push_str(&c);
+                                g.1.push(&c)
+                            };
+                            if !shown.is_empty() {
+                                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": shown } }));
+                            }
+                        }
+                    }
+                    _ => {}
+                })
+            };
+            let r = self
+                .model
+                .answer(id, messages, s.thinking.load(Ordering::SeqCst), sink)
+                .await;
+            let (answer, rest) = {
+                let mut g = content.lock().unwrap();
+                let rest = g.1.finish();
+                (g.0.clone(), rest)
+            };
+            if !rest.is_empty() {
+                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": rest } }));
+            }
+            s.emit(json!({ "kind": "status", "text": "" }));
+            if let Err(e) = r {
+                error = Some(e);
+                break;
+            }
+            s.history
+                .lock()
+                .unwrap()
+                .push(json!({ "role": "assistant", "content": answer }));
+            if s.cancel.load(Ordering::SeqCst) {
+                stop = "cancelled";
+                break;
+            }
+            let calls = parse_calls(&answer, &s.tools);
+            if calls.is_empty() {
+                break;
+            }
+            let mut results = Vec::new();
+            for call in calls {
+                let n = s.calls.fetch_add(1, Ordering::SeqCst);
+                let id = format!("t{}-{n}", s.key);
+                let Some(def) = s.tools.iter().find(|t| t.name == call.name).cloned() else {
+                    results.push(format!(
+                        "There is no function {}. The functions are listed in <tools>.",
+                        call.name
+                    ));
+                    continue;
+                };
+                let title = title_of(&def, &call.args);
+                let locations = call.args["path"]
+                    .as_str()
+                    .and_then(|p| inside(&s.dir, p).ok())
+                    .map(|p| json!([{ "path": p }]))
+                    .unwrap_or(json!([]));
+                s.update(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": title, "kind": def.kind,
+                    "status": "pending", "rawInput": call.args, "locations": locations,
+                }));
+                if s.cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !s.allow(&def, &id, &title, &call.args).await {
+                    let why = if s.cancel.load(Ordering::SeqCst) {
+                        "Stopped."
+                    } else {
+                        "The user declined this call."
+                    };
+                    s.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed",
+                        "content": [{ "type": "content", "content": { "type": "text", "text": why } }] }));
+                    results.push(why.to_string());
+                    continue;
+                }
+                s.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress" }));
+                let out = self.run_tool(&s, &def, &call.args).await;
+                let content = match &out.diff {
+                    Some(d) if out.ok => json!([d]),
+                    _ => {
+                        json!([{ "type": "content", "content": { "type": "text", "text": clip(&out.text, FOR_PAGE) } }])
+                    }
+                };
+                s.update(
+                    json!({ "sessionUpdate": "tool_call_update", "toolCallId": id,
+                    "status": if out.ok { "completed" } else { "failed" }, "content": content }),
+                );
+                results.push(clip(&out.text, FOR_MODEL));
+            }
+            if s.cancel.load(Ordering::SeqCst) {
+                stop = "cancelled";
+                break;
+            }
+            let back = results
+                .iter()
+                .map(|r| format!("<tool_response>\n{r}\n</tool_response>"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            s.history
+                .lock()
+                .unwrap()
+                .push(json!({ "role": "user", "content": back }));
+        }
+        s.busy.store(false, Ordering::SeqCst);
+        s.cancel.store(false, Ordering::SeqCst);
+        let mut ev = json!({ "kind": "turn", "stopReason": stop });
+        if let Some(e) = error {
+            ev["error"] = e.into();
+        }
+        s.emit(ev);
+    }
+}
+
+impl Agents {
+    pub fn new(model: Arc<dyn Model>, device: Device, dir: PathBuf) -> Self {
+        Self(Arc::new(Inner {
+            model,
+            device,
+            dir,
+            http: reqwest::Client::builder()
+                .user_agent(concat!("tachyon-phone/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .expect("http client"),
+            next: AtomicU32::new(0),
+            open: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    fn get(&self, key: u32) -> Res<Arc<Session>> {
+        self.0
+            .open
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| CLOSED.to_string())
+    }
+
+    fn kinds(&self) -> Value {
+        let missing: Vec<String> = self.0.model.missing().into_iter().collect();
+        json!({
+            "agents": [{ "id": AGENT_ID, "name": format!("Phone agent ({})", self.0.model.name()) }],
+            "missing": missing,
+            "cwd": self.0.dir.display().to_string(),
+        })
+    }
+
+    fn list(&self) -> Value {
+        let mut all: Vec<Value> = self
+            .0
+            .open
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| {
+                let mut m = s.meta.lock().unwrap().clone();
+                let (busy, ended) = s.state();
+                m["busy"] = busy.into();
+                m["ended"] = ended.into();
+                m
+            })
+            .collect();
+        all.sort_by_key(|m| std::cmp::Reverse(m["key"].as_u64()));
+        Value::Array(all)
+    }
+
+    async fn open(&self, body: &Value) -> Res<Value> {
+        if let Some(m) = self.0.model.missing() {
+            return Err(m);
+        }
+        let dir = self.0.dir.clone();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make the workspace: {e}"))?;
+        let mut tools = builtins();
+        let mut servers = Vec::new();
+        let mut notes = Vec::new();
+        for (url, token) in servers_from(&body["mcp"]) {
+            let mcp = Mcp::new(&url, token);
+            match tokio::time::timeout(Duration::from_secs(20), mcp.tools()).await {
+                Ok(Ok(list)) => {
+                    let i = servers.len();
+                    let mut label = mcp
+                        .name()
+                        .map(|n| slug(&n))
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| server_label(&url));
+                    if servers.iter().any(|(l, _)| *l == label) {
+                        label = format!("{label}{}", i + 1);
+                    }
+                    for t in &list {
+                        tools.push(ToolDef {
+                            name: tool_name(&label, &t.name),
+                            description: t.description.clone(),
+                            schema: t.schema.clone(),
+                            kind: "other",
+                            ask: true,
+                            mcp: Some((i, t.name.clone())),
+                        });
+                    }
+                    let n = list.len();
+                    notes.push((
+                        "",
+                        format!("MCP {label}: {n} tool{}.", if n == 1 { "" } else { "s" }),
+                    ));
+                    servers.push((label, mcp));
+                }
+                Ok(Err(e)) => notes.push(("err", format!("MCP {url}: {e}"))),
+                Err(_) => notes.push(("err", format!("MCP {url}: no answer in 20 seconds."))),
+            }
+        }
+        let now = body["now"].as_str().unwrap_or_default();
+        let key = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let name = format!("Phone agent ({})", self.0.model.name());
+        let s = Arc::new(Session {
+            key,
+            system: system_prompt(&tools, &dir, now),
+            dir: dir.clone(),
+            log: Journal::default(),
+            meta: Mutex::new(json!({
+                "key": key, "agent": AGENT_ID, "name": name, "cwd": dir.display().to_string(),
+                "title": "", "started": now_secs(),
+            })),
+            busy: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            answering: AtomicU64::new(0),
+            thinking: AtomicBool::new(false),
+            history: Mutex::new(Vec::new()),
+            tools,
+            servers,
+            asks: Mutex::new(HashMap::new()),
+            allowed: Mutex::new(HashSet::new()),
+            calls: AtomicU64::new(0),
+        });
+        let info = json!({
+            "agent": { "name": name, "version": env!("CARGO_PKG_VERSION") },
+            "session": { "sessionId": format!("phone-{key}"), "configOptions": s.config() },
+        });
+        s.emit(json!({ "kind": "opened", "info": info }));
+        for (level, text) in notes {
+            s.emit(json!({ "kind": "note", "level": level, "text": text }));
+        }
+        self.0.open.lock().unwrap().insert(key, s);
+        Ok(json!({ "key": key, "confirm": null, "info": info, "cwd": dir.display().to_string() }))
+    }
+
+    fn prompt(&self, key: u32, text: &str) -> Res<()> {
+        let s = self.get(key)?;
+        if text.trim().is_empty() {
+            return Err("There is nothing to send.".into());
+        }
+        if s.busy.swap(true, Ordering::SeqCst) {
+            return Err("The agent is still working on the last message.".into());
+        }
+        {
+            let mut meta = s.meta.lock().unwrap();
+            if meta["title"] == "" {
+                meta["title"] = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+                    .into();
+            }
+        }
+        s.emit(json!({ "kind": "prompt", "text": text }));
+        let inner = self.0.clone();
+        tauri::async_runtime::spawn(inner.turn(s, text.to_string()));
+        Ok(())
+    }
+
+    fn answer(&self, key: u32, id: &Value, option: &str) -> Res<()> {
+        let s = self.get(key)?;
+        let id = id.as_str().unwrap_or_default();
+        let tx = s
+            .asks
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or("That question was already answered.")?;
+        let _ = tx.send(Some(option.to_string()));
+        s.emit(json!({ "kind": "answered", "id": id, "option": option }));
+        Ok(())
+    }
+
+    fn cancel(&self, key: u32) -> Res<()> {
+        let s = self.get(key)?;
+        if !s.busy.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        s.cancel.store(true, Ordering::SeqCst);
+        self.0.model.stop(s.answering.load(Ordering::SeqCst));
+        let asks: Vec<(String, oneshot::Sender<Option<String>>)> =
+            s.asks.lock().unwrap().drain().collect();
+        for (id, tx) in asks {
+            let _ = tx.send(None);
+            s.emit(json!({ "kind": "answered", "id": id, "option": null }));
+        }
+        Ok(())
+    }
+
+    fn option(&self, key: u32, option: &str, value: &str) -> Res<Value> {
+        let s = self.get(key)?;
+        match option {
+            "thinking" => s.thinking.store(value == "on", Ordering::SeqCst),
+            o => return Err(format!("The phone agent has no option {o}.")),
+        }
+        let c = s.config();
+        s.update(json!({ "sessionUpdate": "config_option_update", "configOptions": c }));
+        Ok(c)
+    }
+
+    fn close(&self, key: u32) -> Res<()> {
+        let _ = self.cancel(key);
+        let s = self.0.open.lock().unwrap().remove(&key).ok_or(CLOSED)?;
+        s.closed.store(true, Ordering::SeqCst);
+        s.emit(json!({ "kind": "exit", "code": null, "stderr": "" }));
+        Ok(())
+    }
+
+    async fn events(&self, key: u32, after: u64, limit: Duration) -> Res<Value> {
+        let s = self.get(key)?;
+        Ok(s.log.wait(after, limit, || s.state()).await)
+    }
+
+    /// The calls of a computer's `/agent` API, answered on the phone.
+    pub async fn http(&self, method: &str, path: &str, body: &Value) -> Res<Value> {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let q = |k: &str| -> Option<u64> {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                .and_then(|v| v.parse().ok())
+        };
+        let key = || -> Res<u32> {
+            body["key"]
+                .as_u64()
+                .or_else(|| q("key"))
+                .map(|k| k as u32)
+                .ok_or_else(|| "Which session?".to_string())
+        };
+        let done = |r: Res<()>| r.map(|_| json!({}));
+        match (method, route) {
+            ("GET", "/agent/agents") => Ok(self.kinds()),
+            ("GET", "/agent/sessions") => Ok(self.list()),
+            ("GET", "/agent/events") => {
+                self.events(key()?, q("after").unwrap_or(0), EVENTS_WAIT)
+                    .await
+            }
+            ("POST", "/agent/open") => self.open(body).await,
+            ("POST", "/agent/prompt") => {
+                done(self.prompt(key()?, body["text"].as_str().unwrap_or_default()))
+            }
+            ("POST", "/agent/answer") => done(self.answer(
+                key()?,
+                &body["id"],
+                body["option"].as_str().unwrap_or_default(),
+            )),
+            ("POST", "/agent/cancel") => done(self.cancel(key()?)),
+            ("POST", "/agent/option") => self.option(
+                key()?,
+                body["option"].as_str().unwrap_or_default(),
+                body["value"].as_str().unwrap_or_default(),
+            ),
+            ("POST", "/agent/close") => done(self.close(key()?)),
+            _ => Err(format!("The phone agent has no {method} {route}.")),
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn phone_local_agent(
+    agents: tauri::State<'_, Agents>,
+    method: String,
+    path: String,
+    body: Option<Value>,
+) -> Res<Value> {
+    agents
+        .http(&method, &path, &body.unwrap_or(json!({})))
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tachyon-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_calls_in_the_template_s_form_and_the_json_form() {
+        let tools = builtins();
+        let text = "I'll look.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nnotes/a.md\n</parameter>\n<parameter=first_line>\n3\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=write_file>\n<parameter=path>\nb.txt\n</parameter>\n<parameter=content>\nline 1\n\nline 3\n</parameter>\n</function>\n</tool_call>";
+        let calls = parse_calls(text, &tools);
+        assert_eq!(
+            calls[0],
+            Call {
+                name: "read_file".into(),
+                args: json!({ "path": "notes/a.md", "first_line": 3 })
+            }
+        );
+        assert_eq!(calls[1].args["content"], "line 1\n\nline 3");
+        let j = parse_calls(
+            "<tool_call>\n{\"name\": \"phone_status\", \"arguments\": {}}\n</tool_call>",
+            &tools,
+        );
+        assert_eq!(
+            j,
+            [Call {
+                name: "phone_status".into(),
+                args: json!({})
+            }]
+        );
+        // Cut off by the token limit: what is there still counts.
+        let cut = parse_calls(
+            "<tool_call>\n<function=list_files>\n<parameter=path>\n.",
+            &tools,
+        );
+        assert_eq!(cut[0].args["path"], ".");
+        assert!(parse_calls("no calls here", &tools).is_empty());
+    }
+
+    #[test]
+    fn the_reader_sees_the_answer_up_to_the_first_call_even_split_across_pieces() {
+        let mut s = Shown::default();
+        let mut out = String::new();
+        for p in [
+            "Sure",
+            ", reading <to",
+            "ol_c",
+            "all>\n<function=x>",
+            " more",
+        ] {
+            out.push_str(&s.push(p));
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "Sure, reading ");
+        let mut s = Shown::default();
+        let mut out = s.push("a < b <t");
+        out.push_str(&s.finish());
+        assert_eq!(out, "a < b <t");
+    }
+
+    #[test]
+    fn the_calculator_follows_the_usual_rules() {
+        let n = |e: &str| number(calc(e).unwrap());
+        assert_eq!(n("17*23"), "391");
+        assert_eq!(n("2 + 3 * 4 ^ 2 / (1 + 1)"), "26");
+        assert_eq!(n("-2^2"), "-4");
+        assert_eq!(n("2^3^2"), "512");
+        assert_eq!(n("sqrt(16) + abs(-1.5)"), "5.5");
+        assert_eq!(n("1_000 % 7"), "6");
+        for bad in ["2 +", "(1", "rm(1)", "1 2", ""] {
+            assert!(calc(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn servers_go_by_a_name_a_function_may_hold() {
+        assert_eq!(server_label("https://tools.example.com/mcp"), "tools");
+        assert_eq!(server_label("http://127.0.0.1:8080/mcp"), "mcp");
+        assert_eq!(server_label("http://[::1]/mcp"), "mcp");
+        assert_eq!(
+            tool_name("My Server", "get.weather"),
+            "My_Server_get_weather"
+        );
+    }
+
+    #[test]
+    fn paths_stay_in_the_workspace() {
+        let d = Path::new("/w");
+        assert_eq!(inside(d, "a/b.txt").unwrap(), Path::new("/w/a/b.txt"));
+        assert_eq!(inside(d, "").unwrap(), Path::new("/w"));
+        assert!(inside(d, "../x").is_err());
+        assert!(inside(d, "/etc/passwd").is_err());
+        assert!(inside(d, "a/../../x").is_err());
+    }
+
+    #[test]
+    fn tools_are_listed_as_the_template_lists_them() {
+        let p = system_prompt(&builtins()[..1], Path::new("/w"), "");
+        assert!(p.starts_with("# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"list_files\", \"description\": \"List the files and folders in a folder of your workspace.\", \"parameters\": {\"properties\": {\"path\": {\"description\": "));
+        assert!(p.contains("</tools>\n\nIf you choose to call a function ONLY reply"));
+        assert_eq!(
+            html_text(
+                "<html><style>x{}</style><p>Hi &amp; <b>bye</b></p>\n<script>evil()</script></html>"
+            ),
+            "Hi & bye"
+        );
+        assert_eq!(
+            servers_from(&json!(["https://h.example/mcp tok", "nope", { "url": "http://x/mcp" }])),
+            vec![
+                (
+                    String::from("https://h.example/mcp"),
+                    Some(String::from("tok"))
+                ),
+                (String::from("http://x/mcp"), None)
+            ]
+        );
+    }
+
+    /// A model that answers from a script, one answer per call.
+    struct Scripted(Mutex<Vec<&'static str>>, Mutex<Vec<Vec<Value>>>);
+
+    impl Model for Scripted {
+        fn answer(
+            &self,
+            _id: u64,
+            messages: Vec<Value>,
+            _t: bool,
+            send: Sink,
+        ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>> {
+            self.1.lock().unwrap().push(messages);
+            let next = self.0.lock().unwrap().remove(0);
+            Box::pin(async move {
+                for piece in next.split_inclusive(' ') {
+                    send(Event::Delta {
+                        content: piece.into(),
+                        reasoning: String::new(),
+                    });
+                }
+                Ok(())
+            })
+        }
+        fn stop(&self, _id: u64) {}
+        fn missing(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> String {
+            "scripted".into()
+        }
+    }
+
+    fn kinds(ev: &Value) -> Vec<String> {
+        ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| match e["kind"].as_str().unwrap() {
+                "update" => e["update"]["sessionUpdate"].as_str().unwrap().to_string(),
+                k => k.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_turn_calls_tools_asks_where_it_must_and_feeds_results_back() {
+        let dir = scratch("turn");
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "Writing it. <tool_call>\n<function=write_file>\n<parameter=path>\nnote.txt\n</parameter>\n<parameter=content>\nhello\n</parameter>\n</function>\n</tool_call>",
+                "<tool_call>\n<function=phone_location>\n</function>\n</tool_call>",
+                "Saved, and you are at 1, 2.",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let device: Device = Arc::new(|cmd, _| {
+            assert_eq!(cmd, "location");
+            Ok(json!({ "latitude": 1, "longitude": 2 }))
+        });
+        let agents = Agents::new(model.clone(), device, dir.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let opened = agents
+                .http("POST", "/agent/open", &json!({}))
+                .await
+                .unwrap();
+            let key = opened["key"].as_u64().unwrap();
+            agents
+                .http(
+                    "POST",
+                    "/agent/prompt",
+                    &json!({ "key": key, "text": "save hello and where am I" }),
+                )
+                .await
+                .unwrap();
+            // The location asks first.
+            let mut after = 0;
+            let mut seen = Vec::new();
+            let ask = loop {
+                let r = agents
+                    .http(
+                        "GET",
+                        &format!("/agent/events?key={key}&after={after}"),
+                        &json!({}),
+                    )
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                seen.extend(kinds(&r));
+                if let Some(a) = r["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["kind"] == "permission")
+                {
+                    break a.clone();
+                }
+            };
+            assert_eq!(ask["toolCall"]["kind"], "other");
+            agents
+                .http(
+                    "POST",
+                    "/agent/answer",
+                    &json!({ "key": key, "id": ask["id"], "option": "allow_once" }),
+                )
+                .await
+                .unwrap();
+            loop {
+                let r = agents
+                    .http(
+                        "GET",
+                        &format!("/agent/events?key={key}&after={after}"),
+                        &json!({}),
+                    )
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                seen.extend(kinds(&r));
+                if seen.last().is_some_and(|k| k == "turn") {
+                    break;
+                }
+            }
+            let shown: Vec<&str> = seen
+                .iter()
+                .map(String::as_str)
+                .filter(|k| *k != "status")
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    "opened",
+                    "prompt",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "tool_call",
+                    "tool_call_update",
+                    "tool_call_update",
+                    "tool_call",
+                    "permission",
+                    "answered",
+                    "tool_call_update",
+                    "tool_call_update",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "agent_message_chunk",
+                    "turn",
+                ]
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+                "hello"
+            );
+            let sessions = agents
+                .http("GET", "/agent/sessions", &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                (sessions[0]["title"].as_str(), sessions[0]["busy"].as_bool()),
+                (Some("save hello and where am I"), Some(false))
+            );
+            agents
+                .http("POST", "/agent/close", &json!({ "key": key }))
+                .await
+                .unwrap();
+            let gone = agents
+                .http(
+                    "GET",
+                    &format!("/agent/events?key={key}&after=0"),
+                    &json!({}),
+                )
+                .await;
+            assert_eq!(gone.unwrap_err(), CLOSED);
+        });
+        // The model saw the results as the template puts them.
+        let calls = model.1.lock().unwrap();
+        let last = &calls[2];
+        assert_eq!(last[0]["role"], "system");
+        assert_eq!(last[2]["role"], "assistant");
+        assert_eq!(
+            last[3]["content"],
+            "<tool_response>\nWrote note.txt (5 bytes).\n</tool_response>"
+        );
+        assert_eq!(
+            last[5]["content"],
+            "<tool_response>\n{\"latitude\":1,\"longitude\":2}\n</tool_response>"
+        );
+    }
+
+    #[test]
+    fn stop_answers_open_questions_and_ends_the_turn() {
+        let dir = scratch("stop");
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "<tool_call>\n<function=fetch_url>\n<parameter=url>\nhttps://example.invalid/\n</parameter>\n</function>\n</tool_call>",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let agents = Agents::new(model, Arc::new(|_, _| Ok(json!({}))), dir);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = agents
+                .http("POST", "/agent/open", &json!({}))
+                .await
+                .unwrap()["key"]
+                .as_u64()
+                .unwrap();
+            agents
+                .http(
+                    "POST",
+                    "/agent/prompt",
+                    &json!({ "key": key, "text": "fetch it" }),
+                )
+                .await
+                .unwrap();
+            let mut after = 0;
+            loop {
+                let r = agents
+                    .http(
+                        "GET",
+                        &format!("/agent/events?key={key}&after={after}"),
+                        &json!({}),
+                    )
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                if kinds(&r).iter().any(|k| k == "permission") {
+                    break;
+                }
+            }
+            agents
+                .http("POST", "/agent/cancel", &json!({ "key": key }))
+                .await
+                .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let r = agents
+                    .http(
+                        "GET",
+                        &format!("/agent/events?key={key}&after={after}"),
+                        &json!({}),
+                    )
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                for e in r["events"].as_array().unwrap() {
+                    seen.push(e.clone());
+                }
+                if seen.last().is_some_and(|e| e["kind"] == "turn") {
+                    break;
+                }
+            }
+            assert_eq!(seen.first().unwrap()["kind"], "answered");
+            assert_eq!(seen.last().unwrap()["stopReason"], "cancelled");
+        });
+    }
+}

@@ -1352,20 +1352,25 @@ const agentPage = {
   },
   tick() {
     this.hint();
-    if (Date.now() - this.synced > 3000) this.sync().then(() => this.renderAll());
+    // Only on a change: a repaint replaces the buttons a click may be on.
+    if (Date.now() - this.synced > 3000) this.sync().then((changed) => { if (changed) this.renderAll(); });
   },
   current() { return this.list.find((s) => s.id === this.active) || null; },
-  /* Sessions live in the app, not the page: a phone may have opened one. */
+  /* Sessions live in the app, not the page: a phone may have opened one.
+     Says whether the list changed. */
   async sync() {
-    if (this.opening) return;
+    if (this.opening) return false;
     this.synced = Date.now();
     let all;
-    try { all = await invoke("acp_sessions"); } catch { return; }
+    try { all = await invoke("acp_sessions"); } catch { return false; }
+    let changed = false;
     for (const m of all) {
       const s = this.list.find((x) => x.key === m.key);
-      if (s) { if (m.title) s.title = m.title; continue; }
+      if (s) { if (m.title && m.title !== s.title) { s.title = m.title; changed = true; } continue; }
       this.follow(this.add({ key: m.key, name: m.name, cwd: m.cwd, title: m.title || "Session" }), false);
+      changed = true;
     }
+    return changed;
   },
   add({ key = null, name, cwd, title }) {
     const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false };

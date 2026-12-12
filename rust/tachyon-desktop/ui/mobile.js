@@ -167,6 +167,7 @@
     return {
       local: true,
       stop: (id) => inv("phone_stop", { id }),
+      agent: (method, path, body) => inv("phone_local_agent", { method, path, body: body || null }),
       async chat(req, on) {
         const ch = new core.Channel();
         ch.onmessage = on;
@@ -228,7 +229,7 @@
     $("#models-back").hidden = linked;
     $("#subtitle").textContent = linked ? S.link.name : "";
     document.querySelector(".tab[data-view='models']").hidden = S.mode !== "local";
-    document.querySelector(".tab[data-view='agent']").hidden = S.mode !== "remote";
+    document.querySelector(".tab[data-view='agent']").hidden = !api.agent;
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
     if (view === "models") { paintModels(); localRefresh(); }
@@ -611,7 +612,8 @@
      A coding agent on the linked computer, through its /agent API: the
      computer runs it in a folder there, this page shows its transcript and
      answers its questions. Sessions live on the computer, so the window and
-     this page see the same ones. */
+     this page see the same ones. In local mode the phone runs its own agent
+     with its own model and answers the same calls (phone_local_agent). */
 
   const A = { kinds: null, list: [], active: "", synced: 0, opening: 0, frame: 0, error: "", base: "" };
   const agentLog = $("#agent-log");
@@ -635,30 +637,34 @@
 
   function agentCurrent() { return A.list.find((s) => s.id === A.active) || null; }
 
+  /* Says whether anything the page shows changed. */
   async function agentSync() {
-    if (A.opening || S.mode !== "remote" || !S.link) return;
+    if (A.opening || !S.link || !api.agent) return false;
     agentRelink();
     A.synced = Date.now();
     let all;
-    try { all = await api.agent("GET", "/agent/sessions"); } catch (e) { A.error = errText(e); return; }
+    try { all = await api.agent("GET", "/agent/sessions"); } catch (e) { const was = A.error; A.error = errText(e); return A.error !== was; }
+    let changed = !!A.error;
     A.error = "";
     for (const m of all) {
       const s = A.list.find((x) => x.key === m.key);
-      if (s) { if (m.title) s.title = m.title; continue; }
+      if (s) { if (m.title && m.title !== s.title) { s.title = m.title; changed = true; } continue; }
       agentFollow(agentAdd({ key: m.key, name: m.name, cwd: m.cwd, title: m.title || "Session" }));
+      changed = true;
     }
-    if (!A.active && A.list.length) A.active = A.list[0].id;
+    if (!A.active && A.list.length) { A.active = A.list[0].id; changed = true; }
+    return changed;
   }
 
   function agentAdd({ key = null, name, cwd, title }) {
-    const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false };
+    const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false, base: A.base };
     A.list.unshift(s);
     A.list.sort((a, b) => (b.key ?? 1e9) - (a.key ?? 1e9));
     return s;
   }
 
   function agentFollow(s) {
-    AC.follow(s.st, (after) => api.agent("GET", `/agent/events?key=${s.key}&after=${after}`), agentSchedule, () => s.gone || S.mode !== "remote");
+    AC.follow(s.st, (after) => api.agent("GET", `/agent/events?key=${s.key}&after=${after}`), agentSchedule, () => s.gone || !S.link || s.base !== S.link.base);
   }
 
   function agentSchedule() {
@@ -685,6 +691,17 @@
     const atEnd = agentLog.scrollTop + agentLog.clientHeight >= agentLog.scrollHeight - 80;
     if (!s) {
       const k = A.kinds || { agents: [], missing: [] };
+      if (S.mode === "local") {
+        agentLog.innerHTML = `<div class="card stack agent-start">
+        <h2>Phone agent</h2>
+        <p class="muted small">It runs on this phone with the model from the Models page; nothing leaves the phone unless a tool sends it. Tools: files in its own folder, web pages, the MCP servers below, and the phone's location, battery and speech. It asks before a web page, an MCP tool, the location or a deletion.</p>
+        ${A.error ? `<div class="error" role="alert">${esc(A.error)}</div>` : ""}
+        <label><span class="label">MCP servers, one per line: the address, then a token if it needs one</span><textarea id="agent-mcp" rows="2" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/mcp">${esc(S.prefs.agentMcp || "")}</textarea></label>
+        ${(k.missing || []).map((m) => `<p class="faint small">${esc(m)}</p>`).join("")}
+        ${k.cwd ? `<p class="faint small">Folder: <span class="mono">${esc(k.cwd)}</span></p>` : ""}
+      </div>`;
+        return;
+      }
       const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
       agentLog.innerHTML = `<div class="card stack agent-start">
         <h2>Coding agent</h2>
@@ -707,23 +724,29 @@
   async function agentOpen() {
     const k = A.kinds;
     if (!k || !k.agents.length) throw new Error(A.error || "No agent to run on the computer.");
-    const agent = ($("#agent-kind") && $("#agent-kind").value) || S.prefs.agent || k.agents[0].id;
-    const cwd = $("#agent-cwd") ? $("#agent-cwd").value.trim() : S.prefs.agentCwd || "";
-    S.prefs.agent = agent;
-    S.prefs.agentCwd = cwd;
+    const phone = S.mode === "local";
+    const agent = phone ? k.agents[0].id : ($("#agent-kind") && $("#agent-kind").value) || S.prefs.agent || k.agents[0].id;
+    const cwd = phone ? "" : $("#agent-cwd") ? $("#agent-cwd").value.trim() : S.prefs.agentCwd || "";
+    if (phone) {
+      if ($("#agent-mcp")) S.prefs.agentMcp = $("#agent-mcp").value.trim();
+    } else {
+      S.prefs.agent = agent;
+      S.prefs.agentCwd = cwd;
+    }
     savePrefs();
+    const extra = phone ? { mcp: (S.prefs.agentMcp || "").split("\n").map((l) => l.trim()).filter(Boolean), now: new Date().toString() } : {};
     const name = (k.agents.find((a) => a.id === agent) || {}).name || agent;
     const s = agentAdd({ name, cwd: cwd || k.cwd || "~", title: "New session" });
     s.st.busy = true;
-    s.st.status = `Starting ${name}; a stopped server loads the model first`;
+    s.st.status = phone ? `Starting ${name}` : `Starting ${name}; a stopped server loads the model first`;
     A.active = s.id;
     agentPaint();
     A.opening += 1;
     try {
-      let out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null });
+      let out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null, ...extra });
       if (out.confirm) {
         if (!confirm(out.confirm)) throw new Error("Not started.");
-        out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null, trust: true });
+        out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null, trust: true, ...extra });
       }
       Object.assign(s, { key: out.key, id: `k${out.key}`, cwd: out.cwd });
       A.active = s.id;
@@ -807,7 +830,8 @@
     const s = agentCurrent();
     if (k && k.startsWith("td-") && s && s.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
   }, true);
-  setInterval(() => { if (S.view === "agent" && !document.hidden && Date.now() - A.synced > 4000) agentSync().then(agentPaint); }, 2000);
+  // Only on a change: a repaint replaces the buttons a tap may be on.
+  setInterval(() => { if (S.view === "agent" && !document.hidden && Date.now() - A.synced > 4000) agentSync().then((changed) => { if (changed) agentPaint(); }); }, 2000);
 
   /* ---- this phone ---- */
 

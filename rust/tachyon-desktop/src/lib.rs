@@ -30,6 +30,7 @@ mod control;
 #[cfg(desktop)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_entry;
+mod device;
 #[cfg(desktop)]
 mod engine;
 #[cfg(desktop)]
@@ -39,10 +40,15 @@ mod gate;
 mod gguf_hub;
 #[cfg(desktop)]
 mod hf;
+mod journal;
 mod local;
+#[cfg_attr(desktop, allow(dead_code))]
+mod mcp_client;
 #[cfg(desktop)]
 mod mesh;
 mod mobile;
+#[cfg_attr(desktop, allow(dead_code))]
+mod phone_agent;
 #[cfg(desktop)]
 mod quick;
 #[cfg(desktop)]

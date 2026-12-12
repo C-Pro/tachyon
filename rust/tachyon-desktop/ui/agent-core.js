@@ -27,6 +27,7 @@
   function apply(st, ev) {
     switch (ev.kind) {
       case "status": st.status = ev.text; break;
+      case "note": st.items.push({ type: "note", level: ev.level || "", text: ev.text || "" }); break;
       case "opened":
         st.agent = ev.info?.agent || null;
         st.options = ev.info?.session?.configOptions || [];

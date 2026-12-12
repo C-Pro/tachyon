@@ -43,6 +43,20 @@ pub fn claude(command: &Path, args: &[String], t: &Target) -> Value {
     })
 }
 
+/// The MCP servers a host passes in `session/new`, in ACP's shape: the
+/// server's own `/mcp` when it serves one. A host gives an `http` server only
+/// to an agent whose `initialize` answer allows it.
+pub fn mcp_servers(t: &Target) -> Value {
+    if !t.mcp {
+        return json!([]);
+    }
+    let headers = match &t.mcp_token {
+        Some(tok) => json!([{ "name": "Authorization", "value": format!("Bearer {tok}") }]),
+        None => json!([]),
+    };
+    json!([{ "type": "http", "name": "tachyon", "url": format!("{}/mcp", t.base), "headers": headers }])
+}
+
 /// Programs found on this computer.
 pub struct Found {
     pub omp: Option<PathBuf>,
@@ -70,8 +84,10 @@ pub fn document(t: &Target, omp_dir: &Path, found: &Found) -> Value {
             "Claude Code: no ACP adapter. Install @agentclientprotocol/claude-agent-acp, or add Claude Code on Tern's Agents page.",
         ),
     }
+    let mcp = mcp_servers(t);
     for a in &mut agents {
         a["protocol"] = "acp".into();
+        a["mcpServers"] = mcp.clone();
     }
     json!({
         "version": VERSION,
@@ -181,7 +197,19 @@ mod tests {
         for a in agents {
             let mut keys: Vec<&str> = a.as_object().unwrap().keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["args", "command", "env", "id", "name", "protocol"]);
+            assert_eq!(
+                keys,
+                [
+                    "args",
+                    "command",
+                    "env",
+                    "id",
+                    "mcpServers",
+                    "name",
+                    "protocol"
+                ]
+            );
+            assert_eq!(a["mcpServers"], json!([]));
             assert_eq!(a["protocol"], "acp");
             assert!(
                 a["env"].as_object().unwrap().values().all(Value::is_string),
@@ -193,6 +221,20 @@ mod tests {
             json!(["--mode", "acp", "--model", "tachyon/qwen4-35b"])
         );
         assert_eq!(agents[0]["env"]["PI_CODING_AGENT_DIR"], "/data/omp");
+    }
+
+    #[test]
+    fn the_servers_own_mcp_goes_to_session_new_with_its_token() {
+        let mut t = target();
+        t.mcp = true;
+        t.mcp_token = Some("tok".into());
+        assert_eq!(
+            mcp_servers(&t),
+            json!([{
+                "type": "http", "name": "tachyon", "url": "http://127.0.0.1:9000/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer tok" }],
+            }])
+        );
     }
 
     #[test]

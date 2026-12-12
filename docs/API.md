@@ -234,6 +234,9 @@ to start. The app must be running.
       "command": "/usr/local/bin/omp",
       "args": ["--mode", "acp", "--model", "tachyon/qwen4-35b"],
       "env": { "PI_CODING_AGENT_DIR": "<app data>/agents/omp" },
+      "mcpServers": [
+        { "type": "http", "name": "tachyon", "url": "http://127.0.0.1:9000/mcp", "headers": [] }
+      ],
       "launcher": "<app data>/agents/acp/tachyon-omp"
     }
   ],
@@ -250,6 +253,7 @@ to start. The app must be running.
 | `agents[].protocol` | `acp`: the program speaks ACP over stdio |
 | `agents[].command`, `args` | the program to start and its arguments |
 | `agents[].env` | variables to add to the environment, all strings |
+| `agents[].mcpServers` | MCP servers to pass in ACP's `session/new`, in ACP's shape: the server's own `/mcp` when it runs with `--mcp` or `--mcp-control` (with an `Authorization` header when it has `--mcp-token`), else empty. An `http` server goes only to an agent whose `initialize` answer has `mcpCapabilities.http`; the app's own Agent page does that |
 | `agents[].launcher` | macOS and Linux: a script that sets `env` and starts `command` with `args`, then the arguments the host adds; for hosts that cannot set variables per agent |
 | `missing` | a note, for people, on each agent that cannot run here |
 
@@ -294,6 +298,14 @@ Events, by `kind`: `opened` (first: `info.agent` and `info.session` with its
 `options`), `answered` (`id`, `option`), `turn` (`stopReason` and `usage`,
 or `error`) and `exit` (`code`, `stderr`: the agent stopped). A session ends
 with the app, and with `close`.
+
+The Android app's own agent, on the phone's model, answers the same calls and
+writes the same events inside the app (no HTTP), and two more: `status`
+(`text`: what it does now, such as loading the model; empty when done) and
+`note` (`level`, `text`: such as an MCP server that did not answer). Its
+`open` also takes `mcp` (MCP server lines, `URL [token]`) and `now` (the
+phone's local time, for the system prompt). See the desktop app's README,
+"Phone agent".
 
 ## Example
 

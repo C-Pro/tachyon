@@ -510,7 +510,7 @@ impl Inner {
     }
 
     /// The model chats run on: the chosen one while it is in the list.
-    fn active(&self) -> Model {
+    pub fn active(&self) -> Model {
         let id = self.prefs.lock().unwrap().model.clone();
         let all = self.models();
         all.iter()
@@ -574,7 +574,7 @@ impl Inner {
     /// The complete model file, downloaded or pushed. A pushed file is only
     /// a candidate: [`Inner::adopt`] checks it before anything reads it. A
     /// checkpoint also needs its extra files.
-    fn present(&self, m: &Model) -> Option<PathBuf> {
+    pub fn present(&self, m: &Model) -> Option<PathBuf> {
         let complete = |p: &Path, bytes| std::fs::metadata(p).is_ok_and(|f| f.len() == bytes);
         if m.tachyon()
             && !m
@@ -1245,13 +1245,13 @@ pub async fn phone_local_add(local: State<'_, Local>, repo: String, path: String
 #[derive(Deserialize)]
 #[cfg_attr(not(feature = "ondevice"), allow(dead_code))]
 pub struct LocalChat {
-    id: u64,
-    messages: Vec<serde_json::Value>,
-    temperature: Option<f64>,
-    max_tokens: Option<u32>,
+    pub id: u64,
+    pub messages: Vec<serde_json::Value>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
     /// `none`, `low`, `medium` or `high`; empty or `none` answers without
     /// thinking.
-    reasoning: Option<String>,
+    pub reasoning: Option<String>,
 }
 
 #[cfg(feature = "ondevice")]
@@ -1489,44 +1489,33 @@ fn answer(
     })
 }
 
-#[tauri::command]
-pub async fn phone_local_chat(
-    local: State<'_, Local>,
-    req: LocalChat,
-    on_event: Channel<Event>,
-) -> Res<()> {
-    let send = move |e: Event| {
-        let _ = on_event.send(e);
-    };
+/// One answer of the phone's model, streamed to `send` as `Status` and
+/// `Delta` events. The chat page and the phone's agent both answer through
+/// it, one answer at a time; [`Local::stop`] with `req.id` stops it.
+pub async fn generate<F>(local: &Local, req: LocalChat, send: F) -> Res<Run>
+where
+    F: Fn(Event) + Clone + Send + Sync + 'static,
+{
     if let Some(p) = problem() {
-        send(Event::Error { message: p });
-        return Ok(());
+        return Err(p);
     }
     let model = local.active();
     if local.present(&model).is_none() {
-        send(Event::Error {
-            message: format!("Download {} first.", model.name),
-        });
-        return Ok(());
+        return Err(format!("Download {} first.", model.name));
     }
     let stop = Arc::new(AtomicI32::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut r = local.running.lock().unwrap();
         if r.is_some() {
-            send(Event::Error {
-                message: "The phone is still answering.".into(),
-            });
-            return Ok(());
+            return Err("The phone is still answering.".into());
         }
         *r = Some((req.id, stop.clone(), cancel.clone()));
     }
-    let t0 = Instant::now();
     let backend = local.backend();
     #[cfg(feature = "ondevice")]
     let out = {
-        let local = local.inner().clone();
-        let send = send.clone();
+        let local = local.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let progress = crate::work::Progress::begin("Answering on this phone", true);
             let send = |e: Event| {
@@ -1551,20 +1540,39 @@ pub async fn phone_local_chat(
     };
     #[cfg(not(feature = "ondevice"))]
     let out: Res<Run> = {
-        let _ = (backend, req, stop, cancel, model);
+        let _ = (backend, req, stop, cancel, model, send);
         Err("This build of the app has no on-device runtime.".into())
     };
     *local.running.lock().unwrap() = None;
-    match out {
-        Ok(run) => {
-            send(Event::Done {
-                tokens: Some(run.generated as u64),
-                ms: t0.elapsed().as_millis() as u64,
-                ttft_ms: run.ttft_ms,
-                tps: run.decode_tps,
-            });
-            *local.last.lock().unwrap() = Some(run);
-        }
+    if let Ok(run) = &out {
+        *local.last.lock().unwrap() = Some(run.clone());
+    }
+    out
+}
+
+impl Run {
+    pub fn generated(&self) -> usize {
+        self.generated
+    }
+}
+
+#[tauri::command]
+pub async fn phone_local_chat(
+    local: State<'_, Local>,
+    req: LocalChat,
+    on_event: Channel<Event>,
+) -> Res<()> {
+    let send = move |e: Event| {
+        let _ = on_event.send(e);
+    };
+    let t0 = Instant::now();
+    match generate(&local, req, send.clone()).await {
+        Ok(run) => send(Event::Done {
+            tokens: Some(run.generated as u64),
+            ms: t0.elapsed().as_millis() as u64,
+            ttft_ms: run.ttft_ms,
+            tps: run.decode_tps,
+        }),
         Err(message) => send(Event::Error { message }),
     }
     Ok(())

@@ -1,0 +1,137 @@
+package me.getjump.tachyon
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.location.Location
+import android.location.LocationManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.CancellationSignal
+import android.speech.tts.TextToSpeech
+import app.tauri.PermissionState
+import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.util.concurrent.Executors
+
+/** What the phone's agent can ask of the phone (`src/device.rs`). */
+@TauriPlugin(
+  permissions = [
+    Permission(
+      strings = [Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION],
+      alias = "location"
+    )
+  ]
+)
+class DevicePlugin(private val activity: Activity) : Plugin(activity) {
+  private var tts: TextToSpeech? = null
+  private var ttsReady = false
+  private val waiting = mutableListOf<Pair<String, Invoke>>()
+
+  @Command
+  fun location(invoke: Invoke) {
+    if (getPermissionState("location") == PermissionState.GRANTED) fix(invoke)
+    else requestPermissionForAlias("location", invoke, "locationAllowed")
+  }
+
+  @PermissionCallback
+  private fun locationAllowed(invoke: Invoke) {
+    if (getPermissionState("location") == PermissionState.GRANTED) fix(invoke)
+    else invoke.reject("The phone's owner did not allow the app to use the location.")
+  }
+
+  private fun fix(invoke: Invoke) {
+    val lm = activity.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    val providers = lm.getProviders(true)
+    val provider = listOf("fused", LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+      .firstOrNull { providers.contains(it) }
+    if (provider == null) {
+      invoke.reject("Location is turned off on the phone.")
+      return
+    }
+    try {
+      if (Build.VERSION.SDK_INT >= 30) {
+        lm.getCurrentLocation(provider, CancellationSignal(), Executors.newSingleThreadExecutor()) { loc ->
+          if (loc != null) invoke.resolve(place(loc, false))
+          else last(lm, providers, invoke)
+        }
+      } else {
+        last(lm, providers, invoke)
+      }
+    } catch (e: SecurityException) {
+      invoke.reject("The app may not use the location: ${e.message}")
+    }
+  }
+
+  @Suppress("MissingPermission")
+  private fun last(lm: LocationManager, providers: List<String>, invoke: Invoke) {
+    val loc = providers.mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }
+    if (loc != null) invoke.resolve(place(loc, true)) else invoke.reject("The phone has no location fix yet.")
+  }
+
+  private fun place(loc: Location, old: Boolean): JSObject {
+    val o = JSObject()
+    o.put("latitude", loc.latitude)
+    o.put("longitude", loc.longitude)
+    o.put("accuracy_m", loc.accuracy.toDouble())
+    if (loc.hasAltitude()) o.put("altitude_m", loc.altitude)
+    o.put("provider", loc.provider)
+    o.put("time_ms", loc.time)
+    o.put("last_known", old)
+    return o
+  }
+
+  @Command
+  fun status(invoke: Invoke) {
+    val o = JSObject()
+    val bm = activity.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+    o.put("battery_percent", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+    val sticky = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+    o.put("charging", plugged != 0)
+    sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)?.takeIf { it >= 0 }?.let { o.put("battery_celsius", it / 10.0) }
+    o.put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
+    o.put("android", Build.VERSION.RELEASE)
+    invoke.resolve(o)
+  }
+
+  @Command
+  fun speak(invoke: Invoke) {
+    val text = invoke.getArgs().optString("text")
+    if (text.isBlank()) {
+      invoke.reject("Nothing to say.")
+      return
+    }
+    val t = tts
+    if (t != null && ttsReady) {
+      say(t, text, invoke)
+      return
+    }
+    waiting.add(text to invoke)
+    if (t == null) {
+      tts = TextToSpeech(activity.applicationContext) { code ->
+        activity.runOnUiThread {
+          ttsReady = code == TextToSpeech.SUCCESS
+          val pending = waiting.toList()
+          waiting.clear()
+          for ((s, inv) in pending) {
+            val engine = tts
+            if (ttsReady && engine != null) say(engine, s, inv) else inv.reject("The phone has no speech engine.")
+          }
+        }
+      }
+    }
+  }
+
+  private fun say(t: TextToSpeech, text: String, invoke: Invoke) {
+    val r = t.speak(text, TextToSpeech.QUEUE_ADD, null, "tachyon-${System.nanoTime()}")
+    if (r == TextToSpeech.SUCCESS) invoke.resolve() else invoke.reject("The speech engine refused the text.")
+  }
+}

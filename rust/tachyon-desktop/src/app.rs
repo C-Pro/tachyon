@@ -1720,6 +1720,7 @@ async fn acp_start(
             .collect(),
         cwd: cwd.clone(),
         path: state.path_env(),
+        mcp: entry["mcpServers"].as_array().cloned().unwrap_or_default(),
     };
     let meta = serde_json::json!({
         "agent": agent,
