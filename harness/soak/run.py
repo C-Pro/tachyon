@@ -199,6 +199,7 @@ def env_block(args: argparse.Namespace, info: dict[str, Any],
         "cpu": cpu_name(),
         "physical_memory_bytes": physical_memory_bytes(),
         "backend": info.get("backend"),
+        "family": info.get("family"),
         "model": info.get("model"),
         "model_sha256": info.get("model_sha256"),
         "mlx_version": info.get("mlx_version"),
@@ -561,12 +562,18 @@ def collect_runner(args: argparse.Namespace,
             "type": "hello",
             "protocol": SCHEMA_VERSION,
             "limits": limits,
-            "config": {"workload": args.workload, "concurrency": args.concurrency,
+            "config": {"family": args.family,
+                       "workload": args.workload, "concurrency": args.concurrency,
                        "duration_s": args.duration_s, "warmup_s": args.warmup_s,
                        "bucket_s": args.bucket_s, "interval_s": args.interval_s},
         }, "ready")
+        family = ready.get("family")
+        if args.family is not None and family != args.family:
+            raise RunnerError(f"runner serves family {family!r}, asked for "
+                              f"{args.family!r}")
         info = {
             "backend": ready.get("backend", "runner"),
+            "family": family,
             "model": ready.get("model"),
             "model_sha256": ready.get("model_sha256"),
             "mlx_version": ready.get("mlx_version"),
@@ -646,6 +653,117 @@ def thermal_invalid(sample: dict[str, Any], min_speed_limit: int,
 
 def _median_or_none(values: Sequence[float]) -> float | None:
     return statistics.median(values) if values else None
+
+
+def _fmt(value: Any, digits: int = 6) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):.{digits}f}"
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    lines = ["| " + " | ".join(headers) + " |",
+             "|" + "|".join("---" for _ in headers) + "|"]
+    for row in rows:
+        lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
+    return lines
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Markdown view of a soak report; simulated runs are never a gate."""
+    env = report["env"]
+    cfg = report["config"]
+    metrics = report["metrics"]
+    lines = ["# tachyon soak report", ""]
+    if report["simulated"]:
+        lines += ["> **SIMULATED** — dry-run fixture, not a model result. "
+                  "`gate` is never true for this report.", ""]
+    elif report["gate"]:
+        lines += ["> **Gate on** — real model, quiet host, MLX limits applied.", ""]
+    else:
+        lines += ["> **Gate off** — the run did not record a real-model gate "
+                  "(model sha256, quiet host and applied limits are required).", ""]
+
+    lines.append(f"- mode: `{report['mode']}`; ok: **{report['ok']}**; "
+                 f"gate: **{report['gate']}**")
+    lines.append(f"- family: `{env.get('family')}`")
+    lines.append(f"- model: `{env.get('model')}`; sha256: `{env.get('model_sha256')}`; "
+                 f"backend: `{env.get('backend')}`")
+    lines.append(f"- MLX: `{env.get('mlx_version')}`; CPU: `{env.get('cpu')}`; "
+                 f"quiet host: {env.get('quiet_host')}; limits applied: "
+                 f"{env.get('limits_applied')} ({env.get('limits_source')})")
+    lines.append(f"- duration: {cfg['duration_s']:g}s; warmup: {cfg['warmup_s']:g}s; "
+                 f"bucket: {cfg['bucket_s']:g}s; concurrency: {cfg['concurrency']}; "
+                 f"workload: `{cfg['workload']}`; seed: {cfg['seed']}")
+    lines.append("")
+
+    tps = metrics["decode_tps"]
+    itl = metrics["itl_ms"]
+    lines += ["## Throughput", ""]
+    lines += _md_table(
+        ("metric", "value"),
+        [("decode tok/s median", _fmt(tps["median"], 3)),
+         ("decode tok/s p50", _fmt(tps.get("p50"), 3)),
+         ("decode tok/s p95", _fmt(tps.get("p95"), 3)),
+         ("decode tok/s p99", _fmt(tps.get("p99"), 3)),
+         ("ITL p50 ms", _fmt(itl["p50"], 3)),
+         ("ITL p95 ms", _fmt(itl["p95"], 3)),
+         ("ITL p99 ms", _fmt(itl["p99"], 3)),
+         ("ITL max ms", _fmt(itl["max"], 3)),
+         ("requests", metrics["requests"]),
+         ("generated tokens", metrics["generated_tokens"]),
+         ("wall seconds", _fmt(metrics["wall_s"], 3))],
+    )
+    lines.append("")
+
+    lines += ["## Stability", ""]
+    lines += _md_table(
+        ("metric", "value"),
+        [("swapouts delta", metrics["swapouts_delta"]),
+         ("swap used delta", f"{metrics['swap_used_bytes_delta']} B"),
+         ("peak wired", f"{metrics['peak_wired_bytes']} B"),
+         ("wired growth", f"{metrics['wired_growth_pct']:+.3f}%"),
+         ("throughput retention", _fmt(metrics["retention_pct"], 3)),
+         ("time to settle s", _fmt(metrics["time_to_settle_s"], 3)),
+         ("ITL p99 decay ratio", _fmt(metrics["itl_p99_decay_ratio"], 4))],
+    )
+    lines.append("")
+
+    energy = report["energy"]
+    lines += ["## Energy", ""]
+    lines += _md_table(
+        ("metric", "value"),
+        [("source", energy.get("source") or "n/a"),
+         ("wall J/token", _fmt(energy.get("j_per_token"), 9)),
+         ("generated tokens", energy["generated_tokens"]),
+         ("comparable to B=1", energy["comparable_to_b1"])],
+    )
+    lines.append("")
+
+    thermal = report["thermal"]
+    lines += ["## Thermal", "",
+              f"valid: **{thermal['valid']}**; samples: {len(thermal['samples'])}; "
+              f"invalid events: {len(thermal['invalid_events'])}", ""]
+
+    det = metrics
+    lines += ["## Determinism", "",
+              f"token hash {det['token_hash']}; stable: **{det['token_hash_stable']}** "
+              f"over {len(det['token_hashes'])} buckets", ""]
+
+    lines += ["## Assertions", ""]
+    lines += _md_table(("assertion", "ok", "detail"),
+                       [(item["name"], item["ok"], item["detail"])
+                        for item in report["assertions"]])
+    return "\n".join(lines) + "\n"
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=path.name,
+                                     suffix=".tmp", delete=False) as handle:
+        handle.write(text)
+        temp_name = handle.name
+    os.replace(temp_name, path)
 
 
 def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
@@ -757,7 +875,12 @@ def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
     ]
 
     env = env_block(args, info, limits, simulated, before)
-    gate = (not simulated) and env["quiet_host"] and env["limits_applied"]
+    # A gate needs a real checkpoint hash, a real backend, applied limits and a
+    # quiet host. The fixture backend and a null sha stay schema evidence only.
+    real_model = bool(env.get("model_sha256")) and env.get("backend") not in (
+        None, "fake", "fixture",
+    )
+    gate = (not simulated) and real_model and env["quiet_host"] and env["limits_applied"]
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1056,7 +1179,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-mb-per-buffer", type=int, default=2048)
     parser.add_argument("--cap-gb", type=float, default=None)
     parser.add_argument("--runner-timeout-s", type=float, default=7200.0)
+    parser.add_argument("--family", default=None,
+                        help="model family the runner must serve (qwen4, zaya); "
+                             "unset: whatever the runner reports")
+    parser.add_argument("--allow-large-model", action="store_true",
+                        help="opt in to a runner that names qwen4; also needs "
+                             "TACHYON_RUN_QWEN4=1")
     parser.add_argument("--out", help="write JSON here (default stdout)")
+    parser.add_argument("--markdown",
+                        help="write Markdown here (default: <out>.md when --out is set)")
     parser.add_argument("--validate", metavar="PATH")
     parser.add_argument("--print-schema", action="store_true")
     parser.add_argument("--quiet", action="store_true")
@@ -1069,10 +1200,16 @@ def log(message: str, quiet: bool) -> None:
 
 
 def check_safety(args: argparse.Namespace) -> str | None:
+    opt_in = (getattr(args, "allow_large_model", False)
+              and os.environ.get("TACHYON_RUN_QWEN4") == "1")
+    if opt_in:
+        return None
     if os.environ.get("TACHYON_RUN_QWEN4") == "1":
-        return "refusing: TACHYON_RUN_QWEN4=1 (32 GB checkpoint)"
+        return ("refusing: TACHYON_RUN_QWEN4=1 (32 GB checkpoint); pass "
+                "--allow-large-model with the env set to opt in")
     if args.runner_cmd and "qwen4" in args.runner_cmd.lower():
-        return "refusing: runner command names qwen4 (32 GB checkpoint)"
+        return ("refusing: runner command names qwen4 (32 GB checkpoint); pass "
+                "--allow-large-model with TACHYON_RUN_QWEN4=1 to opt in")
     return None
 
 
@@ -1190,15 +1327,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     text = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.out:
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", dir=out.parent, prefix=out.name,
-                                         suffix=".tmp", delete=False) as handle:
-            handle.write(text)
-            temp_name = handle.name
-        os.replace(temp_name, out)
+        write_text_atomic(out, text)
         log(f"wrote {out}", args.quiet)
     else:
         sys.stdout.write(text)
+
+    markdown = Path(args.markdown) if args.markdown else (
+        Path(args.out).with_suffix(".md") if args.out else None)
+    if markdown is not None:
+        write_text_atomic(markdown, render_markdown(report))
+        log(f"wrote {markdown}", args.quiet)
 
     metrics = report["metrics"]
     log(

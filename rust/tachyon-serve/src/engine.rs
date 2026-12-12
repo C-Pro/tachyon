@@ -1257,7 +1257,10 @@ fn zaya_engine<G: DecodeGraph + Introspect + 'static>(
     tokenizer: Tokenizer,
     eos: Vec<u32>,
 ) -> Result<GraphEngine<G>, BackendError> {
-    let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(TemplateFamily::Zaya, eos);
+    // The chat shape comes from the family registry, not a second constant.
+    let template =
+        tachyon_model::family::of(tachyon_core::architecture::Architecture::Zaya).template;
+    let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(template, eos);
     let defaults = env_json(SAMPLING_DEFAULTS_ENV)?
         .unwrap_or_else(|| json!({"temperature": 0.6, "top_p": 0.95}));
     engine = engine

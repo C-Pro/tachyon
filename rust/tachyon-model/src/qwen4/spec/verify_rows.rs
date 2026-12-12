@@ -482,6 +482,29 @@ impl RowKernels {
     }
 }
 
+/// `TACHYON_VERIFY_EVAL_LAYERS` (default 1): the rows verify submits the
+/// graph built so far to the GPU after every this many layers, so the GPU runs
+/// the first layers while the host builds the rest; 0 builds the whole graph
+/// first. Evaluation boundaries change no kernel, so the bits are the same.
+fn verify_eval_layers() -> usize {
+    static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("TACHYON_VERIFY_EVAL_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Starts the GPU on the layer state built so far.
+fn submit(state: &HyperState) -> R<()> {
+    match &state.pending {
+        Some((y, inject)) => tachyon_mlx::async_eval(&[&state.hyper, y, inject])?,
+        None => tachyon_mlx::async_eval(&[&state.hyper])?,
+    }
+    Ok(())
+}
+
 /// Whether [`RowKernels::qmv`] reproduces `l.forward` row by row: MLX takes
 /// `qmv_fast` for one row when the input is a multiple of 512 and the output
 /// of 8.
@@ -536,6 +559,7 @@ impl Model {
         let mut partial: Vec<Vec<LayerCache>> = (1..rows)
             .map(|_| Vec::with_capacity(self.layers.len()))
             .collect();
+        let every = verify_eval_layers();
         let (logits, hidden) = with_rows(rows, |fused, rk| {
             for (index, layer) in self.layers.iter().enumerate() {
                 let (next, before) = layer.forward_verify(
@@ -549,6 +573,9 @@ impl Model {
                 state = next;
                 for (i, b) in before.into_iter().enumerate() {
                     partial[i].push(b);
+                }
+                if every > 0 && (index + 1) % every == 0 && index + 1 < self.layers.len() {
+                    submit(&state)?;
                 }
             }
             let (hidden, normed) = match state.pending.take() {

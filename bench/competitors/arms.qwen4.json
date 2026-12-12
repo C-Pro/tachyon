@@ -1,0 +1,20 @@
+{
+  "model": "qwen4-35b",
+  "arms": [
+    {
+      "name": "tachyon",
+      "command": "${TACHYON_CLI} serve --addr 127.0.0.1:{port}",
+      "base_url": "http://127.0.0.1:9100/v1"
+    },
+    {
+      "name": "mlx-lm",
+      "command": "${MLX_LM_PYTHON} bench/competitors/mlx_lm_server.py --model ${TACHYON_QWEN4_DIR} --host 127.0.0.1 --port {port} --chat-template-args '{\"enable_thinking\":false}'",
+      "base_url": "http://127.0.0.1:9101/v1"
+    },
+    {
+      "name": "omlx",
+      "command": "omlx serve --model-dir ${OMLX_MODEL_DIR} --base-path ${OMLX_BASE_PATH} --host 127.0.0.1 --port {port} --paged-ssd-cache-max-size 2GB",
+      "base_url": "http://127.0.0.1:9102/v1"
+    }
+  ]
+}

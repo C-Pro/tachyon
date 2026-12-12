@@ -126,6 +126,18 @@ def _fixture_with(tmp: Path | str, **changes) -> Path:
 
 
 class SoakDryRun(unittest.TestCase):
+    def test_runner_family_is_recorded_and_checked(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER}"
+        quick = ("--duration-s", "20", "--bucket-s", "10", "--interval-s", "1",
+                 "--warmup-s", "0", "--no-require-energy")
+        good = _cli("--runner-cmd", cmd, "--family", "zaya", *quick,
+                    env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(json.loads(good.stdout)["env"]["family"], "zaya", good.stderr)
+        bad = _cli("--runner-cmd", cmd, "--family", "qwen4", *quick,
+                   env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("family", bad.stderr)
+
     def test_dry_run_exits_zero_schema_valid(self):
         proc = _cli("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -158,6 +170,25 @@ class SoakDryRun(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertTrue(payload["assertions_ok"])
 
+    def test_markdown_is_marked_simulated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "soak.json"
+            proc = _cli("--dry-run", "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            derived = out.with_suffix(".md")
+            self.assertTrue(derived.exists())
+            text = derived.read_text()
+            self.assertIn("SIMULATED", text)
+            self.assertIn("not a model result", text)
+            self.assertIn("gate: **False**", text)
+            self.assertIn("## Throughput", text)
+            self.assertIn("## Stability", text)
+            self.assertIn("## Assertions", text)
+            report = json.loads(out.read_text())
+            self.assertEqual(soak.render_markdown(report), text)
+            self.assertEqual(soak.render_markdown(report),
+                             soak.render_markdown(report))
+
     def test_runner_protocol_with_fake_child(self):
         proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
         # The host may swap under an unrelated model process; zero_swap is
@@ -168,6 +199,7 @@ class SoakDryRun(unittest.TestCase):
         self.assertEqual(schema_errors(report, json.loads(SCHEMA_PATH.read_text())), [])
         self.assertEqual(report["mode"], "runner")
         self.assertFalse(report["simulated"])
+        self.assertFalse(report["gate"])
         self.assertEqual(len(report["samples"]), 60)
         self.assertTrue(report["metrics"]["token_hash_stable"])
         by_name = {item["name"]: item for item in report["assertions"]}
@@ -344,6 +376,17 @@ class SoakSafety(unittest.TestCase):
         proc = _cli("--runner-cmd", "echo qwen4")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("refusing", proc.stderr)
+
+    def test_large_model_opt_in(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER} qwen4"
+        refused = _cli("--runner-cmd", cmd)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--allow-large-model", refused.stderr)
+        opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+                     env={"TACHYON_RUN_QWEN4": "1"})
+        self.assertIn(opted.returncode, (0, 1), opted.stderr)
+        report = json.loads(opted.stdout)
+        self.assertFalse(report["gate"])
 
     def test_no_mode_is_an_error(self):
         proc = _cli()
