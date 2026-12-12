@@ -506,10 +506,7 @@ impl DflashRounds {
         tokens: &[u32],
         chunk: usize,
     ) -> R<u32> {
-        self.sampler = None;
-        self.prefill_with(model, cache, tokens, chunk, |logits| {
-            Ok(argmax_rows(logits)?[0])
-        })
+        self.prefill_with(model, cache, tokens, chunk, None)
     }
 
     /// [`Self::prefill`] for a sampled request: the first token is drawn
@@ -522,15 +519,7 @@ impl DflashRounds {
         chunk: usize,
         params: &SampleParams,
     ) -> R<u32> {
-        let mut sampler = HostSampler::new(*params)?;
-        let first = self.prefill_with(model, cache, tokens, chunk, |logits| {
-            let top = device_topk(logits, sampler.params(), None)?.swap_remove(0);
-            let p = dist_from_topk(&top, sampler.params());
-            Ok(p.sample(sampler.rng().uniform()))
-        })?;
-        sampler.record(&[first]);
-        self.sampler = Some(sampler);
-        Ok(first)
+        self.prefill_with(model, cache, tokens, chunk, Some(params))
     }
 
     fn prefill_with(
@@ -539,32 +528,73 @@ impl DflashRounds {
         cache: &mut Cache,
         tokens: &[u32],
         chunk: usize,
-        pick: impl FnOnce(&tachyon_mlx::MlxArray) -> R<u32>,
+        params: Option<&SampleParams>,
     ) -> R<u32> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
-        self.stop();
         *cache = model.new_cache();
-        self.cache = self.draft.new_cache();
-        self.pending.clear();
-        self.pending_rows = 0;
-        self.policy.reset(tokens);
+        self.start_prefill(tokens, 0);
         let head_len = tokens.len() - 1;
         let mut at = 0;
         while at < head_len {
             let end = (at + chunk.max(1)).min(head_len);
-            let (_, aux) = capture_aux(&self.capture, || {
-                model.forward_cached_last(cache, &tokens[at..end])
-            })?;
-            self.draft.append_context(&mut self.cache, &aux)?;
+            self.prefill_piece(model, cache, &tokens[at..end])?;
             at = end;
         }
-        let (first, aux) = capture_aux(&self.capture, || {
-            let logits = model.forward_cached(cache, &tokens[head_len..])?;
-            pick(&logits)
-        })?;
+        let logits = self.prefill_piece(model, cache, &tokens[head_len..])?;
+        self.finish_prefill(&logits, params)
+    }
+
+    /// Begin a prefill of `tokens` whose target cache already holds the
+    /// first `at` of them (a restored prefix snapshot, or 0). The draft's
+    /// context starts empty at `at`: its first rounds read only the
+    /// positions prefilled from here (its attention reads at most its
+    /// window anyway), which costs acceptance, never output.
+    pub fn start_prefill(&mut self, tokens: &[u32], at: usize) {
+        self.stop_all();
+        self.cache = self.draft.new_cache_at(at);
+        self.pending.clear();
+        self.pending_rows = 0;
+        self.policy.reset(tokens);
+    }
+
+    /// One prefill piece: `tokens` through the target with the draft's
+    /// layers captured, their rows appended to the draft's context.
+    /// Returns the piece's last-row logits `[1, 1, vocab]`.
+    pub fn prefill_piece(
+        &mut self,
+        model: &Model,
+        cache: &mut Cache,
+        tokens: &[u32],
+    ) -> R<tachyon_mlx::MlxArray> {
+        let (row, aux) = capture_aux(&self.capture, || model.forward_cached_last(cache, tokens))?;
         self.draft.append_context(&mut self.cache, &aux)?;
+        Ok(row)
+    }
+
+    /// End a prefill with the last prompt row's `logits`: pick the first
+    /// token (greedy, or drawn with `params`, after which the rounds sample
+    /// until the next prefill) and arm the rounds.
+    pub fn finish_prefill(
+        &mut self,
+        logits: &tachyon_mlx::MlxArray,
+        params: Option<&SampleParams>,
+    ) -> R<u32> {
+        let first = match params {
+            None => {
+                self.sampler = None;
+                argmax_rows(logits)?[0]
+            }
+            Some(params) => {
+                let mut sampler = HostSampler::new(*params)?;
+                let top = device_topk(logits, sampler.params(), None)?.swap_remove(0);
+                let first = dist_from_topk(&top, sampler.params()).sample(sampler.rng().uniform());
+                sampler.record(&[first]);
+                self.sampler = Some(sampler);
+                first
+            }
+        };
         self.ready = true;
         Ok(first)
     }

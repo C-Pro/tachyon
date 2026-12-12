@@ -93,6 +93,29 @@ pub fn prompt_ids(tokenizer: &Tokenizer, user_content: &str) -> Vec<u32> {
     tokenizer.encode_chat_prompt(user_content)
 }
 
+/// The DFlash rounds a capturing prefill feeds (`None` without `capture`
+/// or with another drafter).
+fn dflash_of(rounds: &mut Option<Rounds>, capture: bool) -> Option<&mut DflashRounds> {
+    match &mut rounds.as_mut()?.inner {
+        Drafter::Dflash(d) if capture => Some(d),
+        _ => None,
+    }
+}
+
+/// One prefill piece's last-row logits; through the draft's capture when
+/// `draft` is set.
+fn prefill_forward(
+    model: &Model,
+    cache: &mut Cache,
+    tokens: &[u32],
+    draft: Option<&mut DflashRounds>,
+) -> Result<MlxArray, Error> {
+    match draft {
+        Some(d) => d.prefill_piece(model, cache, tokens),
+        None => model.forward_cached_last(cache, tokens),
+    }
+}
+
 /// The last position's logits from a `[1, rows, vocab]` forward result.
 fn last_row_array(logits: &MlxArray, rows: usize) -> Result<MlxArray, Error> {
     if rows == 0 {
@@ -757,9 +780,38 @@ impl ModelGraph {
         }
     }
 
+    fn drafts_dflash(&self) -> bool {
+        matches!(
+            self.rounds.as_ref().map(|r| &r.inner),
+            Some(Drafter::Dflash(_))
+        )
+    }
+
+    /// Prefill for DFlash rounds: the plain prefill, prefix snapshots and
+    /// their reuse included, with the draft's context captured on the way
+    /// (from the restored prefix on); then the first token, greedy or drawn
+    /// with `params`.
+    fn prefill_dflash(
+        &mut self,
+        tokens: &[u32],
+        params: Option<&SampleParams>,
+    ) -> Result<u32, Error> {
+        let logits = self.prefill_logits_with(tokens, true)?;
+        let rounds = self.rounds.as_mut().expect("rounds enabled");
+        let Drafter::Dflash(d) = &mut rounds.inner else {
+            unreachable!("drafts_dflash checked the drafter");
+        };
+        let first = d.finish_prefill(&logits, params)?;
+        rounds.expect = Some(first);
+        Ok(first)
+    }
+
     /// Prefill with [`MtpRounds`]: the plain prefill's chunk grid, then the
     /// head over every position.
     fn prefill_rounds(&mut self, tokens: &[u32]) -> Result<u32, Error> {
+        if self.drafts_dflash() {
+            return self.prefill_dflash(tokens, None);
+        }
         self.ahead = None;
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
@@ -781,6 +833,9 @@ impl ModelGraph {
         tokens: &[u32],
         params: &SampleParams,
     ) -> Result<u32, Error> {
+        if self.drafts_dflash() {
+            return self.prefill_dflash(tokens, Some(params));
+        }
         self.ahead = None;
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
@@ -1081,6 +1136,13 @@ impl ModelGraph {
     }
 
     fn prefill_logits(&mut self, tokens: &[u32]) -> Result<MlxArray, Error> {
+        self.prefill_logits_with(tokens, false)
+    }
+
+    /// The plain prefill (chunk plan, prefix snapshots and their reuse);
+    /// with `capture`, every piece also feeds the DFlash draft's context,
+    /// which starts at the restored prefix ([`DflashRounds::start_prefill`]).
+    fn prefill_logits_with(&mut self, tokens: &[u32], capture: bool) -> Result<MlxArray, Error> {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
@@ -1186,6 +1248,9 @@ impl ModelGraph {
             self.cache = self.model.new_cache();
             self.prefix_hit = 0;
         }
+        if let Some(d) = dflash_of(&mut self.rounds, capture) {
+            d.start_prefill(tokens, if done { prefix_len } else { 0 });
+        }
         // Reserve full-attention KV for the whole prompt plus decode headroom
         // once: prefill chunks then write in place instead of growing (and
         // copying) the buffers every chunk. A restored snapshot is copied into
@@ -1209,7 +1274,12 @@ impl ModelGraph {
         }
         let logits = if head == 0 {
             // A one-token prompt: the token is the step.
-            self.model.forward_cached_last(&mut self.cache, tokens)?
+            prefill_forward(
+                &self.model,
+                &mut self.cache,
+                tokens,
+                dflash_of(&mut self.rounds, capture),
+            )?
         } else {
             let mut at = if done { prefix_len } else { 0 };
             // The previous chunk's last-row logits: computed after every layer
@@ -1223,9 +1293,12 @@ impl ModelGraph {
                 }
                 let t0 = traced.map(|_| Instant::now());
                 let end = chunk.end;
-                let row = self
-                    .model
-                    .forward_cached_last(&mut self.cache, &tokens[at..end])?;
+                let row = prefill_forward(
+                    &self.model,
+                    &mut self.cache,
+                    &tokens[at..end],
+                    dflash_of(&mut self.rounds, capture),
+                )?;
                 // This chunk's PLE rows were read while its graph was built.
                 // Start reading the next chunk's (or the last token's) now,
                 // so they arrive while the GPU runs this one. Issued after
@@ -1287,9 +1360,12 @@ impl ModelGraph {
             }
             drop(pending);
             let t0 = traced.map(|_| Instant::now());
-            let logits = self
-                .model
-                .forward_cached_last(&mut self.cache, &tokens[head..])?;
+            let logits = prefill_forward(
+                &self.model,
+                &mut self.cache,
+                &tokens[head..],
+                dflash_of(&mut self.rounds, capture),
+            )?;
             if let (Some(trace), Some(t0)) = (self.trace.as_mut(), t0) {
                 logits.eval()?;
                 trace.chunk("step", head, 1, t0, None);

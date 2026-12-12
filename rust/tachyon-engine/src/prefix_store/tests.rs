@@ -801,6 +801,9 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_CACHE_LIMIT_MB",
     "TACHYON_DET_LAYERS",
     "TACHYON_DET_VERBOSE",
+    // Drafters: the model only checks whether one is named (expert warm-up
+    // after its load); a DFlash prefill is the plain prefill with captures.
+    "TACHYON_DFLASH",
     "TACHYON_MAX_CONTEXT",
     "TACHYON_MEM_BUDGET",
     "TACHYON_MLOCK_WEIGHTS",
@@ -816,6 +819,8 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_MOE_SPEC_MISS",
     "TACHYON_MOE_TRACE",
     "TACHYON_MOE_WARM",
+    // An MTP prefill does not use the prefix store.
+    "TACHYON_MTP",
     "TACHYON_PLE_CACHE_MB",
     "TACHYON_PLE_READERS",
     "TACHYON_PREFIX_SLOTS",

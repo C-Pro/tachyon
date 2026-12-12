@@ -846,6 +846,17 @@ impl Dflash {
         }
     }
 
+    /// An empty context that starts at position `pos`: the target cache
+    /// already holds `0..pos` (a restored prefix snapshot) and the draft
+    /// reads only what is appended from here.
+    pub fn new_cache_at(&self, pos: usize) -> DflashCache {
+        DflashCache {
+            len: pos,
+            start: pos,
+            ..self.new_cache()
+        }
+    }
+
     /// Append committed positions `cache.len ..` from their captured target
     /// rows `[1, R, features]` ([`capture_aux`] over
     /// [`DflashConfig::capture_layers`]).
