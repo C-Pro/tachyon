@@ -199,6 +199,7 @@ def env_block(args: argparse.Namespace, info: dict[str, Any],
         "cpu": cpu_name(),
         "physical_memory_bytes": physical_memory_bytes(),
         "backend": info.get("backend"),
+        "family": info.get("family"),
         "model": info.get("model"),
         "model_sha256": info.get("model_sha256"),
         "mlx_version": info.get("mlx_version"),
@@ -561,12 +562,18 @@ def collect_runner(args: argparse.Namespace,
             "type": "hello",
             "protocol": SCHEMA_VERSION,
             "limits": limits,
-            "config": {"workload": args.workload, "concurrency": args.concurrency,
+            "config": {"family": args.family,
+                       "workload": args.workload, "concurrency": args.concurrency,
                        "duration_s": args.duration_s, "warmup_s": args.warmup_s,
                        "bucket_s": args.bucket_s, "interval_s": args.interval_s},
         }, "ready")
+        family = ready.get("family")
+        if args.family is not None and family != args.family:
+            raise RunnerError(f"runner serves family {family!r}, asked for "
+                              f"{args.family!r}")
         info = {
             "backend": ready.get("backend", "runner"),
+            "family": family,
             "model": ready.get("model"),
             "model_sha256": ready.get("model_sha256"),
             "mlx_version": ready.get("mlx_version"),
@@ -679,6 +686,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     lines.append(f"- mode: `{report['mode']}`; ok: **{report['ok']}**; "
                  f"gate: **{report['gate']}**")
+    lines.append(f"- family: `{env.get('family')}`")
     lines.append(f"- model: `{env.get('model')}`; sha256: `{env.get('model_sha256')}`; "
                  f"backend: `{env.get('backend')}`")
     lines.append(f"- MLX: `{env.get('mlx_version')}`; CPU: `{env.get('cpu')}`; "
@@ -1171,6 +1179,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-mb-per-buffer", type=int, default=2048)
     parser.add_argument("--cap-gb", type=float, default=None)
     parser.add_argument("--runner-timeout-s", type=float, default=7200.0)
+    parser.add_argument("--family", default=None,
+                        help="model family the runner must serve (qwen4, zaya); "
+                             "unset: whatever the runner reports")
     parser.add_argument("--allow-large-model", action="store_true",
                         help="opt in to a runner that names qwen4; also needs "
                              "TACHYON_RUN_QWEN4=1")

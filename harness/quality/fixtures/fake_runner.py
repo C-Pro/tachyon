@@ -44,7 +44,9 @@ for line in sys.stdin:
         emit({"type": "ready", "id": message.get("id"),
               "protocol": "tachyon-quality/1", "backend": "fake",
               "model": "/tmp/fake", "model_sha256": "0" * 64,
-              "mlx_version": "0.0", "limits_applied": True})
+              "mlx_version": "0.0", "limits_applied": True,
+              "family": os.environ.get("FAKE_RUNNER_FAMILY", "qwen4"),
+              "reference": "fake reference"})
     elif kind == "kld":
         key = str(message["context_tokens"])
         emit({"type": "kld", "id": message["id"],

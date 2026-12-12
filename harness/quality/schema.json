@@ -33,6 +33,7 @@
         "cpu": { "type": "string" },
         "physical_memory_bytes": { "type": "integer", "minimum": 0 },
         "backend": { "type": ["string", "null"] },
+        "family": { "type": ["string", "null"], "description": "model family the runner reported (qwen4, zaya); null in a dry run without --family" },
         "model": { "type": ["string", "null"] },
         "model_sha256": { "type": ["string", "null"] },
         "mlx_version": { "type": ["string", "null"] },
@@ -66,6 +67,7 @@
         },
         "kld_samples": { "type": "integer", "minimum": 1 },
         "kld_threshold_64k": { "type": "number", "exclusiveMinimum": 0 },
+        "family": { "type": "string", "description": "the --family asked for, or auto" },
         "kv_quant": { "enum": ["q8", "q4", "none"] },
         "quant": { "type": "string" },
         "ruler_tasks": {
@@ -93,7 +95,7 @@
       "additionalProperties": false,
       "required": ["reference", "candidate", "threshold_64k", "contexts", "ok"],
       "properties": {
-        "reference": { "const": "fp16-kv" },
+        "reference": { "type": "string", "description": "the implementation compared against: fp16-kv by default, the family reference when the runner reports one" },
         "candidate": { "enum": ["q8", "q4", "none"] },
         "threshold_64k": { "type": "number", "exclusiveMinimum": 0 },
         "contexts": {

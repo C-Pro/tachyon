@@ -36,6 +36,7 @@ Quality:
 | RULER | per-task accuracy drop from the baseline is at most `--max-drop-points` (default 2.0 points) at every context |
 | tasks | GSM8K and C-Eval score drop from the baseline is at most `--task-max-drop-points` (default 2.0 points) |
 | baselines | every RULER and task row has a baseline; a missing one fails the gate and keeps `gate` false |
+| family | the runner reports the model family (`env.family`) and it equals `--family` when given; the baseline report, when it records a family, is the same one |
 | determinism | each canary request, repeated `--determinism-repeats` times (default 2) per context, gives one token hash |
 | finite metrics | no NaN or infinity anywhere |
 
@@ -68,13 +69,49 @@ Both also write `quality.md` and `soak.md`. The reports say `"simulated":
 true`, `"gate": false`, and Markdown starts with `SIMULATED`. Do not quote
 their numbers as model quality.
 
+## Model families
+
+The runner serves every family `tachyon-cli serve` loads (the table in
+`rust/tachyon-core/src/architecture.rs`; a test keeps the two lists equal).
+The family comes from `--model-dir`'s `config.json` (`architectures`), or from
+`--family` when no directory is given; a `--family` the config contradicts is
+refused, as is a `--family` that differs from the one the runner reports. The
+reports carry it as `env.family`, and a gate needs it.
+
+| | `qwen4` | `zaya` |
+|---|---|---|
+| `architectures` | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` | `ZayaForCausalLM` |
+| checkpoint directory | `$TACHYON_QWEN4_DIR` | `$TACHYON_ZAYA_DIR` |
+| reference for KLD | `mlx_lm.server`, fp16 KV, same checkpoint (logprobs dialect `mlx`) | `tachyon-cli serve --backend torch`, bf16, no quantization (dialect `tachyon`); `mlx_lm` does not serve ZAYA |
+| candidate | `--backend mlx` | `--backend mlx`, weights at `TACHYON_ZAYA_BITS` (default 8) |
+| KV label (`--served-kv-quant`) | `q8` | `none`: the engine does not quantize the ZAYA cache |
+| weight label (`config.quant`) | `affine-4bit-g64` | `affine-8bit-g64` |
+| context limit | `max_position_embeddings` of the config (`text_config`) | `max_position_embeddings` of the config |
+
+All of these are per-family defaults of `runner.py`; the harness adopts the
+runner's declaration for `--kv-quant` and `--quant` unless they are passed. The
+prompts are raw `/v1/completions` text with a few-shot format: no chat template
+is applied for either family, so a template difference cannot change the
+comparison. A context above the checkpoint's `max_position_embeddings` is
+refused when the runner starts (and when the reference is recorded) instead of
+being truncated by the server. The thresholds are the same for every family;
+a family that exceeds them fails the gate and is not retuned. For ZAYA the
+candidate (8-bit weights) is compared with an unquantized reference, so the
+KLD measures weight quantization and the MLX kernels together.
+
+A baseline (`--baseline`) must come from the same family: a report of another
+family fails `baseline_same_family`. A reference file records its family and
+is refused by a candidate of another one.
+
 ## Real model
 
 Run the reference and the candidate one after the other, never together: each
 holds a full copy of the checkpoint, and two parallel loads of a 32 GB model
-can exhaust the machine. The reference for KLD is the fp16-KV implementation
-(MLX `mlx_lm` serves the same checkpoint over `/v1/completions`). Keep the
-candidate and reference on the same checkpoint and tokenizer.
+can exhaust the machine. The reference for KLD is the family's independent
+implementation (table above; for `qwen4`, MLX `mlx_lm` serves the same
+checkpoint over `/v1/completions`). Keep the candidate and reference on the
+same checkpoint and tokenizer. The commands below are for `qwen4`; the release
+checklist has both families spelled out.
 
 1. Reference pass. Serve the reference, record what KLD needs (top-5 logprobs
    per generated position, the prompt token count and a hash of the prompt) to
@@ -190,17 +227,98 @@ requested context; record that as blocked, not as a pass.
 
 ## Release checklist
 
-For every model family a release claims:
+A release names the model families it claims (release notes). For each one,
+before the draft is published (`docs/RELEASING.md`), on one quiet host with
+nothing else holding a model, run the steps below in order and keep the two
+reports. Every command runs alone: stop each server before starting the next.
+`FAMILY` is `qwen4` or `zaya`, `DIR` the checkpoint directory
+(`$TACHYON_QWEN4_DIR` or `$TACHYON_ZAYA_DIR`), `DIALECT` the reference's
+logprobs dialect (`mlx` or `tachyon`, table above).
 
-1. Serve the exact checkpoint with `tachyon-cli serve`.
-2. Run `harness/quality/run.py` with the reference endpoint, tokenizer, task
-   data and the previous release report as `--baseline`.
-3. Run `harness/soak/run.py` for the full 600 s on the same host.
-4. Attach the JSON and Markdown reports to the release review. A report with
-   `"gate": false` or `"simulated": true` is not a quality claim.
-5. If a family or context length is blocked (for example by the indexer
-   budget), state that in the review instead of substituting a dry-run number.
+Step 1 starts the family's reference server. It is the only family-specific
+step.
+
+- `qwen4`: `.venv/bin/mlx_lm.server --model "$DIR" --port 8000`
+- `zaya`: the torch build of `tachyon-cli` is the reference
+  (`cargo build --release -p tachyon-cli --no-default-features --features
+  torch,portable`, libtorch from `TORCH_ROOT`; `docs/BACKENDS.md`). It needs a
+  host with room for the bf16 checkpoint (20 GB) and runs on a GPU
+  (`TACHYON_TORCH_DEVICE=cuda`) or the CPU:
+  `target/release/tachyon-cli serve --backend torch --model "$DIR" --addr
+  127.0.0.1:8000`. The file written in step 2 keys tokens by id, so it can be
+  recorded on another host and copied.
+
+```bash
+# 2. while the reference is up: record what KLD needs, then score the
+#    reference itself; that report is the RULER and task baseline
+python3 harness/quality/runner.py --record-reference ref-FAMILY.json \
+  --reference-url http://127.0.0.1:8000 --model-dir "$DIR" --tokenizer "$DIR" \
+  --contexts 16384,32768,65536 --kld-samples 8 --seed 1234
+python3 harness/quality/run.py \
+  --runner-cmd "python3 harness/quality/runner.py \
+    --base-url http://127.0.0.1:8000 --reference-file ref-FAMILY.json \
+    --candidate-dialect DIALECT --served-kv-quant none \
+    --model-dir $DIR --backend reference --tokenizer $DIR \
+    --task-data bench/data" \
+  --family FAMILY --kv-quant none \
+  --contexts 16384,32768,65536 --ruler-tasks smoke --ruler-n 20 \
+  --tasks gsm8k ceval --task-n 64 --seed 1234 --out quality-ref-FAMILY.json
+# stop the reference server (its report has gate false: it has no baseline)
+
+# 3. candidate server: the release's engine on the exact checkpoint
+MLX_MAX_MB_PER_BUFFER=2048 rust/target/release/tachyon-cli serve \
+  --model "$DIR" --addr 127.0.0.1:9000 --backend mlx    # ZAYA: TACHYON_ZAYA_BITS=8
+# 4. quality: KLD against the file, RULER and tasks against the reference run
+python3 harness/quality/run.py \
+  --runner-cmd "python3 harness/quality/runner.py \
+    --base-url http://127.0.0.1:9000 --reference-file ref-FAMILY.json \
+    --model-dir $DIR --backend mlx --limits-applied \
+    --tokenizer $DIR --task-data bench/data" \
+  --family FAMILY --baseline quality-ref-FAMILY.json \
+  --contexts 16384,32768,65536 --ruler-tasks smoke --ruler-n 20 \
+  --tasks gsm8k ceval --task-n 64 --seed 1234 --out quality-FAMILY.json
+# 5. soak: 600 s on the same server
+python3 harness/soak/run.py \
+  --runner-cmd "python3 harness/quality/runner.py \
+    --base-url http://127.0.0.1:9000 --model-dir $DIR --backend mlx \
+    --limits-applied" \
+  --family FAMILY --duration-s 600 --bucket-s 10 --concurrency 8 \
+  --no-require-energy --out soak-FAMILY.json
+# stop the candidate server
+```
+
+The reference run in step 2 is what makes "RULER with no regression against
+the reference" a measured gate: its accuracies are the baseline of step 4, so
+the candidate fails when it loses more than `--max-drop-points` against the
+reference implementation. To also guard against drift from the previous
+release, compare `quality-FAMILY.json` with the previous release's report by
+hand; the harness takes one baseline.
+
+Gates per family (`gate` is true only when all of them hold, on a real,
+quiet host with applied limits):
+
+| report | gate |
+|---|---|
+| `quality-FAMILY.json` | KLD at 16k, 32k and 64k within threshold, KLD prompt and support checks, RULER and task drops within tolerance against a baseline of the same family, one token hash per repeated canary request |
+| `soak-FAMILY.json` | zero new swap-outs, wired growth, ITL p99, thermal, one token hash across buckets, complete buckets |
+
+Finally, one command decides the claim, from the directory that holds the
+four reports of every claimed family (`quality-qwen4.json`, `soak-qwen4.json`,
+`quality-zaya.json`, `soak-zaya.json`):
+
+```bash
+python3 harness/quality/release_gate.py --claims qwen4,zaya --reports DIR
+```
+
+It exits 0 only when each claimed family has a real (not simulated) quality
+and soak report with `gate` true, `env.family` equal to the claim, the same
+checkpoint hash in both, and every claimed KLD context covered. Attach the
+JSON and Markdown reports to the release review. If a family or context
+length is blocked (for example by the indexer budget), do not claim it, or
+narrow the claim with `--contexts` and say so in the release notes; never
+substitute a dry-run number.
 
 CI runs only the dry-run and fixture tests:
 `python -m unittest discover -s harness/quality/tests -p 'test_*.py'` and the
-same for `harness/soak/tests`.
+same for `harness/soak/tests`; they include the release gate's own tests
+(`harness/quality/tests/test_release_gate.py`).

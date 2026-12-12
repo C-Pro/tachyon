@@ -23,6 +23,10 @@ Soak messages: ``soak`` issues streaming completions and emits one bucket per
 ``bucket_s`` with TTFT/ITL, tokens, swap and wired memory. A wall meter is not
 read here; leave ``--require-energy`` off unless another process supplies it.
 
+The model family (``qwen4`` or ``zaya``) comes from ``--model-dir``'s
+config.json or ``--family``; ``families.py`` holds each family's reference
+implementation, logprobs dialect and defaults (``docs/QUALITY.md``).
+
 No model path is hardcoded. The gate in the harness needs the checkpoint
 SHA-256, a real backend and a quiet host, so a fixture or a fake HTTP server
 cannot produce ``gate=true``.
@@ -58,8 +62,11 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import families  # noqa: E402  (next to this file)
+
 TOP_K = 5
-REFERENCE_SCHEMA = "tachyon-kld-reference/1"
+REFERENCE_SCHEMA = "tachyon-kld-reference/2"
 # The few-shot prompts separate examples with this line; a model that keeps
 # going starts the next example here, so generation stops before it.
 FEWSHOT_STOP = ["\nQuestion:"]
@@ -590,14 +597,19 @@ def _prompt_sha(prompt: str) -> str:
 
 
 def record_reference(path: str, client: Client, contexts: list[int],
-                     samples: int, seed: int, tokenizer, log) -> None:
+                     samples: int, seed: int, tokenizer, log,
+                     family: "families.Family | None" = None,
+                     limit: int | None = None) -> None:
     """Reference pass: write what KLD needs from the reference server to a file.
 
     The candidate pass reads this file, so the two models never have to be
     resident together.
     """
+    check_contexts(contexts, limit)
     record: dict[str, Any] = {
         "schema": REFERENCE_SCHEMA,
+        "family": family.name if family else None,
+        "reference": family.reference if family else None,
         "seed": seed,
         "samples": samples,
         "keyed_by": "token_id" if tokenizer is not None else "text",
@@ -618,6 +630,17 @@ def record_reference(path: str, client: Client, contexts: list[int],
     os.replace(tmp, out)
 
 
+def check_contexts(contexts: list[int], limit: int | None) -> None:
+    """Refuse a context the checkpoint's config says it cannot hold."""
+    if limit is None:
+        return
+    over = [ctx for ctx in contexts if ctx > limit]
+    if over:
+        raise RunnerError(f"contexts {over} exceed max_position_embeddings "
+                          f"{limit} of the checkpoint; drop them (a blocked "
+                          "length is recorded as blocked, not as a pass)")
+
+
 def load_reference(path: str) -> dict[str, Any]:
     try:
         record = json.loads(Path(path).read_text())
@@ -634,7 +657,8 @@ def _reference_positions(entry: dict[str, Any]) -> list[tuple[Any, dict[Any, flo
 
 
 def handle_kld(message: dict[str, Any], client: Client,
-               reference: dict[str, Any] | None, tokenizer, log) -> dict[str, Any]:
+               reference: dict[str, Any] | None, tokenizer, log,
+               family: "families.Family | None" = None) -> dict[str, Any]:
     if reference is None:
         raise RunnerError("kld needs --reference-file (record the reference "
                           "first with --record-reference and --reference-url)")
@@ -642,6 +666,10 @@ def handle_kld(message: dict[str, Any], client: Client,
     samples = int(message.get("samples", 8))
     seed = int(message.get("seed", 0))
     stream = str(message.get("stream", f"kld:{target}"))
+    if family is not None and reference.get("family") != family.name:
+        raise RunnerError(f"{stream}: reference was recorded for family "
+                          f"{reference.get('family')!r}, this candidate is "
+                          f"{family.name!r}")
     entry = (reference.get("contexts") or {}).get(str(target))
     if entry is None:
         raise RunnerError(f"{stream}: reference file has no context {target}")
@@ -866,9 +894,13 @@ def run() -> int:
                         help="positions for --record-reference")
     parser.add_argument("--seed", type=int, default=1234,
                         help="seed for --record-reference")
+    parser.add_argument("--family", default="auto",
+                        help="model family: auto (from --model-dir's config.json) "
+                             "or one of " + ", ".join(families.FAMILIES))
     parser.add_argument("--served-kv-quant", choices=("q8", "q4", "none"),
-                        default="q8",
-                        help="KV quantization the served candidate runs with; "
+                        default=None,
+                        help="KV quantization the served candidate runs with "
+                             "(default: the family's engine default); "
                              "the runner cannot change it, so a harness asking "
                              "for another value is refused")
     parser.add_argument("--api-token",
@@ -886,12 +918,22 @@ def run() -> int:
     parser.add_argument("--candidate-dialect", choices=("tachyon", "mlx"),
                         default="tachyon")
     parser.add_argument("--reference-dialect", choices=("tachyon", "mlx"),
-                        default="mlx")
+                        default=None,
+                        help="logprobs dialect of the reference server "
+                             "(default: the family's reference)")
     parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--task-data", default=None)
     parser.add_argument("--timeout-s", type=float, default=1800.0)
     args = parser.parse_args()
 
+    try:
+        family, architectures = families.resolve(args.family, args.model_dir)
+    except families.FamilyError as exc:
+        log(f"runner: {exc}")
+        return 2
+    max_context = families.max_position(families.read_config(args.model_dir))
+    served_kv_quant = args.served_kv_quant or family.served_kv_quant
+    reference_dialect = args.reference_dialect or family.reference_dialect
     tokenizer = load_tokenizer(args.tokenizer)
     if args.record_reference:
         if not args.reference_url:
@@ -900,10 +942,11 @@ def run() -> int:
         try:
             contexts = [int(part) for part in args.contexts.split(",") if part.strip()]
             ref_client = Client(args.reference_url, args.reference_token,
-                                args.reference_dialect, args.timeout_s,
+                                reference_dialect, args.timeout_s,
                                 args.reference_model_id)
             record_reference(args.record_reference, ref_client, contexts,
-                             args.kld_samples, args.seed, tokenizer, log)
+                             args.kld_samples, args.seed, tokenizer, log,
+                             family=family, limit=max_context)
         except (RunnerError, ValueError) as exc:
             log(f"runner: {exc}")
             return 2
@@ -944,13 +987,21 @@ def run() -> int:
         message_id = message.get("id")
         try:
             if kind == "hello":
-                asked = (message.get("config") or {}).get("kv_quant")
-                if asked is not None and asked != args.served_kv_quant:
+                config = message.get("config") or {}
+                asked_family = config.get("family")
+                if asked_family not in (None, "auto") and asked_family != family.name:
+                    raise RunnerError(
+                        f"harness asked for family={asked_family}, the served "
+                        f"checkpoint is {family.name}")
+                check_contexts([int(c) for c in config.get("contexts") or []],
+                               max_context)
+                asked = config.get("kv_quant")
+                if asked is not None and asked != served_kv_quant:
                     # The runner talks to a server it did not start; it cannot
                     # apply a KV mode, so refuse rather than label another one.
                     raise RunnerError(
                         f"harness asked for kv_quant={asked}, the served "
-                        f"candidate is declared {args.served_kv_quant}")
+                        f"candidate is declared {served_kv_quant}")
                 emit({
                     "type": "ready",
                     "id": message_id,
@@ -960,10 +1011,16 @@ def run() -> int:
                     "model_sha256": sha,
                     "mlx_version": args.mlx_version or mlx_version(),
                     "limits_applied": limits_applied,
-                    "kv_quant": args.served_kv_quant,
+                    "kv_quant": served_kv_quant,
+                    "family": family.name,
+                    "architectures": architectures,
+                    "quant": family.quant,
+                    "reference": family.reference,
+                    "max_position_embeddings": max_context,
                 })
             elif kind == "kld":
-                reply = handle_kld(message, client, reference, tokenizer, log)
+                reply = handle_kld(message, client, reference, tokenizer, log,
+                                   family)
                 emit({**reply, "id": message_id})
             elif kind == "determinism":
                 reply = handle_determinism(message, client, tokenizer, log)

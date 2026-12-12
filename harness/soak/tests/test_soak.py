@@ -126,6 +126,18 @@ def _fixture_with(tmp: Path | str, **changes) -> Path:
 
 
 class SoakDryRun(unittest.TestCase):
+    def test_runner_family_is_recorded_and_checked(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER}"
+        quick = ("--duration-s", "20", "--bucket-s", "10", "--interval-s", "1",
+                 "--warmup-s", "0", "--no-require-energy")
+        good = _cli("--runner-cmd", cmd, "--family", "zaya", *quick,
+                    env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(json.loads(good.stdout)["env"]["family"], "zaya", good.stderr)
+        bad = _cli("--runner-cmd", cmd, "--family", "qwen4", *quick,
+                   env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("family", bad.stderr)
+
     def test_dry_run_exits_zero_schema_valid(self):
         proc = _cli("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)

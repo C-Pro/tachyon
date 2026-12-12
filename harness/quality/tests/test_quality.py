@@ -162,8 +162,9 @@ class QualityDryRun(unittest.TestCase):
         self.assertEqual(report["env"]["model"], "/tmp/fake")
         # A fixture backend cannot produce a real-model gate.
         self.assertFalse(report["gate"])
-        self.assertEqual(report["env"]["self_attested"][:2],
-                         ["env.model", "env.model_sha256"])
+        self.assertIn("env.model_sha256", report["env"]["self_attested"])
+        self.assertEqual(report["env"]["family"], "qwen4")
+        self.assertEqual(report["kld"]["reference"], "fake reference")
         # The fake child hashes each prompt differently, as a real model does;
         # only repeats of one request are compared, so this stays stable.
         det = report["determinism"]
@@ -298,8 +299,10 @@ class QualityScoring(unittest.TestCase):
 
     def test_gate_needs_every_baseline(self):
         args = quality.parse_args(["--runner-cmd", "x"])
+        args.kv_quant, args.quant = "q8", "affine-4bit-g64"
         limits = quality.memory_limits(args)
-        info = {"backend": "mlx", "model": "m", "model_sha256": "a" * 64,
+        info = {"backend": "mlx", "family": "qwen4", "model": "m",
+                "model_sha256": "a" * 64,
                 "mlx_version": "0", "runner_cmd": "x", "limits_applied": True}
         ctx = args.contexts
         data = {
@@ -330,8 +333,10 @@ class QualityScoring(unittest.TestCase):
 
     def test_kld_prompt_length_and_support_are_checked(self):
         args = quality.parse_args(["--runner-cmd", "x", "--contexts", "1000"])
+        args.kv_quant, args.quant = "q8", "affine-4bit-g64"
         limits = quality.memory_limits(args)
-        info = {"backend": "mlx", "model_sha256": "a" * 64, "limits_applied": True}
+        info = {"backend": "mlx", "family": "qwen4", "model_sha256": "a" * 64,
+                "limits_applied": True}
         base = {"ruler": {"1000": {t: 1.0 for t in args.ruler_tasks}},
                 "tasks": {t: {"score": 1.0} for t in args.tasks}}
 
@@ -353,6 +358,83 @@ class QualityScoring(unittest.TestCase):
         self.assertFalse(build(None, 0)["kld_prompt_tokens"])
         self.assertTrue(build(1000, 1)["kld_support"])
         self.assertFalse(build(1000, 3)["kld_support"])
+
+    def _family_report(self, run_family, baseline_family):
+        args = quality.parse_args(["--runner-cmd", "x"])
+        args.kv_quant, args.quant = "none", "affine-8bit-g64"
+        limits = quality.memory_limits(args)
+        info = {"backend": "mlx", "family": run_family, "model_sha256": "a" * 64,
+                "limits_applied": True, "reference": "torch bf16"}
+        ctx = args.contexts
+        data = {
+            "kld": {str(c): {"samples": [0.001], "requested": 1, "dropped": 0,
+                             "diverged_at": None, "prompt_tokens": c} for c in ctx},
+            "ruler": {str(c): {"n": 1, "scores": {t: 1.0 for t in args.ruler_tasks}}
+                      for c in ctx},
+            "tasks": {t: {"n": 4, "correct": 4, "score": 1.0} for t in args.tasks},
+            "determinism_groups": {"canary": [5, 5]},
+        }
+        base = {"ruler": {str(c): {t: 1.0 for t in args.ruler_tasks} for c in ctx},
+                "tasks": {t: {"score": 1.0} for t in args.tasks},
+                "family": baseline_family}
+        real_swap = quality.swap_state
+        quality.swap_state = lambda: (0, 0)
+        try:
+            return quality.build_report(args, "runner", False, data, base, info,
+                                        limits, ctx, args.ruler_tasks)
+        finally:
+            quality.swap_state = real_swap
+
+    def test_gate_needs_a_family_and_a_baseline_of_the_same_family(self):
+        ok = self._family_report("zaya", "zaya")
+        self.assertTrue(ok["gate"], ok["assertions"])
+        self.assertEqual(ok["env"]["family"], "zaya")
+        self.assertEqual(ok["kld"]["reference"], "torch bf16")
+        legacy = self._family_report("zaya", None)
+        self.assertTrue(legacy["gate"])
+        other = self._family_report("zaya", "qwen4")
+        self.assertFalse(other["gate"])
+        self.assertFalse(other["ok"])
+        none = self._family_report(None, None)
+        self.assertFalse(none["gate"])
+        self.assertFalse(none["ok"])
+
+    def test_runner_family_must_match_the_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _fixture_baseline(tmp)
+            good = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        "--baseline", base, "--family", "zaya",
+                        env={"FAKE_RUNNER_FAMILY": "zaya"})
+            self.assertEqual(good.returncode, 0, good.stderr)
+            report = json.loads(good.stdout)
+            self.assertEqual(report["env"]["family"], "zaya")
+            self.assertEqual(report["config"]["family"], "zaya")
+            bad = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                       "--baseline", base, "--family", "qwen4",
+                       env={"FAKE_RUNNER_FAMILY": "zaya"})
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("family", bad.stderr)
+
+    def test_baseline_report_of_another_family_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                         "--baseline", _fixture_baseline(tmp),
+                         env={"FAKE_RUNNER_FAMILY": "zaya"})
+            prior = Path(tmp) / "zaya.json"
+            prior.write_text(first.stdout)
+            same = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        "--baseline", str(prior),
+                        env={"FAKE_RUNNER_FAMILY": "zaya"})
+            other = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                         "--baseline", str(prior),
+                         env={"FAKE_RUNNER_FAMILY": "qwen4"})
+        self.assertNotIn("baseline_same_family",
+                         [a["name"] for a in json.loads(same.stdout)["assertions"]
+                          if not a["ok"]])
+        failed = [a["name"] for a in json.loads(other.stdout)["assertions"]
+                  if not a["ok"]]
+        self.assertIn("baseline_same_family", failed)
+        self.assertEqual(other.returncode, 1)
 
     def test_threshold_boundary(self):
         at = quality.score_kld(65536, [0.02, 0.02], 0.02)
