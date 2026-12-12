@@ -568,7 +568,7 @@ const modelsPage = {
         <div id="model-list" class="stack"></div>
         <div id="found-list" class="stack"></div>
         <div class="card stack">
-          <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">tachyon serves Qwen4 MoE checkpoints in MLX 4-bit and DFlash drafts.</span></div>
+          <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">Check a checkpoint against your active backend. Single-machine MLX also supports ZAYA.</span></div>
           <form class="add-model" id="hub-form">
             <input type="text" name="q" placeholder="Search, or paste org/model-name" autocomplete="off" spellcheck="false">
             <select name="kind"><option value="auto">Detect kind</option><option value="checkpoint">Checkpoint</option><option value="dflash">DFlash draft</option><option value="other">Other</option></select>
@@ -685,7 +685,7 @@ const modelsPage = {
       if (active) primary = `<button class="btn" data-act="cancel">Cancel</button>`;
       else if (m.status === "missing") primary = `<button class="btn primary" data-act="download">Download</button>`;
       else if (m.status === "partial") primary = `<button class="btn primary" data-act="download">Resume</button>`;
-      else if (m.kind !== "other" && (!m.in_use || m.kind === "dflash")) primary = `<button class="btn ${m.in_use ? "" : "primary"}" data-act="use">${useLabel}</button>`;
+      else if (m.supported && m.kind !== "other" && (!m.in_use || m.kind === "dflash")) primary = `<button class="btn ${m.in_use ? "" : "primary"}" data-act="use">${useLabel}</button>`;
       else if (m.in_use) primary = `<button class="btn" disabled title="The active profile serves this model">Active</button>`;
       const size = d && d.total ? d.total : m.size_gb * 1e9;
       const progress = d && d.total > 0 && (active || d.phase === "failed" || d.phase === "cancelled") ? `
@@ -705,7 +705,7 @@ const modelsPage = {
         <div class="stack">
           <div class="title"><h3>${esc(m.name)}</h3>${status}<span class="chip">${kind}</span>
             ${m.in_use ? `<span class="chip accent">In use</span>` : ""}
-            ${m.supported ? "" : `<span class="chip warn">Unsupported architecture</span>`}</div>
+            ${m.supported || m.status === "missing" ? "" : `<span class="chip warn">Unsupported architecture</span>`}</div>
           ${m.description ? `<div class="muted">${esc(m.description)}</div>` : ""}
           <div class="facts">
             <a data-act="hf">${esc(m.repo)}</a>

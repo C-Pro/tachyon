@@ -557,6 +557,17 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         ablation_default,
         max_queue,
     } = load;
+    #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
+    let architecture = |supported: &[tachyon_core::architecture::Architecture]| {
+        let config = tachyon_core::config::read_checkpoint(model_dir).unwrap_or_else(|e| {
+            fail(format!(
+                "checkpoint {} (pass --model): {e}",
+                model_dir.display()
+            ))
+        });
+        tachyon_core::architecture::require(&config, supported)
+            .unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", model_dir.display())))
+    };
     let (model_dir, model_id) = (model_dir.clone(), model_id.clone());
     match kind.as_str() {
         "mock" => {
@@ -583,12 +594,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("config.json").is_file() {
-                fail(format!(
-                    "checkpoint absent at {} (pass --model)",
-                    model_dir.display()
-                ));
-            }
+            architecture(tachyon_core::architecture::QWEN4);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
@@ -618,6 +624,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+            let family = architecture(tachyon_core::architecture::MLX);
             if !model_dir.join("model.safetensors.index.json").is_file() {
                 fail(format!(
                     "checkpoint absent at {} (pass --model)",
@@ -634,21 +641,21 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                 "tachyon serve: loading {} as {model_id} ...",
                 model_dir.display()
             );
-            let zaya = tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir);
-            if zaya && ablation.is_some() {
-                fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
-            }
-            let backend = if zaya {
-                eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
-                EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
-            } else {
-                EngineBackend::spawn_qwen4(
+            let backend = match family {
+                tachyon_core::architecture::Architecture::Zaya => {
+                    if ablation.is_some() {
+                        fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
+                    }
+                    eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
+                    EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
+                }
+                tachyon_core::architecture::Architecture::Qwen4 => EngineBackend::spawn_qwen4(
                     model_dir,
                     tokenizer,
                     model_id,
                     ablation.clone(),
                     *ablation_default,
-                )
+                ),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -664,12 +671,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            if !model_dir.join("config.json").is_file() {
-                fail(format!(
-                    "checkpoint absent at {} (pass --model)",
-                    model_dir.display()
-                ));
-            }
+            architecture(tachyon_core::architecture::QWEN4);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
