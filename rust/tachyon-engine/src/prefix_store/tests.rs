@@ -814,6 +814,8 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_MOE_LOOKAHEAD_K",
     "TACHYON_MOE_POLICY",
     "TACHYON_MOE_PREFETCH_MB",
+    // Only which experts are resident, never a bit of the prefill.
+    "TACHYON_MOE_PREFILL_WARM",
     "TACHYON_MOE_SIDE",
     "TACHYON_MOE_SORTED",
     "TACHYON_MOE_SPECULATE",

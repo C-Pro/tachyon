@@ -241,6 +241,40 @@ impl Model {
         Ok(warmed)
     }
 
+    /// Switch prefill-routing warming on or off; the load default comes from
+    /// `TACHYON_MOE_PREFILL_WARM` (off unless it is `1`) and the benches
+    /// toggle it here.
+    pub fn set_prefill_warm(&self, on: bool) {
+        if let Some(cache) = &self.moe_cache {
+            cache.borrow_mut().set_prefill_warm(on);
+        }
+    }
+
+    /// Start counting the next prefill's routed experts; a no-op unless
+    /// prefill warming is on and this model has an expert cache.
+    pub fn begin_prefill_routing(&self) {
+        if let Some(cache) = &self.moe_cache {
+            cache.borrow_mut().begin_prefill();
+        }
+    }
+
+    /// Admit the experts the last prefill routed to most, per layer up to its
+    /// cache share, so the first decode step does not read them. Returns how
+    /// many experts were admitted.
+    pub fn warm_prefill_routing(&self) -> Result<usize, Error> {
+        let Some(cache) = &self.moe_cache else {
+            return Ok(0);
+        };
+        let warmed = cache.borrow_mut().warm_prefill()?;
+        if warmed > 0 {
+            eprintln!(
+                "tachyon: expert cache warmed {warmed} experts from prefill routing \
+                 (TACHYON_MOE_PREFILL_WARM=0 turns this off)"
+            );
+        }
+        Ok(warmed)
+    }
+
     /// Split a memory budget over this model (fat-free mode) and apply it:
     /// expert-cache size and side mode, prefetch cap, MLX cache limit and the
     /// fail-closed guard. Measures the dense weights as MLX's active bytes,

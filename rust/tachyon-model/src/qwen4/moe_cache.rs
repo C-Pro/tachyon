@@ -1084,6 +1084,12 @@ pub struct ExpertCache {
     prefetch: Vec<PrefetchBatch>,
     prefetch_cap: usize,
     lookahead: Option<Lookahead>,
+    /// `TACHYON_MOE_PREFILL_WARM=1`: count each prefill's routing and admit
+    /// its hottest experts before the first decode step.
+    prefill_warm: bool,
+    /// `[layer][expert]` routed-row counts of the current prefill; `None`
+    /// when warming is off or no prefill is collecting.
+    prefill_counts: Option<Vec<Vec<u32>>>,
     /// `Some(limit)`: fail closed when MLX active + cache exceeds it.
     guard: Option<usize>,
     /// `TACHYON_MOE_TRACE=<file>`: every counted layer step's routed ids.
@@ -1181,6 +1187,8 @@ impl ExpertCache {
             prefetch: Vec::new(),
             prefetch_cap,
             lookahead: None,
+            prefill_warm: std::env::var("TACHYON_MOE_PREFILL_WARM").is_ok_and(|v| v == "1"),
+            prefill_counts: None,
             guard: None,
             trace,
         };
@@ -1238,6 +1246,21 @@ impl ExpertCache {
 
     pub fn set_speculate(&mut self, speculate: Speculate) {
         self.speculate = speculate;
+    }
+
+    /// Turn prefill-routing warming on or off; the load default comes from
+    /// `TACHYON_MOE_PREFILL_WARM` (off unless it is `1`).
+    pub fn set_prefill_warm(&mut self, on: bool) {
+        self.prefill_warm = on;
+        if !on {
+            self.prefill_counts = None;
+        }
+    }
+
+    /// Whether the next prefill collects routing counts for
+    /// [`Self::warm_prefill`].
+    pub fn prefill_warm(&self) -> bool {
+        self.prefill_warm
     }
 
     /// Spec layers a step may run ahead of their verification.
@@ -1646,6 +1669,60 @@ impl ExpertCache {
         Ok(warmed)
     }
 
+    /// Start collecting the routed-row counts of a prefill, per layer and
+    /// expert; [`Self::warm_prefill`] consumes them. No-op when warming is
+    /// off.
+    pub fn begin_prefill(&mut self) {
+        self.prefill_counts = self
+            .prefill_warm
+            .then(|| vec![vec![0u32; self.experts]; self.layers]);
+    }
+
+    /// Admit each layer's most-routed experts of the prefill that
+    /// [`Self::begin_prefill`] counted, up to the layer's quota, so the first
+    /// decode step does not read them. Returns the experts admitted; a second
+    /// call without a new prefill admits none, and with warming off it does
+    /// nothing. The replacement policy's counts stay as they are.
+    pub fn warm_prefill(&mut self) -> R<usize> {
+        let Some(counts) = self.prefill_counts.take() else {
+            return Ok(0);
+        };
+        let mut warmed = 0;
+        for layer in 0..self.layers {
+            let quota = self.slots[layer].quota;
+            if quota == 0 {
+                continue;
+            }
+            let mut order: Vec<usize> = (0..self.experts)
+                .filter(|&e| counts[layer][e] > 0)
+                .collect();
+            if order.is_empty() {
+                continue;
+            }
+            order.sort_unstable_by(|&a, &b| {
+                counts[layer][b]
+                    .cmp(&counts[layer][a])
+                    .then_with(|| a.cmp(&b))
+            });
+            order.truncate(quota);
+            // `admit` binary-searches the union, so it takes ids sorted.
+            order.sort_unstable();
+            let missing: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|&e| !self.slots[layer].resident(e))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            self.ensure_side(layer)?;
+            let transient = self.admit(layer, &order, true)?;
+            debug_assert!(transient.is_empty());
+            warmed += missing.len();
+        }
+        Ok(warmed)
+    }
+
     /// The host ids of `idx` and, with a lookahead, the predicted experts of
     /// a later layer, in one read: `(ids, guess, target layer)`.
     fn read_ids(
@@ -1690,6 +1767,12 @@ impl ExpertCache {
         for &e in ids {
             if e >= 0 && (e as usize) < self.experts {
                 rows[e as usize] += 1;
+            }
+        }
+        if let Some(counts) = &mut self.prefill_counts {
+            let dst = &mut counts[layer];
+            for (e, &n) in rows.iter().enumerate() {
+                dst[e] += n;
             }
         }
         let union: Vec<usize> = (0..self.experts).filter(|&e| rows[e] > 0).collect();
@@ -2984,6 +3067,39 @@ pub(crate) mod tests {
                 "one expert stays"
             );
         }
+    }
+
+    #[test]
+    fn prefill_routing_warms_the_hottest_experts_per_layer() {
+        let resident = resident(8);
+        let layout = file_layout(&[&resident], "prefill-warm");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let mut c = ExpertCache::from_layout(layout, 3 * record, SideMode::Expert).unwrap();
+        assert_eq!(c.quotas(), vec![3]);
+        c.set_prefill_warm(true);
+        c.begin_prefill();
+        // Every step routed 7; 5 three times, 3 and 1 once each.
+        for ids in [vec![7], vec![7], vec![7, 5], vec![5, 3], vec![5, 1]] {
+            c.count_step(0, &ids, 1, false);
+        }
+        assert_eq!(c.slots[0].occupied(), 0, "counting does not admit");
+        assert_eq!(c.warm_prefill().expect("warm"), 3);
+        assert!(c.slots[0].resident(7) && c.slots[0].resident(5) && c.slots[0].resident(1));
+        assert!(!c.slots[0].resident(3), "the quota takes the three hottest");
+        assert_eq!(c.warm_prefill().expect("second warm"), 0);
+    }
+
+    #[test]
+    fn prefill_warming_stays_off_until_enabled() {
+        let resident = resident(8);
+        let layout = file_layout(&[&resident], "prefill-warm-off");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let mut c = ExpertCache::from_layout(layout, 3 * record, SideMode::Expert).unwrap();
+        c.set_prefill_warm(false);
+        c.begin_prefill();
+        c.count_step(0, &[7, 7], 1, false);
+        assert_eq!(c.warm_prefill().expect("warm"), 0);
+        assert_eq!(c.slots[0].occupied(), 0);
     }
 
     #[test]

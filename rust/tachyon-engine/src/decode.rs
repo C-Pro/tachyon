@@ -815,12 +815,14 @@ impl ModelGraph {
         self.ahead = None;
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
+        self.model.begin_prefill_routing();
         let chunk = self.prefill_chunk;
         let rounds = self.rounds.as_mut().expect("rounds enabled");
         rounds.clear();
         let first = rounds
             .inner
             .prefill(&self.model, &mut self.cache, tokens, chunk)?;
+        self.model.warm_prefill_routing()?;
         rounds.expect = Some(first);
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
@@ -839,6 +841,7 @@ impl ModelGraph {
         self.ahead = None;
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
+        self.model.begin_prefill_routing();
         let chunk = self.prefill_chunk;
         let rounds = self.rounds.as_mut().expect("rounds enabled");
         rounds.clear();
@@ -846,6 +849,7 @@ impl ModelGraph {
             rounds
                 .inner
                 .prefill_sampled(&self.model, &mut self.cache, tokens, chunk, params)?;
+        self.model.warm_prefill_routing()?;
         rounds.expect = Some(first);
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
@@ -898,6 +902,7 @@ impl ModelGraph {
         self.prefix_use = PrefixUse::Auto;
         self.prefix_hit = 0;
         self.report = Some(PrefixReport::disabled(tokens.len()));
+        self.model.begin_prefill_routing();
         self.cache = self.model.new_cache();
         let split = tokens.len() - 1;
         let mut hidden = Vec::with_capacity(2);
@@ -912,6 +917,7 @@ impl ModelGraph {
             .forward_cached_hidden(&mut self.cache, &tokens[split..])?;
         hidden.push(h);
         let first = logits.argmax()?.item_i32()? as u32;
+        self.model.warm_prefill_routing()?;
         self.tokens.clear();
         self.tokens.extend_from_slice(tokens);
         let hidden = if hidden.len() == 1 {
@@ -1146,6 +1152,10 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
+        // `TACHYON_MOE_PREFILL_WARM`: collecting the routing of the chunks
+        // below lets their hottest experts be admitted before the last token
+        // and the first decode step.
+        self.model.begin_prefill_routing();
         self.ahead = None;
         let usage = std::mem::take(&mut self.prefix_use);
         if let Some(spec) = &mut self.spec {
@@ -1273,7 +1283,9 @@ impl ModelGraph {
             trace.begin(tokens.len(), &plan, prefix_len, source, t0);
         }
         let logits = if head == 0 {
-            // A one-token prompt: the token is the step.
+            // A one-token prompt: the token is the step, so there is no chunk
+            // routing to warm from; drop the counter state the prefill began.
+            self.model.warm_prefill_routing()?;
             prefill_forward(
                 &self.model,
                 &mut self.cache,
@@ -1359,6 +1371,10 @@ impl ModelGraph {
                 return self.abort_prefill(pending);
             }
             drop(pending);
+            // The chunks counted their routing; admit the hot set before the
+            // last token's step (which feeds the first decode step) or it
+            // faults every missing expert in one layer at a time.
+            self.model.warm_prefill_routing()?;
             let t0 = traced.map(|_| Instant::now());
             let logits = prefill_forward(
                 &self.model,
