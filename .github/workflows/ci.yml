@@ -190,11 +190,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: quality, soak and on-demand harness tests
+      - name: quality, soak, on-demand and competitor bench tests
         run: |
           python -m unittest discover -s harness/quality/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/soak/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/ondemand -p 'test_*.py' -v
+          python -m unittest discover -s bench/competitors -p 'test_*.py' -v
           python bench/energy/energy_bench.py --self-test
           python -m unittest discover -s bench/energy -p 'test_*.py' -v
 

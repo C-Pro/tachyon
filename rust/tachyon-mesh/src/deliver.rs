@@ -748,7 +748,11 @@ fn fetch(
 fn layer_count(config: &Path) -> io::Result<usize> {
     let v: Value = serde_json::from_slice(&fs::read(config)?)
         .map_err(|e| invalid(format!("the head's config.json: {e}")))?;
-    tachyon_core::architecture::require(&v, tachyon_core::architecture::QWEN4).map_err(invalid)?;
+    tachyon_core::architecture::require(
+        &v,
+        &tachyon_core::architecture::serving(tachyon_core::architecture::Backend::Mesh),
+    )
+    .map_err(invalid)?;
     v.get("text_config")
         .unwrap_or(&v)
         .get("num_hidden_layers")
