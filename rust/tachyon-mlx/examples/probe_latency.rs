@@ -141,6 +141,9 @@ impl Bench {
 }
 
 fn main() {
+    // Kernel timings measure the machine when another model holds the GPU:
+    // refuse a busy host and record the host samples in the result JSON.
+    let _guard = tachyon_bench::guard::start_with_plan(0);
     let source = format!("{METAL_PREAMBLE}\n{SRC}");
     let spin_k = tachyon_mlx::fused_kernel("probe_latency", &source, "probe_spin", MathMode::Safe)
         .expect("spin");

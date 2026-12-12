@@ -50,9 +50,9 @@ fn bf16(x: f32) -> f32 {
 
 fn main() {
     let _guard = tachyon_bench::guard::start();
-    let path = std::env::args()
-        .nth(1)
-        .expect("usage: qwen4_qsa_parity <qsa_parity.json>");
+    let path = tachyon_bench::guard::args()
+        .next()
+        .expect("usage: qwen4_qsa_parity <qsa_parity.json> [--force] [--result-json PATH]");
     let spec: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("read parity json"))
             .expect("parity json");

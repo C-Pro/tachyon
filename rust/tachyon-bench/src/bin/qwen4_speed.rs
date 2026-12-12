@@ -34,7 +34,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
-    let _guard = tachyon_bench::guard::start();
+    let guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     if !dir.join("model.safetensors.index.json").is_file() {
         eprintln!("qwen4 speed: checkpoint absent at {}", dir.display());
@@ -94,16 +94,31 @@ fn main() {
     }
 
     let stable = hashes.windows(2).all(|w| w[0] == w[1]);
-    println!("METRIC decode_tok_s={:.4}", median(decode_tps.clone()));
-    println!("METRIC prefill_tok_s={:.4}", median(prefill_tps));
+    let decode_tok_s = median(decode_tps.clone());
+    let prefill_tok_s = median(prefill_tps);
+    let prefill_med = median(prefill_ms);
+    let ttft_med = median(ttft_ms);
+    let itl_med = median(itl_p50);
+    println!("METRIC decode_tok_s={decode_tok_s:.4}");
+    println!("METRIC prefill_tok_s={prefill_tok_s:.4}");
     println!("METRIC prompt_tokens={}", prompt.len());
-    println!(
-        "METRIC decode_ms_per_tok={:.4}",
-        1e3 / median(decode_tps.clone())
+    println!("METRIC decode_ms_per_tok={:.4}", 1e3 / decode_tok_s);
+    println!("METRIC prefill_ms={prefill_med:.4}");
+    println!("METRIC ttft_ms={ttft_med:.4}");
+    println!("METRIC itl_p50_ms={itl_med:.4}");
+    guard.note(
+        "metrics",
+        serde_json::json!({
+            "decode_tok_s": decode_tok_s,
+            "prefill_tok_s": prefill_tok_s,
+            "prompt_tokens": prompt.len(),
+            "prefill_ms": prefill_med,
+            "ttft_ms": ttft_med,
+            "itl_p50_ms": itl_med,
+            "token_hash": hashes[0],
+            "deterministic": stable,
+        }),
     );
-    println!("METRIC prefill_ms={:.4}", median(prefill_ms));
-    println!("METRIC ttft_ms={:.4}", median(ttft_ms));
-    println!("METRIC itl_p50_ms={:.4}", median(itl_p50));
     println!("METRIC token_hash={}", hashes[0]);
     println!("METRIC deterministic={}", u8::from(stable));
     if let Some(s) = graph.model().moe_cache_stats() {

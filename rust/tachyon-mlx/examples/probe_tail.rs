@@ -229,6 +229,9 @@ fn bits(a: &MlxArray) -> Vec<u32> {
 }
 
 fn main() {
+    // Kernel timings measure the machine when another model holds the GPU:
+    // refuse a busy host and record the host samples in the result JSON.
+    let _guard = tachyon_bench::guard::start_with_plan(0);
     let include = std::env::var("MLX_INCLUDE")
         .unwrap_or_else(|_| concat!(env!("TACHYON_MLX_ROOT"), "/include").into());
     let include = Path::new(&include);

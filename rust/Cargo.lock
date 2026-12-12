@@ -2218,6 +2218,7 @@ version = "0.0.1"
 dependencies = [
  "cxx",
  "cxx-build",
+ "tachyon-bench",
  "tachyon-core",
 ]
 

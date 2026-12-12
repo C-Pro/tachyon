@@ -87,11 +87,26 @@ A speed number in a commit or a doc needs:
 `rust/tachyon-bench` has the harness (`BenchConfig`, `RunResult`,
 `token_hash`); `qwen4_speed` is the canonical decode/prefill probe.
 
-Every bench entry point runs `tools/bench-guard.sh` first. It refuses to start
-when another model process holds the lock or free memory is below the run's
-plan, unless `--force` is given; the override is recorded in the result's
-`guard` block. During the run it samples swap-outs and GPU utilization, and
-more than 256 MiB of swap-outs marks the run invalid.
+Every bench entry point runs `tools/bench-guard.sh` first: the Rust probes
+in `rust/tachyon-bench`, the kernel probes in `rust/tachyon-mlx/examples`
+(`probe_*`, which load no model and so have no memory plan, but still refuse a
+host where another process holds the GPU), and the Python harnesses. It
+refuses to start when another model process holds the lock or free memory is
+below the run's plan (or cannot be read), unless `--force` is given. During
+the run it samples swap-outs and GPU utilization, and more than 256 MiB of
+swap-outs marks the run invalid.
+
+Every run leaves a JSON with the same `guard` block (the preflight record, the
+overridden refusals, the samples, the swap delta and an `invalid` flag): the
+harnesses write it into their report, and a Rust probe writes
+`runs/<probe>.json` (`--result-json PATH` chooses another file; schema
+`tachyon-bench-result/1`, with `valid`, `invalid`, `invalid_reason` and
+`completed` at the top). A probe that panics, or that swapped past the limit,
+is invalid in that file, and a swapped probe exits 4. A probe with its own
+argument parser reads its arguments through `tachyon_bench::guard::args()`,
+which drops `--force` and `--result-json`. `--force` is the only override;
+a new bench entry point calls `tachyon_bench::guard::start()` (or
+`start_with_plan(0)` without a model) and adds no override of its own.
 
 Start a bench that loads a model with `tools/bench-guard.sh run -- COMMAND`.
 `run` holds the model lock for the whole command, so a second guarded start is

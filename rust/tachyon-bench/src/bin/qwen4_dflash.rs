@@ -55,7 +55,8 @@
 //! `TACHYON_PREFILL_CHUNK` (256), `TACHYON_SPEC_PLAIN_REPS` (1),
 //! `TACHYON_COST_REPS` (10), `TACHYON_COST_MAX_K` (16),
 //! `TACHYON_BENCH_WIDTHS` (4,8; at most the draft's block), `TACHYON_BENCH_PATHS`
-//! (both), `TACHYON_BENCH_FORCE_MEMORY=1` (skip the free-memory refusal),
+//! (both), `--force` (run past the shared host guard's refusals, recorded in
+//! the result JSON),
 //! `TACHYON_CACHE_LIMIT_MB` (MLX allocator cache cap; unset, the cache grows to ~15 GB).
 
 use std::path::{Path, PathBuf};
@@ -75,6 +76,8 @@ use tachyon_model::qwen4::{Cache, Dflash, DflashLoad, Model, argmax_rows, captur
 use tachyon_model::tokenizer::Tokenizer;
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// Target 32 GB + draft 0.8 GB + KV, caches and the K-row tapes, in MiB.
+const PLAN_MB: u64 = 34 * 1024;
 
 /// The canonical 34-token prompt (`golden/prompt_ids.json`).
 const CANONICAL: [u32; 34] = [
@@ -418,33 +421,9 @@ fn sh(cmd: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `(total RAM, immediately usable RAM)` in bytes on macOS: free, inactive,
-/// speculative and purgeable pages. `None` elsewhere or when the tools fail.
-fn memory_state() -> Option<(f64, f64)> {
-    let total: f64 = sh("sysctl", &["-n", "hw.memsize"])?.trim().parse().ok()?;
-    let vm = sh("vm_stat", &[])?;
-    let page: f64 = vm
-        .lines()
-        .next()?
-        .split("page size of ")
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-    let pages = |key: &str| -> f64 {
-        vm.lines()
-            .find(|l| l.starts_with(key))
-            .and_then(|l| l.split(':').nth(1))
-            .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
-            .unwrap_or(0.0)
-    };
-    let usable = (pages("Pages free")
-        + pages("Pages inactive")
-        + pages("Pages speculative")
-        + pages("Pages purgeable"))
-        * page;
-    Some((total, usable))
+/// Total RAM in bytes on macOS; `None` elsewhere or when `sysctl` fails.
+fn total_memory() -> Option<f64> {
+    sh("sysctl", &["-n", "hw.memsize"])?.trim().parse().ok()
 }
 
 fn preflight(model_dir: &Path, draft_dir: &Path) {
@@ -461,15 +440,14 @@ fn preflight(model_dir: &Path, draft_dir: &Path) {
             ));
         }
     }
-    // Target 32 GB + draft 0.8 GB + KV, caches and the K-row tapes.
-    let need = 34.0 * GIB;
-    match memory_state() {
-        Some((total, usable)) => {
+    // Capacity, not load: the free-memory refusal (and its override) is the
+    // shared guard's, started in `main` with `PLAN_MB`.
+    match total_memory() {
+        Some(total) => {
             println!(
-                "memory: {:.1} GiB RAM, {:.1} GiB free+inactive+purgeable, need ~{:.0} GiB",
+                "memory: {:.1} GiB RAM, plan {:.0} GiB",
                 total / GIB,
-                usable / GIB,
-                need / GIB
+                PLAN_MB as f64 / 1024.0
             );
             if total < 40.0 * GIB {
                 fail(format!(
@@ -477,15 +455,8 @@ fn preflight(model_dir: &Path, draft_dir: &Path) {
                     total / GIB
                 ));
             }
-            if usable < need && std::env::var_os("TACHYON_BENCH_FORCE_MEMORY").is_none() {
-                fail(format!(
-                    "only {:.1} GiB is free (free + inactive + purgeable); close other model \
-                     processes or set TACHYON_BENCH_FORCE_MEMORY=1",
-                    usable / GIB
-                ));
-            }
         }
-        None => println!("memory: could not read vm_stat/sysctl, no free-memory check"),
+        None => println!("memory: could not read hw.memsize, no capacity check"),
     }
 }
 
@@ -1365,7 +1336,7 @@ fn file_prompts(path: &Path, tokenizer: &Tokenizer) -> Vec<Prompt> {
 }
 
 fn main() {
-    let _guard = tachyon_bench::guard::start();
+    let _guard = tachyon_bench::guard::start_with_plan(PLAN_MB);
     let mut run_cost = false;
     let mut run_spec = false;
     let mut run_diverge = false;
@@ -1376,7 +1347,7 @@ fn main() {
         name: "base".into(),
         env: Vec::new(),
     }];
-    let mut args = std::env::args().skip(1);
+    let mut args = tachyon_bench::guard::args();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--cost" => run_cost = true,
@@ -1402,8 +1373,6 @@ fn main() {
                 arms.push(parse_arm(&text));
             }
             "--no-base" => arms.retain(|a| a.name != "base" || !a.env.is_empty()),
-            // Read by `tachyon_bench::guard` from the command line; nothing to do here.
-            "--force" => {}
             "--help" | "-h" => return usage(),
             other => {
                 usage();

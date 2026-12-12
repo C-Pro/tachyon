@@ -143,7 +143,7 @@ fn decode_run(model: &Model, cache: &mut Cache, first: u32, n: usize) -> (Vec<u3
 }
 
 fn main() {
-    let _guard = tachyon_bench::guard::start();
+    let guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let ids_path = std::env::var("TACHYON_IDS").expect("TACHYON_IDS");
     let ids: Vec<u32> = {
@@ -273,6 +273,7 @@ fn main() {
             qsa::CHECKED.load(Ordering::Relaxed),
             qsa::MISMATCH.load(Ordering::Relaxed)
         );
+        let mut rows = Vec::new();
         for (ai, arm) in arms.iter().enumerate() {
             let mut v = results[ai].0.clone();
             v.sort_by(f64::total_cmp);
@@ -287,6 +288,11 @@ fn main() {
                 hashes[0],
                 u8::from(stable)
             );
+            rows.push(serde_json::json!({
+                "arm": arm, "ms_per_tok_med": med, "min": v[0], "max": v[v.len() - 1],
+                "reps": v.len(), "hash": hashes[0], "stable": stable,
+            }));
         }
+        guard.note(&format!("ctx_{len}"), serde_json::Value::Array(rows));
     }
 }

@@ -185,6 +185,9 @@ fn bits(a: &MlxArray) -> Vec<u32> {
 }
 
 fn main() {
+    // Kernel timings measure the machine when another model holds the GPU:
+    // refuse a busy host and record the host samples in the result JSON.
+    let _guard = tachyon_bench::guard::start_with_plan(0);
     let mut source = format!("{METAL_QMM}\n{KERNEL}\n");
     let mut names = Vec::new();
     for &(bm, bn, bk, wm, wn) in VARIANTS {

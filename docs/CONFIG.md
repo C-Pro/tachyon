@@ -394,3 +394,17 @@ Both files hold the conversation in clear text.
 | `TACHYON_RUN_ZAYA` | unset | `1` runs the tests that load the ZAYA checkpoint |
 | `TACHYON_MESH_CUT`, `TACHYON_MESH_STEPS` | `20`, `48` | layer where the mesh split test cuts the model, and decode steps it compares |
 | `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |
+
+## Benchmark programs
+
+The benchmark programs (`rust/tachyon-bench` bins, the `probe_*` examples of
+`tachyon-mlx`, `tools/bench-guard.sh`, the Python harnesses) are not product
+code and read no knobs of the registry above. They share two flags and one
+override:
+
+| flag | meaning |
+|---|---|
+| `--force` | run past a refusal of the host guard (another model process, free memory below the plan or unreadable). The only override: the refusals it passed are recorded in the result's `guard` block, and a forced quality or soak run cannot pass its gate |
+| `--result-json PATH` | where a Rust probe writes its result JSON (`runs/<probe>.json` by default): the guard block, `valid`/`invalid` and the probe's own `results` |
+
+`CONTRIBUTING.md`, "Performance claims", has the rules.
