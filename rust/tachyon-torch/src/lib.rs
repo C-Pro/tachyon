@@ -10,6 +10,7 @@
 //! false and [`TorchQwen4::load`] returns an error.
 
 pub mod weights;
+pub mod zaya;
 
 #[cfg(tachyon_torch)]
 mod ffi;
@@ -30,6 +31,14 @@ pub use tachyon_model::qwen4::config;
 #[cfg(not(feature = "engine"))]
 #[path = "../../tachyon-model/src/qwen4/config.rs"]
 pub mod config;
+
+/// The DFlash draft's config, tensor list and selector path (no tensor library
+/// in it): the same split as `config`.
+#[cfg(feature = "engine")]
+pub use tachyon_model::qwen4::dflash_plan;
+#[cfg(not(feature = "engine"))]
+#[path = "../../tachyon-model/src/qwen4/dflash_plan.rs"]
+pub mod dflash_plan;
 
 #[cfg(tachyon_torch)]
 use config::OutputGate;
@@ -97,7 +106,7 @@ pub const fn linked() -> bool {
 }
 
 #[cfg(not(tachyon_torch))]
-fn not_linked() -> Error {
+pub(crate) fn not_linked() -> Error {
     Error::Torch(
         "tachyon-torch was built without libtorch; install torch and rebuild with \
          TORCH_ROOT or TACHYON_TORCH_PYTHON set"
@@ -106,7 +115,7 @@ fn not_linked() -> Error {
 }
 
 #[cfg(tachyon_torch)]
-fn check(status: bridge::Status) -> Result<(), Error> {
+pub(crate) fn check(status: bridge::Status) -> Result<(), Error> {
     match status.code {
         0 => Ok(()),
         1 => Err(Error::InvalidConfig(status.message)),
@@ -226,7 +235,11 @@ pub struct TorchQwen4 {
     _checkpoint: weights::Checkpoint,
     #[cfg(tachyon_torch)]
     _mtp: Option<weights::Checkpoint>,
+    #[cfg(tachyon_torch)]
+    _dflash: Option<weights::Checkpoint>,
     config: Qwen4Config,
+    /// The DFlash draft's config when one is loaded (`TACHYON_TORCH_DFLASH`).
+    dflash: Option<dflash_plan::DflashConfig>,
     device: Device,
 }
 
@@ -237,18 +250,30 @@ impl TorchQwen4 {
     /// of the int4 pack (4x the weight memory; for debugging).
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
         #[cfg(tachyon_torch)]
-        let mtp = mtp_dir();
+        let (mtp, dflash) = (mtp_dir(), dflash_dir());
         #[cfg(not(tachyon_torch))]
-        let mtp: Option<std::path::PathBuf> = None;
-        Self::load_with(dir, device, mtp.as_deref())
+        let (mtp, dflash): (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
+        Self::load_all(dir, device, mtp.as_deref(), dflash.as_deref())
     }
 
     /// [`Self::load`] with an explicit MTP head directory (`None`: no head)
-    /// instead of `TACHYON_TORCH_MTP`.
+    /// instead of `TACHYON_TORCH_MTP`, and no DFlash draft.
     pub fn load_with(
         dir: impl AsRef<Path>,
         device: Device,
         mtp: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::load_all(dir, device, mtp, None)
+    }
+
+    /// [`Self::load_with`] and a DFlash 2 block draft from `dflash` (a
+    /// checkpoint directory with `config.json`). A draft and an MTP head
+    /// cannot both be loaded.
+    pub fn load_all(
+        dir: impl AsRef<Path>,
+        device: Device,
+        mtp: Option<&Path>,
+        dflash: Option<&Path>,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let config = Qwen4Config::from_dir(dir)?;
@@ -262,6 +287,11 @@ impl TorchQwen4 {
                 "torch backend reads 4-bit affine checkpoints, got {:?}",
                 config.quant
             )));
+        }
+        if mtp.is_some() && dflash.is_some() {
+            return Err(Error::InvalidConfig(
+                "an MTP head and a DFlash draft cannot both be loaded".into(),
+            ));
         }
         #[cfg(tachyon_torch)]
         {
@@ -294,18 +324,27 @@ impl TorchQwen4 {
                 Some(mtp_dir) => Some(add_mtp(&mut model, mtp_dir)?),
                 None => None,
             };
+            let (dflash_ckpt, dflash_cfg) = match dflash {
+                Some(dir) => {
+                    let (c, cfg) = add_dflash(&mut model, dir, &config)?;
+                    (Some(c), Some(cfg))
+                }
+                None => (None, None),
+            };
             check(bridge::model_finalize(model.pin_mut()))?;
             Ok(Self {
                 model,
                 _checkpoint: checkpoint,
                 _mtp: mtp,
+                _dflash: dflash_ckpt,
                 config,
+                dflash: dflash_cfg,
                 device,
             })
         }
         #[cfg(not(tachyon_torch))]
         {
-            let _ = (config, device, mtp);
+            let _ = (config, device, mtp, dflash);
             Err(not_linked())
         }
     }
@@ -362,6 +401,96 @@ fn mtp_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("TACHYON_TORCH_MTP")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// `TACHYON_TORCH_DFLASH`: a DFlash 2 block draft directory (`config.json` and
+/// `model.safetensors`); unset loads none. Speculative decode then runs a
+/// block of the draft's width per verify pass.
+#[cfg(tachyon_torch)]
+fn dflash_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("TACHYON_TORCH_DFLASH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Checks the draft against its target, registers its tensors as `dflash.*`
+/// and hands the shape to the bridge.
+#[cfg(tachyon_torch)]
+fn add_dflash(
+    model: &mut UniquePtr<bridge::Model>,
+    dir: &Path,
+    target: &Qwen4Config,
+) -> Result<(weights::Checkpoint, dflash_plan::DflashConfig), Error> {
+    let cfg = dflash_plan::DflashConfig::from_dir(dir, target)?;
+    let checkpoint = weights::Checkpoint::open(dir)?;
+    let expected = dflash_plan::expected_tensors(&cfg, target.vocab);
+    for (name, shape) in &expected {
+        let entry = checkpoint
+            .tensors
+            .iter()
+            .find(|e| &e.name == name)
+            .ok_or_else(|| Error::InvalidConfig(format!("DFlash draft: missing tensor {name}")))?;
+        let want: Vec<i64> = shape.iter().map(|&v| v as i64).collect();
+        if entry.shape != want || entry.dtype != "BF16" {
+            return Err(Error::InvalidConfig(format!(
+                "DFlash draft: {name} is {} {:?}, expected BF16 {want:?}",
+                entry.dtype, entry.shape
+            )));
+        }
+    }
+    if checkpoint.tensors.len() != expected.len() {
+        return Err(Error::InvalidConfig(format!(
+            "DFlash draft: {} tensors, expected {}",
+            checkpoint.tensors.len(),
+            expected.len()
+        )));
+    }
+    if cfg.output_multiplier != 1.0 {
+        return Err(Error::InvalidConfig(
+            "DFlash draft: output_multiplier other than 1 is not supported".into(),
+        ));
+    }
+    let Some(window) = cfg.window else {
+        return Err(Error::InvalidConfig(
+            "DFlash draft: the torch backend needs a sliding window".into(),
+        ));
+    };
+    for entry in &checkpoint.tensors {
+        let name = format!("dflash.{}", entry.name);
+        // SAFETY: `checkpoint` is returned to the caller, which keeps it next
+        // to `model` and drops it after the model.
+        check(unsafe {
+            bridge::model_add_tensor(
+                model.pin_mut(),
+                &name,
+                &entry.dtype,
+                &entry.shape,
+                checkpoint.bytes(entry),
+            )
+        })?;
+    }
+    check(bridge::model_set_dflash(
+        model.pin_mut(),
+        &bridge::DflashCfg {
+            layers: cfg.layers,
+            heads: cfg.heads,
+            kv_heads: cfg.kv_heads,
+            head_dim: cfg.head_dim,
+            intermediate: cfg.intermediate,
+            eps: cfg.eps,
+            rope_theta: cfg.rope_theta,
+            block: cfg.block,
+            window,
+            causal: cfg.causal,
+            conv_taps: cfg.conv_taps,
+            conv_group: cfg.conv_group,
+            selector_rank: cfg.selector_rank,
+            top_k: cfg.top_k,
+            mask_token: cfg.mask_token,
+            capture: cfg.capture_layers(),
+        },
+    ))?;
+    Ok((checkpoint, cfg))
 }
 
 /// Registers the head's tensors: `mtp.*` as they are, the stored layer as
@@ -464,6 +593,29 @@ pub struct TorchGraph {
     spec: SpecRun,
 }
 
+/// What a pass leaves for the next one: the drafts to verify and, with a
+/// DFlash draft, where they come from.
+#[derive(Clone, Debug, Default)]
+pub struct DflashBlock {
+    /// Top-k candidate ids per proposal slot, `[slots][top_k]`.
+    pub candidates: Vec<u32>,
+    /// Transition scores `[slots][top_k (previous pick)][top_k]`.
+    pub scores: Vec<f32>,
+    /// The drafts of the next pass (the path through the scores, or the MTP head's).
+    pub drafts: Vec<u32>,
+}
+
+#[cfg(tachyon_torch)]
+fn new_spec_out() -> bridge::SpecOut {
+    bridge::SpecOut {
+        accepted: 0,
+        tokens: Vec::new(),
+        drafts: Vec::new(),
+        cands: Vec::new(),
+        scores: Vec::new(),
+    }
+}
+
 /// Where a speculative greedy decode stands between `decode_token` calls.
 #[derive(Default)]
 struct SpecRun {
@@ -479,19 +631,28 @@ struct SpecRun {
 
 /// `TACHYON_TORCH_SPEC`: drafts per verify pass of the speculative greedy
 /// decode (1 to 6; unset or 0 decodes one token per pass). Needs the MTP head
-/// (`TACHYON_TORCH_MTP`) and does not change sampled decoding.
+/// (`TACHYON_TORCH_MTP`) and does not change sampled decoding. With a DFlash
+/// draft (`TACHYON_TORCH_DFLASH`) a pass takes up to the draft's block
+/// (`block - 1` drafts): unset means the whole block, `n` the first `n` of it
+/// (a larger value the whole block), 0 turns it off.
 #[cfg_attr(not(tachyon_torch), allow(dead_code))]
-fn spec_gamma() -> Result<u32, Error> {
-    match std::env::var("TACHYON_TORCH_SPEC") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|g| *g <= 6)
-            .ok_or_else(|| {
-                Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected 0 to 6"))
+fn spec_gamma(dflash_block: Option<usize>) -> Result<u32, Error> {
+    let env = std::env::var("TACHYON_TORCH_SPEC").ok();
+    let env = env.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    if let Some(block) = dflash_block {
+        let width = (block - 1) as u32;
+        return match env {
+            None => Ok(width),
+            Some(v) => v.parse::<u32>().map(|g| g.min(width)).map_err(|_| {
+                Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected a number"))
             }),
-        _ => Ok(0),
+        };
+    }
+    match env {
+        Some(v) => v.parse::<u32>().ok().filter(|g| *g <= 6).ok_or_else(|| {
+            Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected 0 to 6"))
+        }),
+        None => Ok(0),
     }
 }
 
@@ -501,8 +662,8 @@ impl TorchGraph {
         {
             let mut state = UniquePtr::null();
             check(bridge::state_new(&model.model, &mut state))?;
-            let gamma = spec_gamma()?;
-            if gamma > 0 && !model.summary().contains("mtp=1") {
+            let gamma = spec_gamma(model.dflash.as_ref().map(|c| c.block))?;
+            if gamma > 0 && !model.summary().contains("mtp=1") && model.dflash.is_none() {
                 return Err(Error::InvalidConfig(
                     "TACHYON_TORCH_SPEC needs the MTP head: set TACHYON_TORCH_MTP to its directory"
                         .into(),
@@ -529,6 +690,11 @@ impl TorchGraph {
     /// Drafts per verify pass of the greedy decode from the next
     /// `prefill_token` on (what `TACHYON_TORCH_SPEC` sets at load; 0: off).
     pub fn set_spec_drafts(&mut self, gamma: u32) -> Result<(), Error> {
+        if let Some(c) = &self.model.dflash {
+            self.gamma = gamma.min((c.block - 1) as u32);
+            self.spec = SpecRun::default();
+            return Ok(());
+        }
         if gamma > 6 {
             return Err(Error::InvalidConfig(format!(
                 "{gamma} drafts per pass: expected 0 to 6"
@@ -536,7 +702,8 @@ impl TorchGraph {
         }
         if gamma > 0 && !self.has_mtp() {
             return Err(Error::InvalidConfig(
-                "speculative decode needs the MTP head (TACHYON_TORCH_MTP)".into(),
+                "speculative decode needs the MTP head (TACHYON_TORCH_MTP) or a DFlash draft"
+                    .into(),
             ));
         }
         self.gamma = gamma;
@@ -551,6 +718,17 @@ impl TorchGraph {
         mtp: Option<&Path>,
     ) -> Result<Self, Error> {
         Self::new(TorchQwen4::load_with(dir, device, mtp)?)
+    }
+
+    /// [`Self::load_with`] and a DFlash 2 block draft (`TACHYON_TORCH_SPEC` then
+    /// defaults to a full block per pass).
+    pub fn load_all(
+        dir: impl AsRef<Path>,
+        device: Device,
+        mtp: Option<&Path>,
+        dflash: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::new(TorchQwen4::load_all(dir, device, mtp, dflash)?)
     }
 
     pub fn model(&self) -> &TorchQwen4 {
@@ -626,7 +804,8 @@ impl TorchGraph {
     /// Resets, runs the prompt, returns the greedy next token (no logits copy).
     pub fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         if self.gamma > 0 {
-            let (first, drafts) = self.prefill_spec(tokens, self.gamma)?;
+            let (first, mut drafts) = self.prefill_spec(tokens, self.gamma)?;
+            drafts.truncate(self.gamma as usize);
             self.spec = SpecRun {
                 active: true,
                 drafts,
@@ -648,23 +827,30 @@ impl TorchGraph {
         Ok(self.verify_round(cur, drafts)?.0)
     }
 
-    /// [`Self::verify`] plus the MTP head's drafts for the next pass (as many
-    /// as `drafts`; empty without a head).
+    /// [`Self::verify`] plus the next pass's drafts: the MTP head's, or the
+    /// DFlash draft's block (as many as `drafts`; empty without either).
     pub fn verify_round(
         &mut self,
         cur: u32,
         drafts: &[u32],
     ) -> Result<(Vec<u32>, Vec<u32>), Error> {
+        let (tokens, block) = self.verify_dflash(cur, drafts)?;
+        Ok((tokens, block.drafts))
+    }
+
+    /// One verify pass with the DFlash draft: the committed tokens and the
+    /// next block (for the MTP head or no draft: its drafts only).
+    pub fn verify_dflash(
+        &mut self,
+        cur: u32,
+        drafts: &[u32],
+    ) -> Result<(Vec<u32>, DflashBlock), Error> {
         if self.is_empty() {
             return Err(Error::InvalidConfig("verify before prefill".into()));
         }
         #[cfg(tachyon_torch)]
         {
-            let mut out = bridge::SpecOut {
-                accepted: 0,
-                tokens: Vec::new(),
-                drafts: Vec::new(),
-            };
+            let mut out = new_spec_out();
             check(bridge::spec_verify(
                 &self.model.model,
                 self.state.pin_mut(),
@@ -672,7 +858,8 @@ impl TorchGraph {
                 drafts,
                 &mut out,
             ))?;
-            Ok((out.tokens, out.drafts))
+            let block = self.block_of(&mut out);
+            Ok((out.tokens, block))
         }
         #[cfg(not(tachyon_torch))]
         {
@@ -682,15 +869,22 @@ impl TorchGraph {
     }
 
     /// Resets, runs the prompt and returns the first greedy token with
-    /// `gamma` drafts after it (empty without an MTP head).
+    /// `gamma` drafts after it (empty without an MTP head or a DFlash draft;
+    /// the draft always proposes its whole block).
     pub fn prefill_spec(&mut self, tokens: &[u32], gamma: u32) -> Result<(u32, Vec<u32>), Error> {
+        let (first, block) = self.prefill_dflash(tokens, gamma)?;
+        Ok((first, block.drafts))
+    }
+
+    /// [`Self::prefill_spec`] keeping the DFlash block's candidates and scores.
+    pub fn prefill_dflash(
+        &mut self,
+        tokens: &[u32],
+        gamma: u32,
+    ) -> Result<(u32, DflashBlock), Error> {
         #[cfg(tachyon_torch)]
         {
-            let mut out = bridge::SpecOut {
-                accepted: 0,
-                tokens: Vec::new(),
-                drafts: Vec::new(),
-            };
+            let mut out = new_spec_out();
             check(bridge::spec_prefill(
                 &self.model.model,
                 self.state.pin_mut(),
@@ -698,13 +892,85 @@ impl TorchGraph {
                 gamma,
                 &mut out,
             ))?;
-            Ok((out.tokens[0], out.drafts))
+            let block = self.block_of(&mut out);
+            Ok((out.tokens[0], block))
         }
         #[cfg(not(tachyon_torch))]
         {
             let _ = (tokens, gamma);
             Err(not_linked())
         }
+    }
+
+    /// The next pass's drafts and, with a DFlash draft, its candidates and scores.
+    #[cfg(tachyon_torch)]
+    fn block_of(&self, out: &mut bridge::SpecOut) -> DflashBlock {
+        let drafts = self
+            .dflash_drafts(out)
+            .unwrap_or_else(|| std::mem::take(&mut out.drafts));
+        DflashBlock {
+            candidates: std::mem::take(&mut out.cands),
+            scores: std::mem::take(&mut out.scores),
+            drafts,
+        }
+    }
+
+    /// The block the DFlash draft proposed after the pass `out` ran: the
+    /// greedy walk through its transition scores, as on MLX; `None` without a
+    /// draft.
+    #[cfg(tachyon_torch)]
+    fn dflash_drafts(&self, out: &bridge::SpecOut) -> Option<Vec<u32>> {
+        let cfg = self.model.dflash.as_ref()?;
+        let (slots, k) = (cfg.block - 1, cfg.top_k);
+        let picks = dflash_plan::walk_path(&out.scores, slots, k);
+        Some(
+            picks
+                .iter()
+                .enumerate()
+                .map(|(e, &p)| out.cands[e * k + p])
+                .collect(),
+        )
+    }
+
+    /// Test hook: the draft's block for `anchor` over the context rows `aux`
+    /// (`rows` x taps x hidden values), as if they were the target's mixer
+    /// inputs of positions `0 .. rows`. Resets the sequence.
+    #[doc(hidden)]
+    pub fn draft_probe(
+        &mut self,
+        aux: &[f32],
+        rows: u32,
+        anchor: u32,
+    ) -> Result<DflashBlock, Error> {
+        self.spec = SpecRun::default();
+        #[cfg(tachyon_torch)]
+        {
+            let mut out = new_spec_out();
+            check(bridge::draft_probe(
+                &self.model.model,
+                self.state.pin_mut(),
+                aux,
+                rows,
+                anchor,
+                &mut out,
+            ))?;
+            Ok(self.block_of(&mut out))
+        }
+        #[cfg(not(tachyon_torch))]
+        {
+            let _ = (aux, rows, anchor);
+            Err(not_linked())
+        }
+    }
+
+    /// Whether a DFlash draft is loaded.
+    pub fn has_dflash(&self) -> bool {
+        self.model.dflash.is_some()
+    }
+
+    /// Drafts per pass of the loaded DFlash draft (its block less the anchor).
+    pub fn dflash_width(&self) -> Option<usize> {
+        self.model.dflash.as_ref().map(|c| c.block - 1)
     }
 
     /// Whether an MTP head is loaded.
@@ -755,6 +1021,8 @@ impl TorchGraph {
                 let drafts = std::mem::take(&mut self.spec.drafts);
                 let (committed, next) = self.verify_round(token, &drafts)?;
                 self.spec.drafts = next;
+                // A block draft proposes its whole width; the pass takes `gamma`.
+                self.spec.drafts.truncate(self.gamma as usize);
                 self.spec.pending.extend(&committed[1..]);
                 committed[0]
             }

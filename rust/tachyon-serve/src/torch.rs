@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use tachyon_torch::TorchGraph;
+use tachyon_torch::zaya::TorchZayaGraph;
 
 use crate::introspect::Introspect;
 
@@ -27,6 +28,32 @@ impl Introspect for TorchGraph {
                 "experts": c.n_experts,
                 "top_k": c.top_k,
                 "vocab": c.vocab,
+            },
+            "sequence": { "tokens": self.len() },
+        })
+    }
+}
+
+impl Introspect for TorchZayaGraph {
+    fn backend_name(&self) -> &'static str {
+        "torch-zaya"
+    }
+
+    fn runtime(&self) -> Value {
+        let model = self.model();
+        let c = model.config();
+        json!({
+            "backend": "torch-zaya",
+            "torch_version": tachyon_torch::torch_version(),
+            "device": model.device_name(),
+            "summary": model.summary(),
+            "device_bytes": model.device_bytes(),
+            "model": {
+                "family": "zaya",
+                "layers": c.n_layers,
+                "hidden": c.hidden,
+                "experts": c.n_experts,
+                "vocab": c.vocab_size,
             },
             "sequence": { "tokens": self.len() },
         })

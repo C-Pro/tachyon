@@ -16,6 +16,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# A test never looks at the host's real model lock or at what else runs on it:
+# every subprocess below inherits a lock of its own and no process matches.
+os.environ["GUARD_LOCK_DIR"] = os.path.join(
+    tempfile.mkdtemp(prefix="guardtest-"), "lock")
+os.environ["GUARD_PROC_NAMES"] = ""
+os.environ["GUARD_PY_MODULE"] = "guardtest_none"
+
 from test_guard import _isolated_env, fake_server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,6 +135,18 @@ def _fixture_with(tmp: Path | str, **changes) -> Path:
 
 
 class SoakDryRun(unittest.TestCase):
+    def test_runner_family_is_recorded_and_checked(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER}"
+        quick = ("--duration-s", "20", "--bucket-s", "10", "--interval-s", "1",
+                 "--warmup-s", "0", "--no-require-energy")
+        good = _cli("--runner-cmd", cmd, "--family", "zaya", *quick,
+                    env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(json.loads(good.stdout)["env"]["family"], "zaya", good.stderr)
+        bad = _cli("--runner-cmd", cmd, "--family", "qwen4", *quick,
+                   env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("family", bad.stderr)
+
     def test_dry_run_exits_zero_schema_valid(self):
         proc = _cli("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)

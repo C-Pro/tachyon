@@ -174,6 +174,7 @@ pub fn run() {
             app::snapshot,
             app::notice_dismiss,
             app::logs,
+            app::diagnostics,
             app::server_start,
             app::server_stop,
             app::server_restart,
@@ -207,6 +208,7 @@ pub fn run() {
             app::agent_connect,
             app::storage_get,
             app::prefix_clear,
+            app::pins_clear,
             app::hub_search,
             app::hub_probe,
             app::board_get,
@@ -252,7 +254,7 @@ pub fn run() {
                 let state = handle.state::<App>();
                 state.resolve_path_env();
                 if state.store.get().start_server_on_launch {
-                    match app::start_server(&state, false) {
+                    match app::start_server_quiet(&state, false) {
                         Ok(out) if !out.started => {
                             state.notify("warn", out.warnings.join(" "), Some("start-force"))
                         }

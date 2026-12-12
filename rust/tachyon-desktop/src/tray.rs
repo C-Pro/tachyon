@@ -1,5 +1,6 @@
 use crate::app::{self, App};
 use crate::server::Phase;
+use crate::watch::Level;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
@@ -16,10 +17,30 @@ struct Handles {
     downloads: Option<MenuItem<Wry>>,
 }
 
+/// What the tray icon says at a glance. The memory guard's warning outranks
+/// the server phase, so a swap climb shows before the status line is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mood {
+    Idle,
+    Running,
+    Warning,
+}
+
+fn mood(phase: Phase, level: Level) -> Mood {
+    if level != Level::Ok {
+        Mood::Warning
+    } else if matches!(phase, Phase::Ready | Phase::External) {
+        Mood::Running
+    } else {
+        Mood::Idle
+    }
+}
+
 pub struct TrayState {
     handles: Mutex<Option<Handles>>,
     shape: Mutex<String>,
     texts: Mutex<(String, String, bool, String, bool)>,
+    icon: Mutex<Option<Mood>>,
 }
 
 impl TrayState {
@@ -28,30 +49,37 @@ impl TrayState {
             handles: Mutex::new(None),
             shape: Mutex::new(String::new()),
             texts: Mutex::new(Default::default()),
+            icon: Mutex::new(None),
         }
     }
 }
 
-fn icon(running: bool) -> Image<'static> {
+fn icon_bytes(mood: Mood) -> &'static [u8] {
     let bytes: &'static [u8] = if cfg!(target_os = "macos") {
-        if running {
-            include_bytes!("../icons/tray.png")
-        } else {
-            include_bytes!("../icons/tray-idle.png")
+        match mood {
+            Mood::Running => include_bytes!("../icons/tray.png"),
+            Mood::Idle => include_bytes!("../icons/tray-idle.png"),
+            Mood::Warning => include_bytes!("../icons/tray-warning.png"),
         }
-    } else if running {
-        include_bytes!("../icons/tray-color.png")
     } else {
-        include_bytes!("../icons/tray-color-idle.png")
+        match mood {
+            Mood::Running => include_bytes!("../icons/tray-color.png"),
+            Mood::Idle => include_bytes!("../icons/tray-color-idle.png"),
+            Mood::Warning => include_bytes!("../icons/tray-warning-color.png"),
+        }
     };
-    Image::from_bytes(bytes).expect("tray icon")
+    bytes
+}
+
+fn icon(mood: Mood) -> Image<'static> {
+    Image::from_bytes(icon_bytes(mood)).expect("tray icon")
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let (menu, handles) = build_menu(app)?;
     *app.state::<TrayState>().handles.lock().unwrap() = Some(handles);
     let tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon(false))
+        .icon_templated(icon(Mood::Idle))
         .tooltip("Tachyon")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -211,15 +239,21 @@ fn refresh(app: &AppHandle) {
             let _ = t.set_menu(Some(menu));
             *ts.handles.lock().unwrap() = Some(handles);
             *ts.texts.lock().unwrap() = Default::default();
+            // Some platforms drop the icon with the old menu; the previous
+            // code re-applied it here too, so forget what was applied.
+            *ts.icon.lock().unwrap() = None;
         }
     }
     let state = app.state::<App>();
     let v = state.server.view();
     let addr = v.base_url.trim_start_matches("http://").to_string();
-    let guard = {
+    let (guard_level, guard) = {
         let g = state.guard.lock().unwrap();
-        (g.level != crate::watch::Level::Ok)
-            .then(|| format!(" - swap +{}/min", crate::hf::gb(g.growth())))
+        let growth = g.growth();
+        (
+            g.level,
+            (g.level != Level::Ok).then(|| format!(" - swap +{}/min", crate::hf::gb(growth))),
+        )
     };
     let status = match v.phase {
         Phase::Ready => format!("Ready: {} at {addr}", v.model_id),
@@ -253,6 +287,16 @@ fn refresh(app: &AppHandle) {
             "Downloads finished".to_string()
         }
     };
+    let current_mood = mood(v.phase, guard_level);
+    // Remember the glyph only once the platform took it, so a failed
+    // set_icon is retried on the next refresh instead of being cached.
+    let applied = *ts.icon.lock().unwrap();
+    if applied != Some(current_mood)
+        && let Some(t) = tray(app)
+        && t.set_icon_templated(Some(icon(current_mood))).is_ok()
+    {
+        *ts.icon.lock().unwrap() = Some(current_mood);
+    }
     let next = (
         status.clone(),
         toggle.to_string(),
@@ -264,7 +308,6 @@ fn refresh(app: &AppHandle) {
     if *last == next {
         return;
     }
-    let lit_changed = last.4 != next.4 || last.0.is_empty();
     *last = next;
     drop(last);
     if let Some(h) = ts.handles.lock().unwrap().as_ref() {
@@ -278,10 +321,6 @@ fn refresh(app: &AppHandle) {
     }
     if let Some(t) = tray(app) {
         let _ = t.set_tooltip(Some(format!("Tachyon: {status}")));
-        if lit_changed {
-            let lit = v.phase == Phase::Ready || v.phase == Phase::External;
-            let _ = t.set_icon_templated(Some(icon(lit)));
-        }
     }
 }
 
@@ -355,5 +394,33 @@ fn on_menu(app: &AppHandle, id: &str) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_outranks_the_server_phase() {
+        assert_eq!(mood(Phase::Ready, Level::Warn), Mood::Warning);
+        assert_eq!(mood(Phase::Ready, Level::Critical), Mood::Warning);
+        assert_eq!(mood(Phase::Starting, Level::Critical), Mood::Warning);
+        assert_eq!(mood(Phase::Stopped, Level::Warn), Mood::Warning);
+    }
+
+    #[test]
+    fn icon_returns_to_normal_once_swap_stops_growing() {
+        assert_eq!(mood(Phase::Ready, Level::Ok), Mood::Running);
+        assert_eq!(mood(Phase::External, Level::Ok), Mood::Running);
+        assert_eq!(mood(Phase::Starting, Level::Ok), Mood::Idle);
+        assert_eq!(mood(Phase::Stopped, Level::Ok), Mood::Idle);
+    }
+
+    #[test]
+    fn each_mood_has_its_own_icon() {
+        assert_ne!(icon_bytes(Mood::Warning), icon_bytes(Mood::Running));
+        assert_ne!(icon_bytes(Mood::Warning), icon_bytes(Mood::Idle));
+        assert_ne!(icon_bytes(Mood::Running), icon_bytes(Mood::Idle));
     }
 }

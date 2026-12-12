@@ -12,9 +12,12 @@
 #define __shared__ __attribute__((shared))
 #define __host__ __attribute__((host))
 #define __forceinline__ inline __attribute__((always_inline))
-#define __launch_bounds__(n) __attribute__((launch_bounds(n)))
 #if defined(__HIP__)
+// What hipcc makes of __launch_bounds__, so the check sees its register limit.
+#define __launch_bounds__(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
 #define TK_AMD 1
+#else
+#define __launch_bounds__(n) __attribute__((launch_bounds(n)))
 #endif
 #elif defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>

@@ -186,6 +186,7 @@ def env_block(args: argparse.Namespace, info: dict[str, Any],
         "cpu": cpu_name(),
         "physical_memory_bytes": physical_memory_bytes(),
         "backend": info.get("backend"),
+        "family": info.get("family"),
         "model": info.get("model"),
         "model_sha256": info.get("model_sha256"),
         "mlx_version": info.get("mlx_version"),
@@ -197,7 +198,7 @@ def env_block(args: argparse.Namespace, info: dict[str, Any],
         "memory_cap_gb": args.cap_gb,
         "limits_applied": bool(info.get("limits_applied", simulated)),
         "self_attested": [] if simulated else [
-            "env.model", "env.model_sha256", "env.limits_applied",
+            "env.family", "env.model", "env.model_sha256", "env.limits_applied",
             "config.kv_quant",
         ],
         "limits_source": info.get("limits_source", "synthetic" if simulated
@@ -289,7 +290,10 @@ def load_baseline(args: argparse.Namespace, fixture: dict[str, Any] | None) -> d
         if not isinstance(raw, dict):
             raise SystemExit("baseline: expected an object")
         if raw.get("schema") == SCHEMA_VERSION:
-            return baseline_from_report(raw)
+            out = baseline_from_report(raw)
+            env = raw.get("env")
+            out["family"] = env.get("family") if isinstance(env, dict) else None
+            return out
         return {"ruler": raw.get("ruler", {}), "tasks": raw.get("tasks", {})}
     if fixture is not None:
         base = fixture.get("baseline", {})
@@ -436,6 +440,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     lines.append(f"- mode: `{report['mode']}`; ok: **{report['ok']}**; "
                  f"gate: **{report['gate']}**")
+    lines.append(f"- family: `{env.get('family')}`; KLD reference: "
+                 f"`{report['kld']['reference']}`")
     lines.append(f"- model: `{env.get('model')}`; sha256: `{env.get('model_sha256')}`; "
                  f"backend: `{env.get('backend')}`")
     lines.append(f"- MLX: `{env.get('mlx_version')}`; CPU: `{env.get('cpu')}`; "
@@ -526,6 +532,7 @@ def evaluator_config(args: argparse.Namespace, contexts: Sequence[int],
         "contexts": list(contexts),
         "kld_samples": args.kld_samples,
         "kld_threshold_64k": effective_threshold,
+        "family": args.family or "auto",
         "kv_quant": args.kv_quant,
         "quant": args.quant,
         "ruler_tasks": list(ruler_tasks),
@@ -681,6 +688,19 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
                        else "a RULER or task row has no baseline (pass --baseline)"),
         },
         {
+            "name": "family_identified",
+            "ok": simulated or bool(info.get("family")),
+            "detail": (f"family {info.get('family')}" if info.get("family")
+                       else "simulated run" if simulated
+                       else "the runner did not report a model family"),
+        },
+        {
+            "name": "baseline_same_family",
+            "ok": baseline.get("family") in (None, info.get("family")),
+            "detail": (f"baseline family {baseline.get('family')}, run "
+                       f"{info.get('family')}"),
+        },
+        {
             "name": "token_hash_stable",
             "ok": stable,
             "detail": (f"{len(groups)} repeated request(s), {len(hashes)} hashes; "
@@ -710,6 +730,8 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
     )
     gate = ((not simulated) and real_model and env["limits_applied"]
             and env["quiet_host"] and baseline_complete
+            and bool(env.get("family"))
+            and baseline.get("family") in (None, env.get("family"))
             and not guard["forced"])
 
     report: dict[str, Any] = {
@@ -723,7 +745,7 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
         "guard": guard,
         "config": config,
         "kld": {
-            "reference": "fp16-kv",
+            "reference": info.get("reference") or "fp16-kv",
             "candidate": args.kv_quant,
             "threshold_64k": effective_threshold,
             "contexts": kld_rows,
@@ -788,6 +810,7 @@ def collect_dry_run(args: argparse.Namespace, fixture: dict[str, Any],
             block["n"] = 1
     info = {
         "backend": "fixture",
+        "family": args.family,
         "model": None,
         "model_sha256": None,
         "mlx_version": None,
@@ -907,14 +930,27 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             "protocol": SCHEMA_VERSION,
             "limits": limits,
             "config": {"contexts": list(contexts), "ruler_tasks": list(ruler_tasks),
-                       "tasks": list(args.tasks), "kv_quant": args.kv_quant},
+                       "tasks": list(args.tasks), "kv_quant": args.kv_quant,
+                       "family": args.family},
         }, "ready")
         served = ready.get("kv_quant")
+        # Unset means "whatever this family's engine runs": adopt the runner's
+        # declaration so the report names the mode that was served.
+        if args.kv_quant is None:
+            args.kv_quant = served or "q8"
+        if args.quant is None:
+            args.quant = ready.get("quant") or "affine-4bit-g64"
         if served is not None and served != args.kv_quant:
             raise RunnerError(f"runner serves kv_quant={served}, "
                               f"asked for {args.kv_quant}")
+        family = ready.get("family")
+        if args.family not in (None, "auto") and family != args.family:
+            raise RunnerError(f"runner serves family {family!r}, asked for "
+                              f"{args.family!r}")
         info = {
             "backend": ready.get("backend", "runner"),
+            "family": family,
+            "reference": ready.get("reference"),
             "model": ready.get("model"),
             "model_sha256": ready.get("model_sha256"),
             "mlx_version": ready.get("mlx_version"),
@@ -1035,7 +1071,7 @@ def validate_report(report: Any) -> list[str]:
         require("report.env", report["env"], key, kind)
     for key in ("model", "model_sha256", "mlx_version", "runner_cmd",
                 "memory_limit_bytes", "cache_limit_bytes", "wired_limit_bytes",
-                "memory_cap_gb", "backend"):
+                "memory_cap_gb", "backend", "family"):
         if key in report["env"]:
             value = report["env"][key]
             if value is not None and not isinstance(value, (str, int, float)):
@@ -1235,8 +1271,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="q8 KV KLD gate at 64k (scaled linearly to 16/32k)")
     parser.add_argument("--kld-q4-threshold-64k", type=float, default=0.04,
                         help="per-model KV-4bit audit threshold at 64k")
-    parser.add_argument("--kv-quant", choices=("q8", "q4", "none"), default="q8")
-    parser.add_argument("--quant", default="affine-4bit-g64")
+    parser.add_argument("--family", default=None,
+                        help="model family the runner must serve (qwen4, zaya); "
+                             "unset: whatever the runner reports")
+    parser.add_argument("--kv-quant", choices=("q8", "q4", "none"), default=None,
+                        help="KV mode of the served candidate (default: the "
+                             "runner's declaration; q8 in a dry run)")
+    parser.add_argument("--quant", default=None,
+                        help="weight precision label (default: the runner's "
+                             "declaration)")
     parser.add_argument("--ruler-tasks", type=parse_ruler_tasks,
                         default=RULER_TASKS_SMOKE,
                         help="'smoke', 'full', or a comma-separated list")
@@ -1365,6 +1408,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     sampler = None
     try:
         if args.dry_run:
+            args.kv_quant = args.kv_quant or "q8"
+            args.quant = args.quant or "affine-4bit-g64"
             fixture = load_fixture(Path(args.fixture), contexts, args.tasks,
                                    args.ruler_tasks)
             data, info = collect_dry_run(args, fixture, contexts, args.ruler_tasks)

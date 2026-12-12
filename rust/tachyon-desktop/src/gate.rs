@@ -34,8 +34,10 @@ const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PENDING: usize = 128;
 /// The same, from one address, so that one machine cannot take every slot.
 const MAX_PENDING_PER_PEER: usize = 16;
-/// Request bodies kept per client for pinning, at most.
-pub const MAX_KEPT: usize = 8 * 1024 * 1024;
+/// Request bodies kept per client for pinning, at most: a pin refuses a
+/// larger one, so nothing more is held for it; only its size is reported
+/// through [`Upstream::oversized`].
+pub const MAX_KEPT: usize = 1024 * 1024;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -54,6 +56,10 @@ pub trait Upstream: Send + Sync + 'static {
     /// the whole JSON body of a generation request when it was small enough
     /// to keep.
     fn used(&self, client: &str, path: &str, body: Option<Vec<u8>>);
+    /// A generation request of `client` declared a body of `len` bytes, more
+    /// than is kept: it is now the client's latest request, which a pin
+    /// must refuse rather than fall back to an older one.
+    fn oversized(&self, _client: &str, _path: &str, _len: usize) {}
 }
 
 /// Who may come in.
@@ -426,9 +432,11 @@ pub async fn handle(
     // can replay it. A client that waits for `100 Continue` is left alone.
     let mut kept = None;
     let waits = header(&head, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+    let declared = content_length(&head);
+    let too_big = declared.filter(|n| generation_path(&path) && *n > MAX_KEPT);
     if generation_path(&path)
         && !waits
-        && let Some(len) = content_length(&head).filter(|n| *n <= MAX_KEPT)
+        && let Some(len) = declared.filter(|n| *n <= MAX_KEPT)
     {
         let read = async {
             while rest.len() < len {
@@ -469,6 +477,9 @@ pub async fn handle(
     server.write_all(&first).await?;
     if !looking {
         up.used(&name, &path, kept);
+        if let Some(len) = too_big {
+            up.oversized(&name, &path, len);
+        }
     }
     tokio::io::copy_bidirectional(&mut conn, &mut server)
         .await

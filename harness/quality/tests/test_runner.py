@@ -21,13 +21,24 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# A test never looks at the host's real model lock or at what else runs on it:
+# every subprocess below inherits a lock of its own and no process matches.
+os.environ["GUARD_LOCK_DIR"] = os.path.join(
+    tempfile.mkdtemp(prefix="guardtest-"), "lock")
+os.environ["GUARD_PROC_NAMES"] = ""
+os.environ["GUARD_PY_MODULE"] = "guardtest_none"
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "runner.py"
+QWEN4_DIR = ROOT / "fixtures" / "checkpoints" / "qwen4"
+ZAYA_DIR = ROOT / "fixtures" / "checkpoints" / "zaya"
+ARCHITECTURE_RS = ROOT.parents[1] / "rust" / "tachyon-core" / "src" / "architecture.rs"
 EXPECTED_KLD = (0.005299302557107904, 0.0019609550614103684)
 
 _spec = importlib.util.spec_from_file_location("quality_runner", RUNNER)
 runner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(runner)
+families = runner.families
 
 
 def _answer(prompt: str) -> str:
@@ -180,7 +191,8 @@ class RunnerProtocol(unittest.TestCase):
         done = subprocess.run(
             [sys.executable, str(RUNNER), "--record-reference", str(cls.ref_file),
              "--reference-url", f"http://127.0.0.1:{cls.reference.server_port}",
-             "--contexts", "4096", "--kld-samples", "2", "--seed", "1234"],
+             "--contexts", "4096", "--kld-samples", "2", "--seed", "1234",
+             "--model-dir", str(QWEN4_DIR)],
             capture_output=True, text=True, env=_env(), timeout=60,
         )
         assert done.returncode == 0, done.stderr
@@ -197,6 +209,7 @@ class RunnerProtocol(unittest.TestCase):
             [sys.executable, str(RUNNER),
              "--base-url", f"http://127.0.0.1:{server.server_port}",
              "--reference-file", str(self.ref_file),
+             "--model-dir", str(QWEN4_DIR),
              "--backend", "fixture", *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, env=_env(),
@@ -215,7 +228,7 @@ class RunnerProtocol(unittest.TestCase):
 
     def test_reference_file_holds_what_kld_needs(self):
         record = json.loads(self.ref_file.read_text())
-        self.assertEqual(record["schema"], "tachyon-kld-reference/1")
+        self.assertEqual(record["schema"], "tachyon-kld-reference/2")
         entry = record["contexts"]["4096"]
         self.assertEqual(entry["prompt_tokens"], 4096)
         self.assertEqual(len(entry["positions"]), 2)
@@ -346,10 +359,142 @@ class RunnerProtocol(unittest.TestCase):
         finally:
             self._finish(proc)
 
+    def test_hello_reports_the_family_and_its_defaults(self):
+        proc = self._start()
+        try:
+            ready = self._call(proc, {"type": "hello", "id": 1, "config": {}})
+        finally:
+            self._finish(proc)
+        self.assertEqual(ready["family"], "qwen4")
+        self.assertEqual(ready["architectures"], ["Qwen4MoeForConditionalGeneration"])
+        self.assertEqual(ready["kv_quant"], "q8")
+        self.assertEqual(ready["quant"], "affine-4bit-g64")
+        self.assertEqual(ready["max_position_embeddings"], 1048576)
+
+    def test_zaya_defaults_to_no_kv_quant_and_torch_reference(self):
+        proc = self._start("--model-dir", str(ZAYA_DIR))
+        try:
+            ready = self._call(proc, {"type": "hello", "id": 1, "config": {
+                "kv_quant": "none", "family": "zaya"}})
+            asked_q8 = self._call(proc, {"type": "hello", "id": 2, "config": {
+                "kv_quant": "q8"}})
+        finally:
+            self._finish(proc)
+        self.assertEqual(ready["type"], "ready")
+        self.assertEqual(ready["family"], "zaya")
+        self.assertEqual(ready["kv_quant"], "none")
+        self.assertEqual(ready["quant"], "affine-8bit-g64")
+        self.assertIn("torch", ready["reference"])
+        self.assertEqual(ready["max_position_embeddings"], 131072)
+        self.assertEqual(asked_q8["type"], "error")
+        self.assertIn("kv_quant", asked_q8["message"])
+
+    def test_hello_refuses_another_family(self):
+        proc = self._start("--model-dir", str(ZAYA_DIR))
+        try:
+            bad = self._call(proc, {"type": "hello", "id": 1,
+                                    "config": {"family": "qwen4"}})
+        finally:
+            self._finish(proc)
+        self.assertEqual(bad["type"], "error")
+        self.assertIn("family", bad["message"])
+
+    def test_hello_refuses_a_context_the_checkpoint_cannot_hold(self):
+        proc = self._start("--model-dir", str(ZAYA_DIR))
+        try:
+            bad = self._call(proc, {"type": "hello", "id": 1,
+                                    "config": {"contexts": [65536, 262144]}})
+        finally:
+            self._finish(proc)
+        self.assertEqual(bad["type"], "error")
+        self.assertIn("262144", bad["message"])
+
+    def test_candidate_refuses_a_reference_of_another_family(self):
+        proc = self._start("--model-dir", str(ZAYA_DIR))
+        try:
+            self._call(proc, {"type": "hello", "id": 1, "config": {}})
+            reply = self._call(proc, {"type": "kld", "id": 2, "context_tokens": 4096,
+                                      "samples": 2, "seed": 1234})
+        finally:
+            self._finish(proc)
+        self.assertEqual(reply["type"], "error")
+        self.assertIn("family", reply["message"])
+
+    def test_reference_pass_uses_the_family_dialect(self):
+        # ZAYA's reference is the torch backend of tachyon-cli: dialect "tachyon"
+        # (logprobs=K); a qwen4 reference is mlx_lm ("mlx": logprobs=true).
+        for model_dir, want in ((QWEN4_DIR, "mlx"), (ZAYA_DIR, "tachyon")):
+            out = Path(self.tmp.name) / f"ref-{want}.json"
+            before = len(self.reference.RequestHandlerClass.payloads)
+            done = subprocess.run(
+                [sys.executable, str(RUNNER), "--record-reference", str(out),
+                 "--reference-url", f"http://127.0.0.1:{self.reference.server_port}",
+                 "--contexts", "4096", "--kld-samples", "2",
+                 "--model-dir", str(model_dir)],
+                capture_output=True, text=True, env=_env(), timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            payload = self.reference.RequestHandlerClass.payloads[before]
+            if want == "mlx":
+                self.assertIs(payload["logprobs"], True)
+                self.assertEqual(payload["top_logprobs"], 5)
+            else:
+                self.assertEqual(payload["logprobs"], 5)
+            self.assertEqual(json.loads(out.read_text())["family"],
+                             "zaya" if want == "tachyon" else "qwen4")
+
+    def test_zaya_report_end_to_end(self):
+        # The whole zaya path of the release checklist against fixture servers:
+        # reference recorded with the tachyon dialect, candidate scored by
+        # run.py, the report names the family and its defaults.
+        run_py = ROOT / "run.py"
+        base = f"http://127.0.0.1:{self.candidate.server_port}"
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = Path(tmp) / "ref-zaya.json"
+            done = subprocess.run(
+                [sys.executable, str(RUNNER), "--record-reference", str(ref),
+                 "--reference-url", f"http://127.0.0.1:{self.reference.server_port}",
+                 "--contexts", "4096", "--kld-samples", "2", "--seed", "1234",
+                 "--model-dir", str(ZAYA_DIR)],
+                capture_output=True, text=True, env=_env(), timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            Path(tmp, "gsm8k.jsonl").write_text("".join(
+                json.dumps({"prompt": f"{i} plus one", "answer": f"#### {i + 1}"})
+                + "\n" for i in range(10)))
+            out = Path(tmp) / "quality.json"
+            cmd = (f"{sys.executable} {RUNNER} --base-url {base} "
+                   f"--reference-file {ref} --model-dir {ZAYA_DIR} "
+                   f"--backend fixture --task-data {tmp}")
+            done = subprocess.run(
+                [sys.executable, str(ROOT / "run.py"), "--runner-cmd", cmd,
+                 "--family", "zaya", "--contexts", "4096", "--kld-samples", "2",
+                 "--ruler-tasks", "vt", "--ruler-n", "1", "--tasks", "gsm8k",
+                 "--task-n", "1", "--seed", "1234", "--out", str(out), "--quiet"],
+                capture_output=True, text=True, env=_env(), timeout=120)
+            self.assertIn(done.returncode, (0, 1), done.stderr)
+            report = json.loads(out.read_text())
+        self.assertEqual(report["env"]["family"], "zaya")
+        self.assertEqual(report["config"]["family"], "zaya")
+        self.assertEqual(report["config"]["kv_quant"], "none")
+        self.assertEqual(report["config"]["quant"], "affine-8bit-g64")
+        self.assertIn("torch", report["kld"]["reference"])
+        # A fixture backend has no checkpoint hash: schema evidence, no gate.
+        self.assertFalse(report["gate"])
+
+    def test_record_reference_refuses_a_context_over_the_checkpoint_limit(self):
+        done = subprocess.run(
+            [sys.executable, str(RUNNER), "--record-reference",
+             str(Path(self.tmp.name) / "big.json"),
+             "--reference-url", f"http://127.0.0.1:{self.reference.server_port}",
+             "--contexts", "262144", "--model-dir", str(ZAYA_DIR)],
+            capture_output=True, text=True, env=_env(), timeout=60)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("max_position_embeddings", done.stderr)
+
     def test_kld_needs_reference(self):
         proc = subprocess.Popen(
             [sys.executable, str(RUNNER),
-             "--base-url", f"http://127.0.0.1:{self.candidate.server_port}"],
+             "--base-url", f"http://127.0.0.1:{self.candidate.server_port}",
+             "--family", "qwen4"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, env=_env(),
         )
@@ -420,6 +565,37 @@ class Scoring(unittest.TestCase):
         a = runner.build_ruler("vt", 2048, 7, 3, None)
         b = runner.build_ruler("vt", 2048, 7, 3, None)
         self.assertEqual(a, b)
+
+class FamilyTable(unittest.TestCase):
+    def test_table_matches_the_architectures_serve_supports(self):
+        # architecture.rs names every class `serve` loads; each needs a family.
+        text = ARCHITECTURE_RS.read_text()
+        classes = set(re.findall(r'"(\w+For(?:CausalLM|ConditionalGeneration))"',
+                                 text.split("#[cfg(test)]")[0]))
+        known = {name for fam in families.FAMILIES.values()
+                 for name in fam.architectures}
+        self.assertTrue(classes, "no architecture classes found in architecture.rs")
+        self.assertEqual(classes, known)
+
+    def test_resolve_from_config(self):
+        self.assertEqual(families.resolve("auto", str(QWEN4_DIR))[0].name, "qwen4")
+        self.assertEqual(families.resolve(None, str(ZAYA_DIR))[0].name, "zaya")
+        self.assertEqual(families.resolve("zaya", None)[0].name, "zaya")
+
+    def test_resolve_refuses_what_it_cannot_identify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.json").write_text(json.dumps(
+                {"architectures": ["Qwen4MoeForCausalLM", "ZayaForCausalLM"]}))
+            for requested in ("auto", "zaya"):
+                with self.assertRaises(families.FamilyError):
+                    families.resolve(requested, tmp)
+        with self.assertRaises(families.FamilyError):
+            families.resolve("auto", None)
+        with self.assertRaises(families.FamilyError):
+            families.resolve("qwen4", str(ZAYA_DIR))
+        with self.assertRaises(families.FamilyError):
+            families.resolve("llama", None)
+
 
 if __name__ == "__main__":
     unittest.main()

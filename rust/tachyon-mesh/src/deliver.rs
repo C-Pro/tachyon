@@ -748,6 +748,7 @@ fn fetch(
 fn layer_count(config: &Path) -> io::Result<usize> {
     let v: Value = serde_json::from_slice(&fs::read(config)?)
         .map_err(|e| invalid(format!("the head's config.json: {e}")))?;
+    tachyon_core::architecture::require(&v, tachyon_core::architecture::QWEN4).map_err(invalid)?;
     v.get("text_config")
         .unwrap_or(&v)
         .get("num_hidden_layers")
@@ -811,7 +812,11 @@ mod tests {
 
     /// Three layers over two shards, an embedding, a head and a vision tower.
     fn checkpoint(dir: &Path) {
-        fs::write(dir.join("config.json"), br#"{"num_hidden_layers": 3}"#).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            br#"{"architectures":["Qwen4MoeForCausalLM"],"num_hidden_layers":3}"#,
+        )
+        .unwrap();
         let a = [
             ("model.embed_tokens.weight", vec![1u8; 10]),
             ("model.layers.0.w", vec![2; 7]),
