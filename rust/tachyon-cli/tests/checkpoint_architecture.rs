@@ -2,10 +2,20 @@
 
 use std::process::Command;
 
+/// Removes the directory when the test ends, also when an assertion fails.
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn unsupported_checkpoint_is_rejected_before_weights_or_tokenizer() {
     let dir = std::env::temp_dir().join(format!("tachyon-unsupported-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
     std::fs::write(
         dir.join("config.json"),
         r#"{"architectures":["LlamaForCausalLM"]}"#,
@@ -50,5 +60,4 @@ fn unsupported_checkpoint_is_rejected_before_weights_or_tokenizer() {
             "{args:?}: {err}"
         );
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }

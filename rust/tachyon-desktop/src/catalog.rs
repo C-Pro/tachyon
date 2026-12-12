@@ -177,6 +177,27 @@ pub fn supported(profile: &Profile) -> &'static [Architecture] {
     }
 }
 
+/// The kind and architectures of a repo added by id. The kind is stored, so
+/// it follows what this build can serve in any backend, not the active
+/// profile: switching the backend later must not turn a model into `Other`.
+/// The profile's backend only decides whether the model can be used now.
+pub fn classify(
+    conf: &serde_json::Value,
+    requested: &str,
+) -> Result<(Kind, Vec<String>, bool), String> {
+    let architectures: Vec<String> = architecture::names(conf).map(String::from).collect();
+    let supported = family(&architectures, architecture::MLX).is_some();
+    if requested == "checkpoint" && !supported {
+        architecture::require(conf, architecture::MLX)?;
+    }
+    let kind = match requested {
+        "auto" if supported => Kind::Checkpoint,
+        "auto" => Kind::Other,
+        k => Kind::parse(k),
+    };
+    Ok((kind, architectures, supported))
+}
+
 pub fn family(archs: &[String], supported: &[Architecture]) -> Option<Architecture> {
     architecture::identify(archs.iter().map(String::as_str), supported)
 }
@@ -392,6 +413,31 @@ mod speed_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_is_classified_by_the_build_not_the_active_backend() {
+        for (class, supported) in [
+            ("Qwen4MoeForCausalLM", true),
+            ("ZayaForCausalLM", true),
+            ("LlamaForCausalLM", false),
+        ] {
+            let conf = serde_json::json!({"architectures": [class]});
+            let (kind, archs, ok) = classify(&conf, "auto").unwrap();
+            assert_eq!(ok, supported, "{class}");
+            assert_eq!(archs, [class]);
+            assert_eq!(
+                kind,
+                if supported {
+                    Kind::Checkpoint
+                } else {
+                    Kind::Other
+                }
+            );
+        }
+        let conf = serde_json::json!({"architectures": ["LlamaForCausalLM"]});
+        assert!(classify(&conf, "checkpoint").is_err());
+        assert_eq!(classify(&conf, "dflash").unwrap().0, Kind::Dflash);
+    }
 
     #[test]
     fn fit_classes() {

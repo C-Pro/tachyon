@@ -78,10 +78,7 @@ fn hf_snapshot(repo_dir: &Path) -> Option<PathBuf> {
 fn read_config(dir: &Path) -> (Vec<String>, Option<u64>) {
     let v = catalog::read_config(dir).unwrap_or_default();
     let archs = architecture::names(&v).map(String::from).collect();
-    let quant = v
-        .get("quantization")
-        .or_else(|| v.get("quantization_config"));
-    (archs, quant.and_then(|q| q["bits"].as_u64()))
+    (archs, v["quantization"]["bits"].as_u64())
 }
 
 /// Sizes of the weight files, following the hub's symlinks into its blobs.
