@@ -238,11 +238,19 @@ mod tests {
             r#"{"architectures":["ZayaForCausalLM"]}"#,
         );
         assert!(
-            scan_in(&hub, &[], &architecture::serving(architecture::Backend::Mlx))
-                .iter()
-                .any(|f| f.repo == "Zyphra/ZAYA")
+            scan_in(
+                &hub,
+                &[],
+                &architecture::serving(architecture::Backend::Mlx)
+            )
+            .iter()
+            .any(|f| f.repo == "Zyphra/ZAYA")
         );
-        let all = scan_in(&hub, &[studio], &architecture::serving(architecture::Backend::Portable));
+        let all = scan_in(
+            &hub,
+            &[studio],
+            &architecture::serving(architecture::Backend::Portable),
+        );
         let repos: Vec<_> = all.iter().map(|f| (f.repo.as_str(), f.complete)).collect();
         assert_eq!(
             repos,

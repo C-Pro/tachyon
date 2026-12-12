@@ -613,11 +613,11 @@ struct Load {
     max_queue: usize,
 }
 
-/// Start the backend `load.kind` names and wait for its weights; any problem
-/// ends the process with a message, as `serve` always did.
 #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
 use tachyon_core::architecture::Architecture;
 
+/// Start the backend `load.kind` names and wait for its weights; any problem
+/// ends the process with a message, as `serve` always did.
 #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
 fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
     let Load {

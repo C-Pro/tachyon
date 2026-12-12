@@ -192,7 +192,11 @@ pub fn classify(
     requested: &str,
 ) -> Result<(Kind, Vec<String>, bool), String> {
     let architectures: Vec<String> = architecture::names(conf).map(String::from).collect();
-    let supported = family(&architectures, &architecture::serving(architecture::Backend::Mlx)).is_some();
+    let supported = family(
+        &architectures,
+        &architecture::serving(architecture::Backend::Mlx),
+    )
+    .is_some();
     if requested == "checkpoint" && !supported {
         architecture::require(conf, &architecture::serving(architecture::Backend::Mlx))?;
     }
