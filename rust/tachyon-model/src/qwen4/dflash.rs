@@ -930,7 +930,9 @@ fn top_k_rows(logits: &MlxArray, rows: usize, k: usize) -> R<MlxArray> {
     // threadgroup of 1024 threads.
     let chunks = vocab.div_ceil(8 * 1024);
     if k == 0 || k > 32 || chunks * k > 1024 {
-        let order = logits.multiply_scalar(-1.0)?.argpartition(k as i32 - 1, -1)?;
+        let order = logits
+            .multiply_scalar(-1.0)?
+            .argpartition(k as i32 - 1, -1)?;
         return order.slice(&[0, 0, 0], &[1, rows as i32, k as i32], &[1, 1, 1]);
     }
     let params: Vec<u8> = [vocab, k, chunks]
@@ -1015,20 +1017,33 @@ mod tests {
             let mut values = Vec::with_capacity(rows * vocab);
             for r in 0..rows {
                 for _ in 0..vocab {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     // Row 3 is constant; the others draw from 64 levels, so ties are common.
-                    let v = if r == 3 { 1.5 } else { ((state >> 40) % 64) as f32 / 8.0 - 4.0 };
+                    let v = if r == 3 {
+                        1.5
+                    } else {
+                        ((state >> 40) % 64) as f32 / 8.0 - 4.0
+                    };
                     values.push(v);
                 }
             }
             let logits = MlxArray::from_f32(&[1, rows, vocab], &values).unwrap();
-            let got = super::top_k_rows(&logits, rows, k).unwrap().to_vec_i32().unwrap();
+            let got = super::top_k_rows(&logits, rows, k)
+                .unwrap()
+                .to_vec_i32()
+                .unwrap();
             for r in 0..rows {
                 let row = &values[r * vocab..(r + 1) * vocab];
                 let mut order: Vec<usize> = (0..vocab).collect();
                 order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
                 let want: Vec<i32> = order[..k].iter().map(|&i| i as i32).collect();
-                assert_eq!(&got[r * k..(r + 1) * k], &want[..], "vocab {vocab} k {k} row {r}");
+                assert_eq!(
+                    &got[r * k..(r + 1) * k],
+                    &want[..],
+                    "vocab {vocab} k {k} row {r}"
+                );
             }
         }
     }
