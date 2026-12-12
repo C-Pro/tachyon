@@ -671,6 +671,41 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_batches_distinct_experts_with_unaligned_weights() {
+        use crate::kernels::{Linear, LinearJob, create};
+
+        let gpu = create("vulkan").unwrap();
+        let mut map = memmap2::MmapMut::map_anon(3 * 34).unwrap();
+        for (i, block) in map.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2..].fill((i + 1) as u8);
+        }
+        let map = Arc::new(map.make_read_only().unwrap());
+        let matrices: Vec<_> = (0..3)
+            .map(|id| Linear {
+                id,
+                rows: 1,
+                cols: 32,
+                weights: Weights::Gguf(GgufWeights {
+                    ty: GgmlType::Q8_0,
+                    bytes: range(&map, id * 34, 34),
+                }),
+            })
+            .collect();
+        let inputs = [[1.; 32], [2.; 32], [-3.; 32]];
+        let mut outputs = [[0.]; 3];
+        let mut jobs: Vec<_> = matrices
+            .iter()
+            .zip(&inputs)
+            .zip(&mut outputs)
+            .map(|((w, x), y)| LinearJob { w, x, rows: 1, y })
+            .collect();
+        gpu.linears(&mut jobs).unwrap();
+        assert_eq!(outputs, [[32.], [128.], [-288.]]);
+    }
+
     #[test]
     fn spans_merge_touching_ranges_per_shard() {
         let a = mapped(1 << 20);

@@ -1,0 +1,454 @@
+use std::ffi::{c_char, c_void};
+use std::ptr::NonNull;
+use std::sync::Mutex;
+
+use tachyon_core::{DType, Error};
+use tachyon_formats::GgmlType;
+
+use crate::kernels::{Kernels, Linear, LinearJob, Weights};
+use crate::reference;
+
+#[repr(C)]
+struct Product {
+    weights: *const u8,
+    x: *const f32,
+    y: *mut f32,
+}
+
+unsafe extern "C" {
+    fn tv_create(
+        code: *const u8,
+        len: usize,
+        name: *mut c_char,
+        name_cap: usize,
+        err: *mut c_char,
+        cap: usize,
+    ) -> *mut c_void;
+    fn tv_destroy(ctx: *mut c_void);
+    fn tv_linear(
+        ctx: *mut c_void,
+        jobs: *const Product,
+        bytes: usize,
+        count: u32,
+        cols: u32,
+        rows: u32,
+        batch: u32,
+        ty: u32,
+        cache_id: u64,
+        err: *mut c_char,
+        cap: usize,
+    ) -> i32;
+}
+
+struct Context(NonNull<c_void>);
+
+// SAFETY: Vulkan handles are not thread-affine. The mutex serializes queue and buffer use.
+unsafe impl Send for Context {}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: this owns the sole handle returned by tv_create.
+        unsafe { tv_destroy(self.0.as_ptr()) }
+    }
+}
+
+pub(crate) struct Vulkan {
+    ctx: Mutex<Context>,
+    name: String,
+}
+
+fn message(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+impl Vulkan {
+    pub(crate) fn new() -> Result<Self, Error> {
+        let code = include_bytes!(concat!(env!("OUT_DIR"), "/matvec.spv"));
+        let mut name = [0u8; 256];
+        let mut err = [0u8; 512];
+        // SAFETY: all buffers are live for this call and their lengths are supplied.
+        let handle = unsafe {
+            tv_create(
+                code.as_ptr(),
+                code.len(),
+                name.as_mut_ptr().cast(),
+                name.len(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        let ctx = NonNull::new(handle).ok_or_else(|| Error::Io(message(&err)))?;
+        Ok(Self {
+            ctx: Mutex::new(Context(ctx)),
+            name: message(&name),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        id: Option<u32>,
+        ty: GgmlType,
+        bytes: &[u8],
+        cols: usize,
+        x: &[f32],
+        batch: usize,
+        y: &mut [f32],
+    ) -> Result<(), Error> {
+        let invalid = || Error::InvalidConfig("invalid Vulkan linear dimensions".into());
+        let block = ty.block_size() as usize;
+        if cols == 0
+            || !cols.is_multiple_of(block)
+            || batch == 0
+            || batch > 65535
+            || !y.len().is_multiple_of(batch)
+            || cols.checked_mul(batch) != Some(x.len())
+            || x.len() > u32::MAX as usize / 4
+        {
+            return Err(invalid());
+        }
+        let rows = y.len() / batch;
+        let stride = (cols / block)
+            .checked_mul(ty.block_bytes() as usize)
+            .ok_or_else(invalid)?;
+        if rows == 0 || stride.checked_mul(rows) != Some(bytes.len()) {
+            return Err(invalid());
+        }
+        // Stay within Vulkan's minimum guaranteed storage range and dispatch count.
+        const LIMIT: usize = 128 << 20;
+        let chunk = 65535.min(LIMIT / stride).min(LIMIT / (batch * 4));
+        if chunk == 0 || x.len() > LIMIT / 4 {
+            return Err(invalid());
+        }
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
+        let mut tmp = Vec::new();
+        for start in (0..rows).step_by(chunk) {
+            let n = chunk.min(rows - start);
+            let w = &bytes[start * stride..(start + n) * stride];
+            let scatter = batch > 1 && rows > chunk;
+            let dst = if scatter {
+                tmp.resize(batch * n, 0.0);
+                &mut tmp[..]
+            } else {
+                &mut y[start..start + batch * n]
+            };
+            let mut err = [0u8; 512];
+            // The loader assigns stable matrix IDs. Above 512 inputs the output
+            // buffer limit can change chunk boundaries, so use staging instead.
+            let key = match (id, u32::try_from(start)) {
+                (Some(id), Ok(start)) if batch <= 512 && id < u32::MAX => {
+                    ((id as u64 + 1) << 32) | start as u64
+                }
+                _ => 0,
+            };
+            // SAFETY: sizes are checked above. The synchronous call retains no slice pointers.
+            let status = unsafe {
+                tv_linear(
+                    ctx.0.as_ptr(),
+                    &Product {
+                        weights: w.as_ptr(),
+                        x: x.as_ptr(),
+                        y: dst.as_mut_ptr(),
+                    },
+                    w.len(),
+                    1,
+                    cols as u32,
+                    n as u32,
+                    batch as u32,
+                    ty.id(),
+                    key,
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            if status != 0 {
+                return Err(Error::Io(message(&err)));
+            }
+            if scatter {
+                for (row, part) in y.chunks_exact_mut(rows).zip(tmp.chunks_exact(n)) {
+                    row[start..start + n].copy_from_slice(part);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Vulkan {
+    fn product(
+        &self,
+        id: Option<u32>,
+        w: &Linear,
+        x: &[f32],
+        batch: usize,
+        y: &mut [f32],
+    ) -> Result<(), Error> {
+        if w.rows.checked_mul(batch) != Some(y.len()) {
+            return Err(Error::InvalidConfig("Vulkan output shape mismatch".into()));
+        }
+        let (ty, bytes) = match &w.weights {
+            Weights::Gguf(g) => (g.ty, &g.bytes),
+            Weights::Dense(f) => (
+                match f.dtype {
+                    DType::F16 => GgmlType::F16,
+                    DType::BF16 => GgmlType::Bf16,
+                    DType::F32 => GgmlType::F32,
+                    other => return Err(Error::UnsupportedDType(other)),
+                },
+                &f.bytes,
+            ),
+            Weights::Quantized(_) => {
+                reference::linear(w, x, batch, y);
+                return Ok(());
+            }
+        };
+        if !matches!(
+            ty,
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Bf16
+                | GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Iq4Nl
+                | GgmlType::Iq4Xs
+        ) {
+            return Err(Error::InvalidQuant(format!(
+                "unsupported Vulkan type {ty:?}"
+            )));
+        }
+        self.dispatch(id, ty, bytes.as_slice(), w.cols, x, batch, y)
+    }
+}
+
+impl Kernels for Vulkan {
+    fn name(&self) -> &str {
+        "vulkan"
+    }
+    fn device(&self) -> String {
+        self.name.clone()
+    }
+
+    fn linear(&self, w: &Linear, x: &[f32], batch: usize, y: &mut [f32]) -> Result<(), Error> {
+        self.product(u32::try_from(w.id).ok(), w, x, batch, y)
+    }
+
+    fn linears(&self, jobs: &mut [LinearJob<'_>]) -> Result<(), Error> {
+        // A decode step sends many independent matrices of the same shape.
+        // Use the second dispatch axis for experts instead of prompt rows.
+        let mut remaining = jobs;
+        while let Some(first) = remaining.first() {
+            let (cols, rows) = (first.w.cols, first.w.rows);
+            let count = match &first.w.weights {
+                Weights::Gguf(g)
+                    if cols > 0
+                        && rows > 0
+                        && rows <= 65535
+                        && cols.is_multiple_of(g.ty.block_size() as usize)
+                        && matches!(
+                            g.ty,
+                            GgmlType::Q4K
+                                | GgmlType::Q5K
+                                | GgmlType::Q6K
+                                | GgmlType::Iq4Xs
+                                | GgmlType::Iq4Nl
+                                | GgmlType::Q8_0
+                        ) =>
+                {
+                    let bytes = g.bytes.len();
+                    let expected = (cols / g.ty.block_size() as usize)
+                        .checked_mul(g.ty.block_bytes() as usize)
+                        .and_then(|n| n.checked_mul(rows));
+                    if expected != Some(bytes) {
+                        return Err(Error::InvalidConfig("invalid expert shape".into()));
+                    }
+                    let limit = (128 << 20) / bytes.max(cols.saturating_mul(4)).max(rows * 4);
+                    remaining
+                        .iter()
+                        .take(limit.min(65535))
+                        .take_while(|j| {
+                            j.rows == 1
+                                && j.w.rows == rows
+                                && j.w.cols == cols
+                                && j.x.len() == cols
+                                && j.y.len() == rows
+                                && matches!(&j.w.weights, Weights::Gguf(other)
+                            if other.ty == g.ty && other.bytes.len() == bytes)
+                        })
+                        .count()
+                }
+                _ => 0,
+            };
+            let (group, rest) = remaining.split_at_mut(count.max(1));
+            remaining = rest;
+            if count < 2 {
+                let job = &mut group[0];
+                self.product(None, job.w, job.x, job.rows, job.y)?;
+                continue;
+            }
+            let Weights::Gguf(g) = &group[0].w.weights else {
+                unreachable!()
+            };
+            let (ty, bytes) = (g.ty.id(), g.bytes.len());
+            let products: Vec<_> = group
+                .iter_mut()
+                .map(|j| {
+                    let Weights::Gguf(g) = &j.w.weights else {
+                        unreachable!()
+                    };
+                    Product {
+                        weights: g.bytes.as_slice().as_ptr(),
+                        x: j.x.as_ptr(),
+                        y: j.y.as_mut_ptr(),
+                    }
+                })
+                .collect();
+            let ctx = self
+                .ctx
+                .lock()
+                .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
+            let mut err = [0u8; 512];
+            // SAFETY: every matrix and distinct output above has the checked shape.
+            // The job slices outlive the synchronous queue submission.
+            let status = unsafe {
+                tv_linear(
+                    ctx.0.as_ptr(),
+                    products.as_ptr(),
+                    bytes,
+                    count as u32,
+                    cols as u32,
+                    rows as u32,
+                    count as u32,
+                    ty,
+                    0,
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            if status != 0 {
+                return Err(Error::Io(message(&err)));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GgmlType::*;
+
+    #[test]
+    fn quantized_and_dense_products_match_reference() {
+        let gpu = Vulkan::new().unwrap();
+        for ty in [Q4K, Q5K, Q6K, Q8_0, Iq4Nl, Iq4Xs, F16, Bf16, F32] {
+            let cols = 3 * ty.block_size() as usize;
+            let stride = 3 * ty.block_bytes() as usize;
+            let mut bytes: Vec<_> = (0..5 * stride)
+                .map(|i| ((i * 137 + i / 7) % 251) as u8)
+                .collect();
+            for block in bytes.chunks_exact_mut(ty.block_bytes() as usize) {
+                let off = if ty == Q6K { 208 } else { 0 };
+                block[off..off + 2].copy_from_slice(&0x1800u16.to_le_bytes());
+                match ty {
+                    Q4K | Q5K => block[2..4].copy_from_slice(&0x2400u16.to_le_bytes()),
+                    F32 => block.copy_from_slice(&0.125f32.to_le_bytes()),
+                    Bf16 => block.copy_from_slice(&0x3e00u16.to_le_bytes()),
+                    _ => {}
+                }
+            }
+            for (batch, id) in [(3, None), (1, Some(ty.id())), (2, Some(ty.id()))] {
+                let x: Vec<_> = (0..batch * cols)
+                    .map(|i| ((i % 37) as f32 - 18.) / 37.)
+                    .collect();
+                let mut y = vec![f32::NAN; batch * 5];
+                gpu.dispatch(id, ty, &bytes, cols, &x, batch, &mut y)
+                    .unwrap();
+                for (i, &actual) in y.iter().enumerate() {
+                    let mut row = vec![0.; cols];
+                    let start = (i % 5) * stride;
+                    tachyon_formats::dequantize_row_into(
+                        ty,
+                        &bytes[start..start + stride],
+                        &mut row,
+                    )
+                    .unwrap();
+                    let offset = (i / 5) * cols;
+                    let expected = reference::dot(&row, &x[offset..offset + cols]);
+                    assert!(
+                        (actual - expected).abs() < 0.0005 + expected.abs() * 1e-5,
+                        "{ty:?} output {i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn specialized_shaders_decode_each_column_and_tail() {
+        let gpu = Vulkan::new().unwrap();
+        for ty in [Q4K, Q5K, Q6K, Iq4Xs, Iq4Nl, Q8_0, F16, Bf16, F32] {
+            let blocks = match ty {
+                Q4K | Q5K | Q6K | Iq4Xs => 1,
+                Q8_0 | Iq4Nl => 9,
+                _ => 321,
+            };
+            let cols = blocks * ty.block_size() as usize;
+            let stride = blocks * ty.block_bytes() as usize;
+            let mut bytes = vec![0u8; 3 * stride];
+            for (i, b) in bytes
+                .chunks_exact_mut(ty.block_bytes() as usize)
+                .enumerate()
+            {
+                for (j, v) in b.iter_mut().enumerate() {
+                    *v = (i * 71 + j * 29 + j / 16) as u8;
+                }
+                let scale = if ty == Q6K { 208 } else { 0 };
+                b[scale..scale + 2].copy_from_slice(&(0x3000 + (i % 256) as u16).to_le_bytes());
+                if matches!(ty, Q4K | Q5K) {
+                    b[2..4].copy_from_slice(&0x3400u16.to_le_bytes());
+                } else if ty == F32 {
+                    b.copy_from_slice(&(i as f32 - 400.).to_le_bytes());
+                }
+            }
+            // A basis vector isolates one decoded weight, including both halves
+            // of a packed byte and the last incomplete group of 64 lanes.
+            let mut inputs = vec![0.; cols * cols];
+            for i in 0..cols {
+                inputs[i * cols + i] = 1.;
+            }
+            let mut outputs = vec![f32::NAN; cols * 3];
+            gpu.dispatch(None, ty, &bytes, cols, &inputs, cols, &mut outputs)
+                .unwrap();
+            let mut row = vec![0.; cols];
+            for (r, raw) in bytes.chunks_exact(stride).enumerate() {
+                tachyon_formats::dequantize_row_into(ty, raw, &mut row).unwrap();
+                for (col, &expected) in row.iter().enumerate() {
+                    assert_eq!(outputs[col * 3 + r], expected, "{ty:?} row {r} col {col}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_output_scattered_across_dispatches() {
+        let gpu = Vulkan::new().unwrap();
+        let rows = 65537;
+        let bytes: Vec<_> = (0..rows).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let mut out = vec![0.; 2 * rows];
+        gpu.dispatch(Some(0), F32, &bytes, 1, &[1., -1.], 2, &mut out)
+            .unwrap();
+        for i in 0..rows {
+            assert_eq!((out[i], out[i + rows]), (i as f32, -(i as f32)));
+        }
+        assert!(
+            gpu.dispatch(None, Q4K, &bytes, 1, &[1.], 1, &mut out)
+                .is_err()
+        );
+    }
+}

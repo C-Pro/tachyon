@@ -199,6 +199,8 @@ impl Kernels for Cpu {
 pub fn available() -> Vec<&'static str> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut sets = vec!["cpu"];
+    #[cfg(feature = "vulkan")]
+    sets.push("vulkan");
     #[cfg(target_arch = "aarch64")]
     if crate::neon::supported() {
         sets.push("neon-i8");
@@ -209,6 +211,8 @@ pub fn available() -> Vec<&'static str> {
 pub fn create(name: &str) -> Result<Box<dyn Kernels>, Error> {
     match name {
         "cpu" => Ok(Box::new(Cpu)),
+        #[cfg(feature = "vulkan")]
+        "vulkan" => Ok(Box::new(crate::vulkan::Vulkan::new()?)),
         #[cfg(target_arch = "aarch64")]
         "neon-i8" => Ok(Box::new(crate::neon::NeonI8::new()?)),
         other => Err(Error::InvalidConfig(format!(

@@ -16,6 +16,8 @@ mod prefetch;
 pub mod reference;
 #[cfg(feature = "mesh")]
 pub mod stage;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 pub mod weights;
 
 use std::path::Path;
