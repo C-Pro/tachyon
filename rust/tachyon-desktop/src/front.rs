@@ -115,6 +115,7 @@ pub fn access(cfg: &Config, open: bool) -> gate::Access {
         clients,
         open,
         page: false,
+        agents: (cfg.share_agents && !cfg.share_token.is_empty()).then(|| cfg.share_token.clone()),
     }
 }
 
@@ -197,6 +198,16 @@ impl gate::Upstream for Upstream {
 
     fn oversized(&self, client: &str, path: &str, len: usize) {
         note_oversized(&self.app.state::<App>(), client, path, len);
+    }
+
+    fn agent(
+        &self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> BoxFuture<(u16, serde_json::Value)> {
+        let (app, method, path) = (self.app.clone(), method.to_string(), path.to_string());
+        Box::pin(async move { crate::app::agent_http(app, &method, &path, &body).await })
     }
 }
 

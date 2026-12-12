@@ -1303,6 +1303,8 @@ const agentPage = {
   active: null,
   kinds: null,
   frame: 0,
+  opening: 0,
+  synced: 0,
   async show() {
     if (!this.ready) {
       this.ready = true;
@@ -1332,21 +1334,48 @@ const agentPage = {
         ta.style.height = "auto";
         this.send(text);
       });
-      // A tool the user folded stays folded.
-      this.el.addEventListener("toggle", (e) => {
-        const k = e.target.dataset?.key;
+      // A tool the user folded or opened stays so. A click, not the toggle
+      // event: repaints toggle too.
+      this.el.addEventListener("click", (e) => {
+        const d = e.target.closest("summary")?.parentElement;
+        const k = d?.dataset.key;
         const s = this.current();
-        if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = e.target.open;
+        if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
       }, true);
     }
     if (!this.kinds) {
       try { this.kinds = await invoke("acp_agents"); } catch (e) { this.kinds = { agents: [], missing: [errText(e)], cwd: "" }; }
     }
+    await this.sync();
     this.renderAll();
     $("#acp-text").focus();
   },
-  tick() { this.hint(); },
+  tick() {
+    this.hint();
+    if (Date.now() - this.synced > 3000) this.sync().then(() => this.renderAll());
+  },
   current() { return this.list.find((s) => s.id === this.active) || null; },
+  /* Sessions live in the app, not the page: a phone may have opened one. */
+  async sync() {
+    if (this.opening) return;
+    this.synced = Date.now();
+    let all;
+    try { all = await invoke("acp_sessions"); } catch { return; }
+    for (const m of all) {
+      const s = this.list.find((x) => x.key === m.key);
+      if (s) { if (m.title) s.title = m.title; continue; }
+      this.follow(this.add({ key: m.key, name: m.name, cwd: m.cwd, title: m.title || "Session" }), false);
+    }
+  },
+  add({ key = null, name, cwd, title }) {
+    const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false };
+    this.list.unshift(s);
+    this.list.sort((a, b) => (b.key ?? Infinity) - (a.key ?? Infinity));
+    return s;
+  },
+  follow(s) {
+    AC.follow(s.st, (after) => invoke("acp_events", { key: s.key, after }), () => this.schedule(), () => s.gone);
+  },
   hint() {
     const s = this.current();
     const go = $("#acp-go");
@@ -1354,7 +1383,7 @@ const agentPage = {
     const busy = !!(s?.st.busy && s.key);
     const label = busy ? "Stop" : "Send";
     if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !busy); }
-    const t = s?.st.ended ? "The agent stopped. Start a new session to go on." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "";
+    const t = s?.st.ended ? "This session is over. Type to start a new one." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "";
     if ($("#acp-hint").textContent !== t) $("#acp-hint").textContent = t;
   },
   renderAll() {
@@ -1402,21 +1431,19 @@ const agentPage = {
   },
   /* Opens a session of the agent and folder picked on the start card. */
   async open() {
-    const agent = $("#acp-agent")?.value || this.kinds?.agents[0]?.id;
-    const cwd = $("#acp-cwd")?.value.trim() || "";
+    const agent = $("#acp-agent")?.value || S.acpAgent || this.kinds?.agents[0]?.id;
+    const cwd = $("#acp-cwd")?.value.trim() ?? S.acpCwd ?? "";
     if (!agent) throw new Error("No agent to run.");
     S.acpAgent = agent;
     S.acpCwd = cwd;
     const name = this.kinds.agents.find((a) => a.id === agent)?.name || agent;
-    const s = { id: Date.now(), key: null, name, cwd: cwd || "~", title: "New session", st: AC.session() };
+    const s = this.add({ name, cwd: cwd || "~", title: "New session" });
     s.st.busy = true;
-    s.st.status = `Starting ${name}`;
-    this.list.unshift(s);
+    s.st.status = `Starting ${name}; a stopped server loads the model first`;
     this.active = s.id;
     this.renderAll();
-    const on = new window.__TAURI__.core.Channel();
-    on.onmessage = (ev) => { AC.apply(s.st, ev); this.schedule(); };
-    const start = (trustForeign) => invoke("acp_open", { agent, cwd: cwd || null, trustForeign, on });
+    const start = (trustForeign) => invoke("acp_open", { agent, cwd: cwd || null, trustForeign });
+    this.opening += 1;
     try {
       let out = await start(false);
       if (out.confirm) {
@@ -1424,10 +1451,11 @@ const agentPage = {
         out = await start(true);
       }
       s.key = out.key;
+      s.id = `k${out.key}`;
       s.cwd = out.cwd;
-      s.st.options = out.info?.session?.configOptions || [];
-      s.st.busy = false;
+      this.active = s.id;
       s.st.status = "";
+      this.follow(s);
       return s;
     } catch (e) {
       s.st.busy = false;
@@ -1435,6 +1463,7 @@ const agentPage = {
       s.st.items.push({ type: "note", level: "err", text: errText(e) });
       throw e;
     } finally {
+      this.opening -= 1;
       this.renderAll();
     }
   },
@@ -1444,7 +1473,7 @@ const agentPage = {
       if (!s || s.st.ended) s = await this.open();
     } catch { return; }
     if (s.title === "New session") s.title = text.replace(/\s+/g, " ").slice(0, 48);
-    AC.userMessage(s.st, text);
+    s.st.busy = true;
     this.renderAll();
     try {
       await invoke("acp_prompt", { key: s.key, text });
@@ -1460,21 +1489,20 @@ agentPage.el.addEventListener("click", async (e) => {
   if (!b || b.disabled) return;
   const s = agentPage.current();
   if (b.dataset.act === "acp-new") { agentPage.active = null; return agentPage.renderAll(); }
-  if (b.dataset.act === "acp-open") { agentPage.active = Number(b.dataset.id); return agentPage.renderAll(); }
+  if (b.dataset.act === "acp-open") { agentPage.active = b.dataset.id; return agentPage.renderAll(); }
   if (!s) return;
   if (b.dataset.act === "acp-answer") {
     const id = JSON.parse(b.dataset.ask);
-    for (const t of Object.values(s.st.tools)) if (t.ask && JSON.stringify(t.ask.id) === JSON.stringify(id)) t.ask = null;
+    AC.apply(s.st, { kind: "answered", id });
     agentPage.renderAll();
     return invoke("acp_answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast("error", errText(err)));
   }
   if (b.dataset.act === "acp-close") {
-    if (s.key && !s.st.ended) {
-      if (s.st.busy && !(await ask({ title: `End ${s.name}?`, body: "It is still working; ending stops it.", ok: "End", danger: true }))) return;
-      invoke("acp_close", { key: s.key }).catch(() => {});
-      s.st.ended = { code: null, stderr: "" };
-      s.st.busy = false;
-    } else {
+    if (!s.st.ended && s.st.busy && !(await ask({ title: `End ${s.name}?`, body: "It is still working; ending stops it.", ok: "End", danger: true }))) return;
+    // A stopped agent's session stays in the app until it is closed too.
+    if (s.key != null) invoke("acp_close", { key: s.key }).catch(() => {});
+    if (s.st.ended) {
+      s.gone = true;
       agentPage.list = agentPage.list.filter((x) => x !== s);
       agentPage.active = agentPage.list[0]?.id ?? null;
     }
@@ -1785,6 +1813,7 @@ const prefsPage = {
             <div class="row"><span class="mono selectable">${esc(sh.token.slice(0, 6))}...${esc(sh.token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-token" title="Copy">${ICON.copy}</button><button class="btn ghost" data-act="share-new">New token</button></div>
             <div class="small muted">Phone</div>
             <div class="row"><span class="small">Scan the code with a phone camera, or copy the link.</span><button class="btn icon ghost" data-act="share-copy-phone" title="Copy the phone link (it holds the token)">${ICON.copy}</button></div>
+            <div class="row small"><label class="switch"><input type="checkbox" id="share-agents" ${sh.agents ? "checked" : ""}><span></span></label><span>Coding agents: the share token can also run omp or Claude Code here, in your folders, from the phone app or page. Other client tokens cannot. The share is plain HTTP: use it on a network you trust, or over Tailscale.</span></div>
             <div class="row small muted">Port <input type="number" id="share-port" min="1024" max="65535" value="${sh.port}" style="width:90px"><button class="btn ghost" data-act="share-port">Apply</button></div>
           </div>
           ${sh.qr ? `<div class="qr" title="Opens the phone page with the token">${sh.qr}</div>` : ""}
@@ -1823,6 +1852,7 @@ prefsPage.el.addEventListener("change", async (e) => {
   const t = e.target;
   if (t.id === "login") { await run(() => invoke("autostart_set", { on: t.checked })); return prefsPage.show(); }
   if (t.id === "share-on") { await run(() => invoke("share_set", { on: t.checked, port: S.share.port, newToken: false })); return prefsPage.share(); }
+  if (t.id === "share-agents") { await run(() => invoke("share_set", { on: S.share.on, port: S.share.port, newToken: false, agents: t.checked })); return prefsPage.share(); }
   if (t.id === "update-daily") { await run(() => invoke("prefs_set", { prefs: { update_check: t.checked } })); S.prefs.update_check = t.checked; }
 });
 prefsPage.el.addEventListener("click", async (e) => {

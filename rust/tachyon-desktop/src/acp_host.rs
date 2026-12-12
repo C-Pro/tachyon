@@ -1,15 +1,24 @@
 //! An ACP host: runs a coding agent (omp, Claude Code through its adapter)
 //! as a child process and speaks the Agent Client Protocol to it, JSON-RPC
-//! 2.0 with one message per line on stdin and stdout. Every session sends
-//! its events to a [`Sink`] as JSON: the window renders them, and the same
-//! events can travel to a phone. Nothing here knows about Tauri.
+//! 2.0 with one message per line on stdin and stdout. Nothing here knows
+//! about Tauri.
+//!
+//! Each session keeps a numbered log of its events. Readers ask for the
+//! events after the last number they saw ([`Host::wait`]), so the window, a
+//! phone on a flaky network and a browser read the same session, and any
+//! of them can pick up a session another one started.
 //!
 //! Events, by `kind`:
+//! - `opened`: first in every log: what the agent said about itself and the
+//!   session (`info`), with the session's config options.
 //! - `update`: an ACP `session/update`, as the agent sent it (`update`), less
 //!   the `rawOutput` of tool calls: a renderer reads `content`, and a shell
 //!   tool's raw output carries a trace many times its size.
 //! - `permission`: the agent asks before a tool call (`id`, `toolCall`,
 //!   `options`); [`Host::answer`] replies.
+//! - `prompt`: the user's message (`text`), from whichever reader sent it.
+//! - `answered`: a permission request was answered (`id`, `option`, null
+//!   when declined), so other readers drop its buttons.
 //! - `turn`: a prompt ended, with `stopReason` and `usage`, or `error`.
 //! - `exit`: the agent stopped, with its exit `code` and the end of `stderr`.
 //!
@@ -24,9 +33,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-pub type Sink = Arc<dyn Fn(Value) + Send + Sync>;
+use std::time::{Duration, Instant};
 
 /// How to start an agent.
 pub struct Spec {
@@ -39,6 +46,9 @@ pub struct Spec {
 }
 
 const STOPPED: &str = "The agent has stopped.";
+const CLOSED: &str = "That agent session is closed.";
+/// Events kept per session; a reader further behind is told of the gap.
+const KEEP: usize = 50_000;
 /// Lines of stderr kept for the exit event and start errors.
 const TAIL: usize = 40;
 
@@ -57,10 +67,47 @@ struct Session {
     id: OnceLock<String>,
     busy: AtomicBool,
     stderr: Arc<Mutex<VecDeque<String>>>,
-    sink: Sink,
+    log: Mutex<Log>,
+    changed: tokio::sync::Notify,
+    /// `agent`, `name`, `cwd`, `title`, `started`: for the list of sessions.
+    meta: Mutex<Value>,
+}
+
+#[derive(Default)]
+struct Log {
+    /// Number of the first event kept.
+    first: u64,
+    events: VecDeque<Value>,
 }
 
 impl Session {
+    fn emit(&self, ev: Value) {
+        {
+            let mut log = self.log.lock().unwrap();
+            log.events.push_back(ev);
+            if log.events.len() > KEEP {
+                log.events.pop_front();
+                log.first += 1;
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// The events numbered `after` and up, and the number to ask for next.
+    fn since(&self, after: u64) -> Value {
+        let log = self.log.lock().unwrap();
+        let from = after.max(log.first);
+        let skip = (from - log.first) as usize;
+        let events: Vec<Value> = log.events.iter().skip(skip).cloned().collect();
+        json!({
+            "events": events,
+            "next": log.first + log.events.len() as u64,
+            "gap": after < log.first,
+            "busy": self.busy.load(Ordering::SeqCst),
+            "ended": self.gone.load(Ordering::SeqCst),
+        })
+    }
+
     fn send(&self, msg: &Value) -> Result<(), String> {
         let mut line = msg.to_string();
         line.push('\n');
@@ -115,14 +162,14 @@ impl Session {
             (Some("session/update"), None) => {
                 let mut update = msg["params"]["update"].take();
                 strip(&mut update);
-                (self.sink)(json!({ "kind": "update", "update": update }));
+                self.emit(json!({ "kind": "update", "update": update }));
             }
             (Some(_), None) => {}
             (Some("session/request_permission"), Some(id)) => {
                 let mut call = msg["params"]["toolCall"].take();
                 strip(&mut call);
                 self.asks.lock().unwrap().push(id.clone());
-                (self.sink)(json!({
+                self.emit(json!({
                     "kind": "permission",
                     "id": id,
                     "toolCall": call,
@@ -216,7 +263,8 @@ impl Host {
     /// agent has answered both, which can take a while: omp checks the model
     /// first. Returns the session's key and what the agent said about itself
     /// (`agent`) and the session (`session`: its id, modes, config options).
-    pub fn start(&self, spec: &Spec, sink: Sink) -> Result<(u32, Value), String> {
+    /// `meta` describes the session in [`Host::list`].
+    pub fn start(&self, spec: &Spec, meta: Value) -> Result<(u32, Value), String> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
@@ -250,7 +298,9 @@ impl Host {
             id: OnceLock::new(),
             busy: AtomicBool::new(false),
             stderr: Arc::new(Mutex::new(VecDeque::new())),
-            sink,
+            log: Mutex::new(Log::default()),
+            changed: tokio::sync::Notify::new(),
+            meta: Mutex::new(meta),
         });
         let (err_done, err_seen) = mpsc::channel::<()>();
         let tail = session.stderr.clone();
@@ -291,7 +341,7 @@ impl Host {
                 }
             }
             s.asks.lock().unwrap().clear();
-            (s.sink)(json!({ "kind": "exit", "code": code, "stderr": s.tail(TAIL) }));
+            s.emit(json!({ "kind": "exit", "code": code, "stderr": s.tail(TAIL) }));
         });
 
         let opened = (|| {
@@ -322,6 +372,18 @@ impl Host {
         match opened {
             Ok(info) => {
                 let key = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+                {
+                    let mut meta = session.meta.lock().unwrap();
+                    meta["key"] = key.into();
+                    meta["started"] = crate::watch::unix_now().into();
+                }
+                // Before anything the agent sent while it opened the session.
+                session
+                    .log
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push_front(json!({ "kind": "opened", "info": info }));
                 self.open.lock().unwrap().insert(key, session);
                 Ok((key, info))
             }
@@ -345,7 +407,54 @@ impl Host {
             .unwrap()
             .get(&key)
             .cloned()
-            .ok_or_else(|| "That agent session is closed.".into())
+            .ok_or_else(|| CLOSED.into())
+    }
+
+    /// The open sessions, newest first: their `meta`, and whether each is
+    /// working or has stopped.
+    pub fn list(&self) -> Vec<Value> {
+        let mut all: Vec<Value> = self
+            .open
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| {
+                let mut m = s.meta.lock().unwrap().clone();
+                m["busy"] = s.busy.load(Ordering::SeqCst).into();
+                m["ended"] = s.gone.load(Ordering::SeqCst).into();
+                m
+            })
+            .collect();
+        all.sort_by_key(|m| std::cmp::Reverse(m["key"].as_u64().unwrap_or(0)));
+        all
+    }
+
+    /// The events of session `key` from number `after` on, without waiting.
+    #[cfg(test)]
+    fn events(&self, key: u32, after: u64) -> Result<Value, String> {
+        Ok(self.get(key)?.since(after))
+    }
+
+    /// The events of session `key` from number `after` on: `events`, `next`
+    /// (the number to ask for next), `gap` (some were dropped), `busy`,
+    /// `ended`. Waits up to `limit` for one when there are none yet.
+    pub async fn wait(&self, key: u32, after: u64, limit: Duration) -> Result<Value, String> {
+        let s = self.get(key)?;
+        let end = Instant::now() + limit;
+        loop {
+            let changed = s.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let r = s.since(after);
+            let now = Instant::now();
+            if r["events"].as_array().is_some_and(|e| !e.is_empty())
+                || r["ended"] == true
+                || now >= end
+            {
+                return Ok(r);
+            }
+            let _ = tokio::time::timeout(end - now, changed).await;
+        }
     }
 
     /// Sends a message. The answer streams as `update` events and ends with
@@ -355,6 +464,20 @@ impl Host {
         if s.busy.swap(true, Ordering::SeqCst) {
             return Err("The agent is still working on the last message.".into());
         }
+        {
+            let mut meta = s.meta.lock().unwrap();
+            if meta["title"].as_str().unwrap_or_default().is_empty() {
+                meta["title"] = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+                    .into();
+            }
+        }
+        s.emit(json!({ "kind": "prompt", "text": text }));
         let rx = s.call(
             "session/prompt",
             json!({ "sessionId": s.sid(), "prompt": [{ "type": "text", "text": text }] }),
@@ -368,7 +491,7 @@ impl Host {
                 Err(_) => json!({ "kind": "turn", "error": STOPPED }),
             };
             s.busy.store(false, Ordering::SeqCst);
-            (s.sink)(ev);
+            s.emit(ev);
         });
         Ok(())
     }
@@ -388,7 +511,9 @@ impl Host {
             Some(o) => json!({ "outcome": "selected", "optionId": o }),
             None => json!({ "outcome": "cancelled" }),
         };
-        s.reply(id, outcome)
+        s.reply(id, outcome)?;
+        s.emit(json!({ "kind": "answered", "id": id, "option": option }));
+        Ok(())
     }
 
     /// Stops the running turn. Open permission requests are answered as
@@ -398,6 +523,7 @@ impl Host {
         let asks: Vec<Value> = s.asks.lock().unwrap().drain(..).collect();
         for id in &asks {
             let _ = s.reply(id, json!({ "outcome": "cancelled" }));
+            s.emit(json!({ "kind": "answered", "id": id, "option": null }));
         }
         s.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": s.sid() } }))
     }
@@ -433,6 +559,41 @@ impl Host {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn a_reader_waits_for_the_next_event_and_resumes_by_number() {
+        let host = Host::default();
+        let (key, _) = start(&host);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let first = rt
+            .block_on(host.wait(key, 0, Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(first["events"][0]["kind"], "opened");
+        let next = first["next"].as_u64().unwrap();
+        let t = Instant::now();
+        let none = rt
+            .block_on(host.wait(key, next, Duration::from_millis(150)))
+            .unwrap();
+        assert!(
+            none["events"].as_array().unwrap().is_empty()
+                && t.elapsed() >= Duration::from_millis(150)
+        );
+        host.prompt(key, "do it").unwrap();
+        let more = rt
+            .block_on(host.wait(key, next, Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(more["events"][0]["kind"], "prompt");
+        assert_eq!(more["busy"], true);
+        host.close(key);
+        assert_eq!(
+            rt.block_on(host.wait(key, 0, Duration::from_secs(1)))
+                .unwrap_err(),
+            CLOSED
+        );
+    }
+
     use super::*;
     use std::time::Instant;
 
@@ -460,9 +621,7 @@ while IFS= read -r line; do
 done
 "#;
 
-    fn start(host: &Host) -> (u32, Value, Arc<Mutex<Vec<Value>>>) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let e = events.clone();
+    fn start(host: &Host) -> (u32, Value) {
         let spec = Spec {
             program: "sh".into(),
             args: vec!["-c".into(), FAKE.into()],
@@ -470,32 +629,37 @@ done
             cwd: std::env::temp_dir(),
             path: std::env::var("PATH").unwrap_or_default(),
         };
-        let (key, info) = host
-            .start(&spec, Arc::new(move |v| e.lock().unwrap().push(v)))
-            .expect("the fake agent starts");
-        (key, info, events)
+        host.start(&spec, json!({ "name": "fake" }))
+            .expect("the fake agent starts")
     }
 
-    fn wait_for(events: &Mutex<Vec<Value>>, kind: &str) -> Value {
+    fn all(host: &Host, key: u32) -> Vec<Value> {
+        host.events(key, 0).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn wait_for(host: &Host, key: u32, kind: &str) -> Value {
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
-            if let Some(v) = events.lock().unwrap().iter().find(|v| v["kind"] == kind) {
-                return v.clone();
+            if let Some(v) = all(host, key).into_iter().find(|v| v["kind"] == kind) {
+                return v;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("no {kind} event in {:?}", events.lock().unwrap());
+        panic!("no {kind} event in {:?}", all(host, key));
     }
 
     #[test]
     fn a_turn_streams_asks_and_ends_with_the_chosen_option() {
         let host = Host::default();
-        let (key, info, events) = start(&host);
+        let (key, info) = start(&host);
         assert_eq!(info["agent"]["name"], "fake");
         assert_eq!(info["session"]["sessionId"], "s1");
         host.prompt(key, "do it").unwrap();
         assert!(host.prompt(key, "again").is_err(), "one turn at a time");
-        let ask = wait_for(&events, "permission");
+        let ask = wait_for(&host, key, "permission");
         assert_eq!(ask["options"][0]["optionId"], "ok");
         assert!(ask["toolCall"].get("rawOutput").is_none());
         host.answer(key, &ask["id"], Some("ok")).unwrap();
@@ -503,25 +667,44 @@ done
             host.answer(key, &ask["id"], Some("ok")).is_err(),
             "answered once"
         );
-        let turn = wait_for(&events, "turn");
+        let turn = wait_for(&host, key, "turn");
         assert_eq!(turn["stopReason"], "end_turn");
-        let ev = events.lock().unwrap();
-        let updates: Vec<&Value> = ev.iter().filter(|v| v["kind"] == "update").collect();
-        assert_eq!(updates[0]["update"]["content"]["text"], "hi");
-        assert!(updates[1]["update"].get("rawOutput").is_none());
-        drop(ev);
+        let ev = all(&host, key);
+        let kinds: Vec<&str> = ev.iter().map(|v| v["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "opened",
+                "prompt",
+                "update",
+                "update",
+                "permission",
+                "answered",
+                "turn"
+            ]
+        );
+        assert_eq!(ev[0]["info"]["session"]["sessionId"], "s1");
+        assert_eq!(ev[2]["update"]["content"]["text"], "hi");
+        assert!(ev[3]["update"].get("rawOutput").is_none());
+        let list = host.list();
+        assert_eq!(
+            (list[0]["title"].as_str(), list[0]["name"].as_str()),
+            (Some("do it"), Some("fake"))
+        );
         host.prompt(key, "and again").unwrap();
         host.close(key);
+        assert!(host.list().is_empty());
     }
 
     #[test]
     fn cancel_declines_open_questions_and_ends_the_turn() {
         let host = Host::default();
-        let (key, _, events) = start(&host);
+        let (key, _) = start(&host);
         host.prompt(key, "do it").unwrap();
-        wait_for(&events, "permission");
+        wait_for(&host, key, "permission");
         host.cancel(key).unwrap();
-        assert_eq!(wait_for(&events, "turn")["stopReason"], "cancelled");
+        assert_eq!(wait_for(&host, key, "turn")["stopReason"], "cancelled");
+        assert_eq!(wait_for(&host, key, "answered")["option"], Value::Null);
         host.close(key);
         assert!(host.prompt(key, "x").is_err(), "closed");
     }
@@ -529,7 +712,7 @@ done
     #[test]
     fn options_change_through_the_agent() {
         let host = Host::default();
-        let (key, _, _) = start(&host);
+        let (key, _) = start(&host);
         let opts = host.set_option(key, "mode", "plan").unwrap();
         assert_eq!(opts[0]["currentValue"], "plan");
         host.close(key);
@@ -538,12 +721,13 @@ done
     #[test]
     fn an_agent_that_dies_reports_why() {
         let host = Host::default();
-        let (key, _, events) = start(&host);
+        let (key, _) = start(&host);
         host.prompt(key, "please exit").unwrap();
-        let exit = wait_for(&events, "exit");
+        let exit = wait_for(&host, key, "exit");
         assert_eq!(exit["code"], 3);
         assert!(exit["stderr"].as_str().unwrap().contains("boom: no model"));
-        assert_eq!(wait_for(&events, "turn")["error"], STOPPED);
+        assert_eq!(wait_for(&host, key, "turn")["error"], STOPPED);
+        assert_eq!(host.events(key, 0).unwrap()["ended"], true);
     }
 
     #[test]
@@ -556,7 +740,7 @@ done
             cwd: std::env::temp_dir(),
             path: std::env::var("PATH").unwrap_or_default(),
         };
-        let err = host.start(&spec, Arc::new(|_| {})).unwrap_err();
+        let err = host.start(&spec, json!({})).unwrap_err();
         assert!(
             err.contains(STOPPED) && err.contains("no such model"),
             "{err}"

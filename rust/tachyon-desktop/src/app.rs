@@ -1634,10 +1634,9 @@ fn acp_found(path: &str) -> acp::Found {
 
 /// The ACP agents the Agent page can run, and why others cannot. Writes
 /// nothing; opening one writes its profile.
-#[tauri::command]
-pub async fn acp_agents(state: State<'_, App>) -> Res<serde_json::Value> {
+fn acp_kinds(state: &App) -> serde_json::Value {
     let cfg = state.store.get();
-    let t = agent_target(&state, &cfg);
+    let t = agent_target(state, &cfg);
     let found = acp_found(&state.path_env());
     let doc = acp::document(&t, &state.data_dir.join("agents/omp"), &found);
     let agents: Vec<serde_json::Value> = doc["agents"]
@@ -1646,7 +1645,15 @@ pub async fn acp_agents(state: State<'_, App>) -> Res<serde_json::Value> {
         .flatten()
         .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"] }))
         .collect();
-    Ok(serde_json::json!({ "agents": agents, "missing": doc["missing"], "cwd": cfg.agent_cwd }))
+    let cwd = agent_cwd(&cfg, None)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    serde_json::json!({ "agents": agents, "missing": doc["missing"], "cwd": cwd })
+}
+
+#[tauri::command]
+pub async fn acp_agents(state: State<'_, App>) -> Res<serde_json::Value> {
+    Ok(acp_kinds(&state))
 }
 
 #[derive(Serialize)]
@@ -1660,20 +1667,18 @@ pub struct AcpOpened {
     cwd: String,
 }
 
-/// Starts ACP agent `agent` (an id from [`acp_agents`]) in `cwd` and opens a
-/// session. Its events arrive on `on` ([`crate::acp_host`]), starting with
-/// `status` while a stopped local server loads the model.
-#[tauri::command]
-pub async fn acp_open(
-    app: AppHandle,
-    agent: String,
+/// Starts ACP agent `agent` (an id from [`acp_kinds`]) in `cwd`, after a
+/// stopped local server has loaded the model, and opens a session. Its events
+/// are read with [`acp_events`].
+async fn acp_start(
+    app: &AppHandle,
+    agent: &str,
     cwd: Option<String>,
-    trust_foreign: Option<bool>,
-    on: tauri::ipc::Channel<serde_json::Value>,
+    trust_foreign: bool,
 ) -> Res<AcpOpened> {
     let state = app.state::<App>();
     let cfg = state.store.get();
-    if foreign_server(&state, &cfg) && !trust_foreign.unwrap_or(false) {
+    if foreign_server(&state, &cfg) && !trust_foreign {
         return Ok(AcpOpened {
             key: None,
             confirm: Some(foreign_confirm(&state, &cfg)),
@@ -1682,18 +1687,11 @@ pub async fn acp_open(
         });
     }
     let cwd = agent_cwd(&cfg, cwd)?;
-    let sink: crate::acp_host::Sink = Arc::new(move |v| {
-        let _ = on.send(v);
-    });
-    let status = {
-        let sink = sink.clone();
-        move |text: &str| sink(serde_json::json!({ "kind": "status", "text": text }))
-    };
-    wait_for_server(&state, &cfg, &status).await?;
+    wait_for_server(&state, &cfg).await?;
     let doc = agent_descriptors(&state, true)?;
     let entry = doc["agents"]
         .as_array()
-        .and_then(|a| a.iter().find(|x| x["id"] == agent.as_str()))
+        .and_then(|a| a.iter().find(|x| x["id"] == agent))
         .cloned()
         .ok_or_else(|| {
             let missing: Vec<&str> = doc["missing"]
@@ -1723,9 +1721,15 @@ pub async fn acp_open(
         cwd: cwd.clone(),
         path: state.path_env(),
     };
+    let meta = serde_json::json!({
+        "agent": agent,
+        "name": entry["name"],
+        "cwd": cwd.display().to_string(),
+        "title": "",
+    });
     let handle = app.clone();
     let (key, info) = tauri::async_runtime::spawn_blocking(move || {
-        handle.state::<crate::acp_host::Host>().start(&spec, sink)
+        handle.state::<crate::acp_host::Host>().start(&spec, meta)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1737,13 +1741,36 @@ pub async fn acp_open(
     })
 }
 
-/// Starts a stopped local server for an agent and waits until it is ready,
-/// saying so through `status`.
-async fn wait_for_server(
-    state: &App,
-    cfg: &Config,
-    status: &(dyn Fn(&str) + Send + Sync),
-) -> Res<()> {
+#[tauri::command]
+pub async fn acp_open(
+    app: AppHandle,
+    agent: String,
+    cwd: Option<String>,
+    trust_foreign: Option<bool>,
+) -> Res<AcpOpened> {
+    acp_start(&app, &agent, cwd, trust_foreign.unwrap_or(false)).await
+}
+
+/// How long a read of a session's events waits for one: short enough for a
+/// phone's connection and proxies, long enough to be cheap.
+const EVENTS_WAIT: Duration = Duration::from_secs(25);
+
+/// Events of session `key` from number `after` on ([`crate::acp_host`]).
+#[tauri::command]
+pub async fn acp_events(app: AppHandle, key: u32, after: u64) -> Res<serde_json::Value> {
+    app.state::<crate::acp_host::Host>()
+        .wait(key, after, EVENTS_WAIT)
+        .await
+}
+
+/// Every open agent session, whoever started it.
+#[tauri::command]
+pub async fn acp_sessions(app: AppHandle) -> Res<Vec<serde_json::Value>> {
+    Ok(app.state::<crate::acp_host::Host>().list())
+}
+
+/// Starts a stopped local server for an agent and waits until it is ready.
+async fn wait_for_server(state: &App, cfg: &Config) -> Res<()> {
     let remote = !remote_base(&cfg.remote_url).is_empty();
     match state.server.phase() {
         Phase::Ready | Phase::External => return Ok(()),
@@ -1759,7 +1786,6 @@ async fn wait_for_server(
             }
         }
     }
-    status("Starting the server; the agent starts when the model is loaded.");
     let deadline = Instant::now() + Duration::from_secs(900);
     while Instant::now() < deadline {
         match state.server.phase() {
@@ -1792,8 +1818,7 @@ pub async fn acp_cancel(app: AppHandle, key: u32) -> Res<()> {
     app.state::<crate::acp_host::Host>().cancel(key)
 }
 
-#[tauri::command]
-pub async fn acp_option(
+async fn acp_set(
     app: AppHandle,
     key: u32,
     option: String,
@@ -1808,9 +1833,88 @@ pub async fn acp_option(
 }
 
 #[tauri::command]
+pub async fn acp_option(
+    app: AppHandle,
+    key: u32,
+    option: String,
+    value: String,
+) -> Res<serde_json::Value> {
+    acp_set(app, key, option, value).await
+}
+
+#[tauri::command]
 pub async fn acp_close(app: AppHandle, key: u32) -> Res<()> {
     app.state::<crate::acp_host::Host>().close(key);
     Ok(())
+}
+
+/// `/agent/...` through the network share: the Agent page's commands, for
+/// the phone app and the phone page. The gate lets in only the share token,
+/// and only while coding agents are shared ([`crate::gate::Access::agents`]).
+/// Answers a status and a JSON body; errors are `{"error": {"message"}}` as
+/// the server's own.
+pub async fn agent_http(
+    app: AppHandle,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    use serde_json::json;
+    let fail = |status: u16, m: &str| {
+        (
+            status,
+            json!({ "error": { "type": "agent_error", "message": m } }),
+        )
+    };
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let arg = |k: &str| {
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(a, _)| *a == k)
+            .map(|(_, v)| v.to_string())
+    };
+    let b: serde_json::Value = serde_json::from_slice(body).unwrap_or(json!({}));
+    let key = b["key"]
+        .as_u64()
+        .or_else(|| arg("key").and_then(|k| k.parse().ok()))
+        .unwrap_or(0) as u32;
+    let text = |k: &str| b[k].as_str().map(String::from);
+    let host = app.state::<crate::acp_host::Host>();
+    let done = |r: Res<()>| r.map(|_| json!({}));
+    let r: Res<serde_json::Value> = match (method, route) {
+        ("GET", "/agent/agents") => Ok(acp_kinds(&app.state::<App>())),
+        ("GET", "/agent/sessions") => Ok(json!(host.list())),
+        ("GET", "/agent/events") => {
+            let after = arg("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            host.wait(key, after, EVENTS_WAIT).await
+        }
+        ("POST", "/agent/open") => {
+            let agent = text("agent").unwrap_or_default();
+            acp_start(&app, &agent, text("cwd"), b["trust"] == true)
+                .await
+                .and_then(|o| serde_json::to_value(o).map_err(|e| e.to_string()))
+        }
+        ("POST", "/agent/prompt") => done(host.prompt(key, &text("text").unwrap_or_default())),
+        ("POST", "/agent/answer") => done(host.answer(key, &b["id"], b["option"].as_str())),
+        ("POST", "/agent/cancel") => done(host.cancel(key)),
+        ("POST", "/agent/option") => {
+            let (o, v) = (
+                text("option").unwrap_or_default(),
+                text("value").unwrap_or_default(),
+            );
+            acp_set(app.clone(), key, o, v).await
+        }
+        ("POST", "/agent/close") => {
+            host.close(key);
+            Ok(json!({}))
+        }
+        _ => return fail(404, "No such agent request."),
+    };
+    match r {
+        Ok(v) => (200, v),
+        Err(e) => fail(400, &e),
+    }
 }
 
 #[derive(Serialize)]
@@ -2043,6 +2147,8 @@ pub struct ShareView {
     qr: String,
     error: Option<String>,
     remote: bool,
+    /// The share token may run coding agents here (`/agent/...`).
+    agents: bool,
 }
 
 #[tauri::command]
@@ -2067,6 +2173,7 @@ pub async fn share_get(state: State<'_, App>) -> Res<ShareView> {
         url,
         error,
         remote: !remote_base(&cfg.remote_url).is_empty(),
+        agents: cfg.share_agents,
     })
 }
 
@@ -2077,6 +2184,7 @@ pub async fn share_set(
     on: bool,
     port: u16,
     new_token: bool,
+    agents: Option<bool>,
 ) -> Res<()> {
     if port < 1024 {
         return Err("Use a port from 1024 up.".into());
@@ -2092,6 +2200,9 @@ pub async fn share_set(
         c.share_port = port;
         if new_token || c.share_token.is_empty() {
             c.share_token = config::random_token();
+        }
+        if let Some(a) = agents {
+            c.share_agents = a;
         }
     })?;
     reconcile_share(&app);

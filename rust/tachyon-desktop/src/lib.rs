@@ -209,6 +209,8 @@ pub fn run() {
             app::acp_prompt,
             app::acp_answer,
             app::acp_cancel,
+            app::acp_events,
+            app::acp_sessions,
             app::acp_option,
             app::acp_close,
             app::tern_state,

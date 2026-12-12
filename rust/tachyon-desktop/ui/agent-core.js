@@ -1,10 +1,10 @@
-/* A coding agent's session, built from ACP events (see acp_host.rs) and
+/* A coding agent's session, built from the events of acp_host.rs and
    rendered as HTML: the window's Agent page and the phone page share it.
    It needs chat-core.js for esc and markdown. */
 (() => {
   const { esc, render } = window.chatCore;
 
-  const session = () => ({ items: [], tools: {}, plan: null, usage: null, options: [], commands: [], busy: false, status: "", ended: null });
+  const session = () => ({ items: [], tools: {}, plan: null, usage: null, options: [], commands: [], busy: false, status: "", ended: null, agent: null });
 
   // Text chunks of one message arrive one by one; join them into the item
   // they continue.
@@ -27,6 +27,17 @@
   function apply(st, ev) {
     switch (ev.kind) {
       case "status": st.status = ev.text; break;
+      case "opened":
+        st.agent = ev.info?.agent || null;
+        st.options = ev.info?.session?.configOptions || [];
+        break;
+      case "prompt":
+        st.items.push({ type: "user", text: ev.text || "" });
+        st.busy = true;
+        break;
+      case "answered":
+        for (const t of Object.values(st.tools)) if (t.ask && JSON.stringify(t.ask.id) === JSON.stringify(ev.id)) t.ask = null;
+        break;
       case "update": {
         const u = ev.update || {};
         switch (u.sessionUpdate) {
@@ -65,7 +76,11 @@
       case "turn":
         st.busy = false;
         st.status = "";
-        for (const t of Object.values(st.tools)) t.ask = null;
+        // A turn that was stopped can leave tools without a last update.
+        for (const t of Object.values(st.tools)) {
+          t.ask = null;
+          if (t.status === "pending" || t.status === "in_progress") t.status = "stopped";
+        }
         if (ev.error) st.items.push({ type: "note", level: "err", text: ev.error });
         else if (ev.stopReason && ev.stopReason !== "end_turn") st.items.push({ type: "note", level: "", text: STOPS[ev.stopReason] || `Stopped: ${ev.stopReason}` });
         break;
@@ -78,9 +93,43 @@
 
   const STOPS = { cancelled: "Stopped.", max_tokens: "The answer hit the token limit.", max_turn_requests: "The agent hit its limit of model calls for one message.", refusal: "The model declined." };
 
-  function userMessage(st, text) {
-    st.items.push({ type: "user", text });
-    st.busy = true;
+  const CLOSED = "That agent session is closed.";
+
+  /* Reads a session's events until it ends or `stop()` says so. `read(after)`
+     asks for the events numbered `after` and up (acp_events, or GET
+     /agent/events), waiting a while for one; `changed()` repaints. A
+     failed read is retried: a phone's connection comes and goes. */
+  async function follow(st, read, changed, stop = () => false) {
+    let after = 0, fails = 0;
+    while (!stop()) {
+      let r;
+      try {
+        r = await read(after);
+        fails = 0;
+      } catch (e) {
+        const text = typeof e === "string" ? e : e?.message || String(e);
+        if (text.includes(CLOSED)) {
+          st.busy = false;
+          for (const t of Object.values(st.tools)) t.ask = null;
+          if (!st.ended) st.ended = { code: null, stderr: "", closed: true };
+          changed();
+          return;
+        }
+        st.offline = text;
+        changed();
+        fails += 1;
+        await new Promise((ok) => setTimeout(ok, Math.min(10000, 500 * 2 ** Math.min(fails, 5))));
+        continue;
+      }
+      if (stop()) return;
+      st.offline = "";
+      if (r.gap) st.items.push({ type: "note", level: "", text: "Earlier events of this session were dropped." });
+      for (const ev of r.events || []) apply(st, ev);
+      after = r.next;
+      st.busy = !!r.busy && !r.ended;
+      changed();
+      if (r.ended && !(r.events || []).length) return;
+    }
   }
 
   /* ---------- rendering ---------- */
@@ -96,7 +145,7 @@
     fetch: SVG('<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c2 2.2 2 8.8 0 11M8 2.5c-2 2.2-2 8.8 0 11"/>'),
     other: SVG('<path d="M6 3.5 3.5 6l3 3M10 7l3 3-2.5 2.5M9.5 3l-3 10"/>'),
   };
-  const STATE = { pending: "Waiting", in_progress: "Running", completed: "Done", failed: "Failed" };
+  const STATE = { pending: "Waiting", in_progress: "Running", completed: "Done", failed: "Failed", stopped: "Stopped" };
 
   // A line diff: common ends kept apart, the middle by LCS when small enough.
   function lineDiff(a, b) {
@@ -197,14 +246,16 @@
       else if (it.type === "tool") parts.push(`<div class="msg" data-key="i${i}">${toolHtml(st.tools[it.id], cwd)}</div>`);
       else if (it.type === "note") parts.push(`<div class="msg note ${it.level}" data-key="i${i}">${esc(it.text)}</div>`);
     });
+    if (st.offline) parts.push(`<div class="msg note err" data-key="offline">${esc(st.offline)} Trying again.</div>`);
     if (st.busy && st.status) parts.push(`<div class="msg note" data-key="status"><span class="spin"></span>${esc(st.status)}</div>`);
     else if (st.busy) parts.push(`<div class="msg note" data-key="status"><span class="spin"></span>Working</div>`);
-    if (st.ended) parts.push(`<div class="msg note err" data-key="ended">The agent stopped${st.ended.code != null ? ` (exit code ${st.ended.code})` : ""}.${st.ended.stderr ? `<pre class="tool-out selectable">${esc(clip(st.ended.stderr, 2000))}</pre>` : ""}</div>`);
+    if (st.ended?.closed) parts.push(`<div class="msg note" data-key="ended">This session was ended.</div>`);
+    else if (st.ended) parts.push(`<div class="msg note err" data-key="ended">The agent stopped${st.ended.code != null ? ` (exit code ${st.ended.code})` : ""}.${st.ended.stderr ? `<pre class="tool-out selectable">${esc(clip(st.ended.stderr, 2000))}</pre>` : ""}</div>`);
     return parts.join("");
   }
 
   const kTokens = (n) => (n % 1024 === 0 ? `${n / 1024}K` : n >= 1000 ? `${Math.round(n / 1000)}K` : `${n}`);
   const usageText = (u) => (u?.size ? `${Math.round((100 * u.used) / u.size)}% of ${kTokens(u.size)} context` : "");
 
-  window.agentCore = { session, apply, userMessage, html, planHtml, lineDiff, usageText };
+  window.agentCore = { session, apply, follow, html, planHtml, lineDiff, usageText };
 })();

@@ -6,6 +6,7 @@
    token. Everything below the transports is the same for both. */
 (() => {
   const { esc, render, splitThink } = window.chatCore;
+  const AC = window.agentCore;
   const $ = (s) => document.querySelector(s);
   const core = window.__TAURI__ && window.__TAURI__.core;
   const native = !!core;
@@ -52,6 +53,7 @@
       forget: () => inv("phone_forget"),
       find: () => inv("phone_find"),
       get: (path) => inv("phone_get", { path }),
+      agent: (method, path, body) => inv("phone_agent", { method, path, body: body || null }),
       stop: (id) => inv("phone_stop", { id }),
       async chat(req, on) {
         const ch = new core.Channel();
@@ -87,6 +89,14 @@
       async get(path) {
         const r = await fetch(path, { headers: auth(token()) });
         return { status: r.status, body: await r.text() };
+      },
+      async agent(method, path, body) {
+        const headers = auth(token());
+        if (body) headers["Content-Type"] = "application/json";
+        let r;
+        try { r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined }); } catch { throw `Cannot reach ${base}.`; }
+        if (!r.ok) throw await fail(r);
+        return r.json();
       },
       stop(id) { const c = aborts.get(id); if (c) c.abort(); return Promise.resolve(); },
       async chat(req, on) {
@@ -190,7 +200,7 @@
 
   /* ---- shell ---- */
 
-  const views = { connect: $("#view-connect"), chat: $("#view-chat"), models: $("#view-models"), status: $("#view-status") };
+  const views = { connect: $("#view-connect"), chat: $("#view-chat"), agent: $("#view-agent"), models: $("#view-models"), status: $("#view-status") };
   let toastTimer = 0;
   function toast(text) {
     const t = $("#toast");
@@ -218,9 +228,11 @@
     $("#models-back").hidden = linked;
     $("#subtitle").textContent = linked ? S.link.name : "";
     document.querySelector(".tab[data-view='models']").hidden = S.mode !== "local";
+    document.querySelector(".tab[data-view='agent']").hidden = S.mode !== "remote";
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
     if (view === "models") { paintModels(); localRefresh(); }
+    if (view === "agent") agentShow();
     schedule(0);
   }
 
@@ -594,6 +606,208 @@
   });
 
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => show(t.dataset.view)));
+
+  /* ---- agent ----
+     A coding agent on the linked computer, through its /agent API: the
+     computer runs it in a folder there, this page shows its transcript and
+     answers its questions. Sessions live on the computer, so the window and
+     this page see the same ones. */
+
+  const A = { kinds: null, list: [], active: "", synced: 0, opening: 0, frame: 0, error: "", base: "" };
+  const agentLog = $("#agent-log");
+  const agentInput = $("#agent-input");
+
+  // Another computer's sessions and agents are not this one's.
+  function agentRelink() {
+    if (!S.link || A.base === S.link.base) return;
+    for (const s of A.list) s.gone = true;
+    Object.assign(A, { list: [], active: "", kinds: null, error: "", base: S.link.base });
+  }
+
+  async function agentShow() {
+    agentRelink();
+    if (!A.kinds || A.error) {
+      try { A.kinds = await api.agent("GET", "/agent/agents"); A.error = ""; } catch (e) { A.kinds = null; A.error = errText(e); }
+    }
+    await agentSync();
+    agentPaint();
+  }
+
+  function agentCurrent() { return A.list.find((s) => s.id === A.active) || null; }
+
+  async function agentSync() {
+    if (A.opening || S.mode !== "remote" || !S.link) return;
+    agentRelink();
+    A.synced = Date.now();
+    let all;
+    try { all = await api.agent("GET", "/agent/sessions"); } catch (e) { A.error = errText(e); return; }
+    A.error = "";
+    for (const m of all) {
+      const s = A.list.find((x) => x.key === m.key);
+      if (s) { if (m.title) s.title = m.title; continue; }
+      agentFollow(agentAdd({ key: m.key, name: m.name, cwd: m.cwd, title: m.title || "Session" }));
+    }
+    if (!A.active && A.list.length) A.active = A.list[0].id;
+  }
+
+  function agentAdd({ key = null, name, cwd, title }) {
+    const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false };
+    A.list.unshift(s);
+    A.list.sort((a, b) => (b.key ?? 1e9) - (a.key ?? 1e9));
+    return s;
+  }
+
+  function agentFollow(s) {
+    AC.follow(s.st, (after) => api.agent("GET", `/agent/events?key=${s.key}&after=${after}`), agentSchedule, () => s.gone || S.mode !== "remote");
+  }
+
+  function agentSchedule() {
+    if (A.frame) return;
+    A.frame = requestAnimationFrame(() => { A.frame = 0; if (S.view === "agent") agentPaint(); });
+  }
+
+  function agentPaint() {
+    const s = agentCurrent();
+    const pick = $("#agent-pick");
+    const opts = A.list.map((x) => `<option value="${esc(x.id)}"${x.id === A.active ? " selected" : ""}>${x.st.ended ? "Ended: " : x.st.busy ? "Working: " : ""}${esc(x.title)}</option>`);
+    pick.innerHTML = `<option value=""${s ? "" : " selected"}>New session</option>${opts.join("")}`;
+    const end = $("#agent-end");
+    end.hidden = !s || s.key == null;
+    end.textContent = s && s.st.ended ? "Remove" : "End";
+    const sel = (s && !s.st.ended ? s.st.options : []).filter((o) => o.type === "select" && (o.options || []).length > 1);
+    const box = $("#agent-opts");
+    box.hidden = !sel.length && !(s && s.st.usage);
+    box.innerHTML = sel.map((o) => `<label><span class="label">${esc(o.name)}</span><select data-opt="${esc(o.id)}">${o.options.map((v) => `<option value="${esc(v.value)}"${v.value === o.currentValue ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("")
+      + (s && s.st.usage ? `<span class="faint small">${esc(AC.usageText(s.st.usage))}</span>` : "");
+    const busy = !!(s && s.st.busy && s.key != null);
+    $("#agent-composer").classList.toggle("busy", busy);
+    agentInput.placeholder = s && !s.st.ended ? "Ask the agent" : "Ask the agent to start a session";
+    const atEnd = agentLog.scrollTop + agentLog.clientHeight >= agentLog.scrollHeight - 80;
+    if (!s) {
+      const k = A.kinds || { agents: [], missing: [] };
+      const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
+      agentLog.innerHTML = `<div class="card stack agent-start">
+        <h2>Coding agent</h2>
+        <p class="muted small">It runs on ${esc(S.link ? S.link.name : "the computer")}, in a folder there: reads and edits files, runs commands, with the model the computer serves. It asks here before a shell command; edits show up as diffs.</p>
+        ${A.error ? `<div class="error" role="alert">${esc(A.error)}</div>` : ""}
+        ${k.agents.length ? `<label><span class="label">Agent</span><select id="agent-kind">${k.agents.map((a) => `<option value="${esc(a.id)}"${a.id === choice ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
+        <label><span class="label">Folder on the computer</span><input id="agent-cwd" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${esc(k.cwd || "home folder")}" value="${esc(S.prefs.agentCwd || "")}"></label>` : ""}
+        ${(k.missing || []).map((m) => `<p class="faint small">${esc(m)}</p>`).join("")}
+      </div>`;
+      return;
+    }
+    // A repaint replaces the log: keep what the reader opened and where they were.
+    const opened = new Map([...agentLog.querySelectorAll("details[data-key]")].map((d) => [d.dataset.key, d.open]));
+    const top = agentLog.scrollTop;
+    agentLog.innerHTML = AC.planHtml(s.st.plan) + AC.html(s.st, s.cwd);
+    for (const d of agentLog.querySelectorAll("details[data-key]")) if (opened.has(d.dataset.key) && !d.dataset.key.startsWith("td-")) d.open = opened.get(d.dataset.key);
+    agentLog.scrollTop = atEnd ? agentLog.scrollHeight : top;
+  }
+
+  async function agentOpen() {
+    const k = A.kinds;
+    if (!k || !k.agents.length) throw new Error(A.error || "No agent to run on the computer.");
+    const agent = ($("#agent-kind") && $("#agent-kind").value) || S.prefs.agent || k.agents[0].id;
+    const cwd = $("#agent-cwd") ? $("#agent-cwd").value.trim() : S.prefs.agentCwd || "";
+    S.prefs.agent = agent;
+    S.prefs.agentCwd = cwd;
+    savePrefs();
+    const name = (k.agents.find((a) => a.id === agent) || {}).name || agent;
+    const s = agentAdd({ name, cwd: cwd || k.cwd || "~", title: "New session" });
+    s.st.busy = true;
+    s.st.status = `Starting ${name}; a stopped server loads the model first`;
+    A.active = s.id;
+    agentPaint();
+    A.opening += 1;
+    try {
+      let out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null });
+      if (out.confirm) {
+        if (!confirm(out.confirm)) throw new Error("Not started.");
+        out = await api.agent("POST", "/agent/open", { agent, cwd: cwd || null, trust: true });
+      }
+      Object.assign(s, { key: out.key, id: `k${out.key}`, cwd: out.cwd });
+      A.active = s.id;
+      s.st.status = "";
+      agentFollow(s);
+      return s;
+    } catch (e) {
+      s.st.busy = false;
+      s.st.ended = { code: null, stderr: "" };
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      throw e;
+    } finally {
+      A.opening -= 1;
+      agentPaint();
+    }
+  }
+
+  async function agentSend(text) {
+    let s = agentCurrent();
+    try { if (!s || s.st.ended) s = await agentOpen(); } catch { return; }
+    if (s.title === "New session") s.title = text.replace(/\s+/g, " ").slice(0, 48);
+    s.st.busy = true;
+    agentPaint();
+    try { await api.agent("POST", "/agent/prompt", { key: s.key, text }); } catch (e) {
+      s.st.busy = false;
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      agentPaint();
+    }
+  }
+
+  $("#agent-composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const s = agentCurrent();
+    if (s && s.st.busy && s.key != null) { api.agent("POST", "/agent/cancel", { key: s.key }).catch((err) => toast(errText(err))); return; }
+    const text = agentInput.value.trim();
+    if (!text) return;
+    agentInput.value = "";
+    agentGrow();
+    agentSend(text);
+  });
+  function agentGrow() { agentInput.style.height = "auto"; agentInput.style.height = `${Math.min(agentInput.scrollHeight, window.innerHeight * 0.4)}px`; }
+  agentInput.addEventListener("input", agentGrow);
+  $("#agent-pick").addEventListener("change", () => { A.active = $("#agent-pick").value; agentPaint(); });
+  $("#agent-end").addEventListener("click", async () => {
+    const s = agentCurrent();
+    if (!s || s.key == null) return;
+    if (!s.st.ended && s.st.busy && !confirm(`${s.name} is still working. End it?`)) return;
+    api.agent("POST", "/agent/close", { key: s.key }).catch(() => {});
+    if (s.st.ended) {
+      s.gone = true;
+      A.list = A.list.filter((x) => x !== s);
+      A.active = A.list.length ? A.list[0].id : "";
+    }
+    agentPaint();
+  });
+  $("#agent-opts").addEventListener("change", async (e) => {
+    const s = agentCurrent();
+    const opt = e.target.dataset && e.target.dataset.opt;
+    if (!s || !opt) return;
+    try {
+      const opts = await api.agent("POST", "/agent/option", { key: s.key, option: opt, value: e.target.value });
+      if (Array.isArray(opts)) s.st.options = opts;
+    } catch (err) { toast(errText(err)); }
+    agentPaint();
+  });
+  agentLog.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-act='acp-answer']");
+    const s = agentCurrent();
+    if (!b || !s) return;
+    const id = JSON.parse(b.dataset.ask);
+    AC.apply(s.st, { kind: "answered", id });
+    agentPaint();
+    api.agent("POST", "/agent/answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast(errText(err)));
+  });
+  // A tool the user folded or opened stays so. A click, not the toggle
+  // event: repaints toggle too.
+  agentLog.addEventListener("click", (e) => {
+    const sum = e.target.closest("summary");
+    const d = sum && sum.parentElement;
+    const k = d && d.dataset.key;
+    const s = agentCurrent();
+    if (k && k.startsWith("td-") && s && s.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
+  }, true);
+  setInterval(() => { if (S.view === "agent" && !document.hidden && Date.now() - A.synced > 4000) agentSync().then(agentPaint); }, 2000);
 
   /* ---- this phone ---- */
 

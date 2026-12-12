@@ -296,6 +296,53 @@ pub async fn phone_chat(
     Ok(())
 }
 
+/// `/agent/...` on the linked computer, with the token: the Agent tab, which
+/// runs a coding agent there. `body` goes as JSON with a `POST`; `GET` has
+/// none. Returns the answer's JSON, or its error message.
+#[tauri::command]
+pub async fn phone_agent(
+    phone: State<'_, Phone>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Res<serde_json::Value> {
+    if !path.starts_with("/agent/") {
+        return Err(format!("{path} is not an agent request."));
+    }
+    let link = phone.link()?;
+    // Opening may wait for the model to load; reading events waits for one.
+    let wait = match path.split('?').next() {
+        Some("/agent/open") => 20 * 60,
+        Some("/agent/events") => 45,
+        _ => 90,
+    };
+    let url = format!("{}{path}", link.base);
+    let req = match method.as_str() {
+        "GET" => phone.http.get(url),
+        "POST" => phone
+            .http
+            .post(url)
+            .json(&body.unwrap_or_else(|| serde_json::json!({}))),
+        m => return Err(format!("{m} is not an agent request.")),
+    };
+    let resp = req
+        .bearer_auth(&link.token)
+        .timeout(Duration::from_secs(wait))
+        .send()
+        .await
+        .map_err(|e| format!("Cannot reach {}: {}", link.name, e.without_url()))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(v["error"]["message"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} answered {status}.", link.name)))
+    }
+}
+
 #[tauri::command]
 pub async fn phone_stop(
     phone: State<'_, Phone>,
@@ -347,6 +394,7 @@ pub fn run() {
             phone_find,
             phone_get,
             phone_chat,
+            phone_agent,
             phone_stop,
             crate::local::phone_local_state,
             crate::local::phone_local_backend,

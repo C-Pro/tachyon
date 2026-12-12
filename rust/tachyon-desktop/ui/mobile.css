@@ -141,3 +141,29 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 #hub-form input { flex: 1; min-width: 0; }
 
 .offscreen { position: fixed; left: -9999px; top: 0; }
+
+/* Agent tab: the transcript styles come from agent.css; here they fit the
+   phone's log, whose .msg is otherwise a chat bubble. */
+/* Flex, not the chat's grid: the options row comes and goes. */
+.view.chat.agent { display: flex; flex-direction: column; }
+.view.chat.agent .log { flex: 1; min-height: 0; }
+.agent-bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface); }
+.agent-bar select { flex: 1; min-width: 0; padding: 8px 10px; }
+.agent-opts { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
+.agent-opts label { flex: 1 1 120px; min-width: 0; }
+.agent-opts select { padding: 6px 8px; font-size: 14px; }
+#agent-log { --agent-pad: var(--space-4); gap: var(--space-2); }
+#agent-log .msg { max-width: 100%; padding: 0; border: 0; border-radius: 0; background: none; }
+#agent-log .msg.user { justify-self: end; max-width: 92%; }
+#agent-log .msg.user .bubble { padding: 10px 14px; border-radius: var(--radius-lg); background: var(--accent-wash); border: 1px solid var(--focus); white-space: pre-wrap; }
+#agent-log .msg.assistant p, #agent-log .msg.assistant ul, #agent-log .msg.assistant ol, #agent-log .msg.assistant h4 { margin: 0 0 8px; }
+#agent-log .msg.assistant ul, #agent-log .msg.assistant ol { padding-left: 22px; }
+#agent-log .msg.assistant code { font-family: var(--font-mono); font-size: 13px; background: var(--bg); padding: 1px 5px; border-radius: 5px; }
+#agent-log .think div { white-space: normal; }
+#agent-log .think p { margin: 0 0 6px; }
+#agent-log .msg.note { padding: 2px 0; }
+#agent-log .tool summary { min-height: 40px; }
+#agent-log .tool-ask .btn { flex: 1 1 auto; }
+#agent-log .btn.ghost { background: transparent; }
+#agent-log .plan { max-width: none; margin-left: 0; margin-right: 0; }
+.agent-start .error { margin: 0; }

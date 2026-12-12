@@ -201,7 +201,8 @@ host name, `tachyon-<host>.local`, with these TXT records:
 | `auth` | `bearer`: requests need a token |
 
 **Phone page.** `GET` and `HEAD` of exactly `/`, `/mobile.css`, `/mobile.js`,
-`/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico` are answered
+`/tokens.css`, `/chat-core.js`, `/agent-core.js`, `/agent.css`, `/icon.png`
+and `/favicon.ico` are answered
 without a token, on the share listener only. They are fixed files built into
 the app: no secrets, no per-installation data, nothing read from disk, no
 other path. The page sends the API requests above with the token it keeps in
@@ -265,6 +266,34 @@ to start. The app must be running.
 - For a server the app did not start, the command refuses unless given
   `--trust-foreign`, as opening an agent asks first.
 - Without `--json` the command prints each agent as a shell command line.
+
+**Coding agents over the share.** With Coding agents on under Share on the
+network, the share listener also answers `/agent/...`: the window's Agent
+page, for the phone app and the phone page. These requests run omp or Claude
+Code on this computer, in a folder the client names, and the agent reads,
+writes and runs commands there. So only the share token is let in, not client
+tokens and not loopback without a token; anything else gets `403`. The
+requests never reach the server. Bodies are JSON, at most 256 KiB; errors are
+`{"error": {"message", "type"}}` with status `400`, `403`, `404` or `413`.
+
+| request | body or query | answer |
+|---|---|---|
+| `GET /agent/agents` | | `{agents: [{id, name}], missing: [string], cwd}`: the agents that can run, notes on the others, the default folder |
+| `GET /agent/sessions` | | `[{key, agent, name, cwd, title, started, busy, ended}]`, newest first: every open session, whoever opened it |
+| `POST /agent/open` | `{agent, cwd?, trust?}` | `{key, confirm, info, cwd}`. Starts a stopped server first and waits for the model. `confirm` set, nothing started: the server was not started by the app, send again with `trust: true` |
+| `GET /agent/events` | `?key=K&after=N` | `{events, next, gap, busy, ended}`: events numbered `N` and up, waiting up to 25 s for one. Ask again with `after=next`. `gap`: older events were dropped (50,000 are kept) |
+| `POST /agent/prompt` | `{key, text}` | `{}`; one message at a time |
+| `POST /agent/answer` | `{key, id, option}` | `{}`; `option` is an `optionId` of the question, null declines |
+| `POST /agent/cancel` | `{key}` | `{}`; declines open questions and stops the turn |
+| `POST /agent/option` | `{key, option, value}` | the session's config options after the change |
+| `POST /agent/close` | `{key}` | `{}`; stops the agent and its commands |
+
+Events, by `kind`: `opened` (first: `info.agent` and `info.session` with its
+`configOptions`), `prompt` (`text`), `update` (an ACP `session/update` as
+`update`, less tool calls' `rawOutput`), `permission` (`id`, `toolCall`,
+`options`), `answered` (`id`, `option`), `turn` (`stopReason` and `usage`,
+or `error`) and `exit` (`code`, `stderr`: the agent stopped). A session ends
+with the app, and with `close`.
 
 ## Example
 
