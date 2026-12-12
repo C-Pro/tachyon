@@ -262,6 +262,49 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   of the draft is 10..40 ms per request. `TACHYON_TORCH_TK=1` refuses a
   draft: its fused verify pass drafts with the MTP head only.
 
+### ZAYA on torch
+
+`serve --backend torch` takes a ZAYA1.5 checkpoint (`model_type` `zaya` in
+`config.json`) as well, with the ZAYA chat shape, its end-of-turn ids and the
+model card's sampling defaults, as on `mlx` (`docs/ZAYA.md`). The forward is
+ATen over libtorch, bf16, with no quantization: the 18 GB checkpoint sits on
+the device (20 GB of free memory is the least, with room for the KV cache
+on top). There is no custom kernel in this crate: a decode token is many
+small ATen launches per layer, so the decode rate is bound by launch cost,
+and `TACHYON_TORCH_GRAPH=1` (CUDA or ROCm builds with graph support) and
+`TACHYON_TORCH_FUSED_NORM=1` are the first things to try.
+
+- The step keeps the Qwen graph's rules: position and token in device
+  buffers, the KV cache preallocated and attended whole under a mask, the
+  routed expert's weights gathered on the device (a skipped row has weight 0).
+  The eager decode reads the expert id back once per layer and selects the
+  weights without a copy. Greedy tokens of the graph differ from the eager
+  decode where two router scores are within a bf16 step (the attention is a
+  different kernel), so it is opt-in. All 40 layers attend over the KV
+  buffer, so unlike the Qwen path the graph's decode rate falls as the
+  context grows.
+- Prefill runs rows in chunks of `TACHYON_TORCH_PREFILL_CHUNK` and groups
+  rows by expert.
+- Not supported on torch: the draft heads and the 16-row canvas (the
+  speculative mode of the checkpoint), prefix snapshots, quantized loads.
+- Parity: `rust/tachyon-torch/tests/zaya_tiny.rs` runs on a CPU against
+  transformers on a tiny random checkpoint (prefill logits at every position,
+  the router's choice in every layer, split prefill, teacher-forced decode,
+  the graph step without capture). `tests/zaya_golden.rs` holds the real
+  checkpoint to the MLX port's golden files (opt-in, on a GPU machine):
+
+```bash
+cd rust
+TACHYON_RUN_ZAYA=1 TACHYON_TORCH_DEVICE=cuda cargo test --release -p tachyon-torch --test zaya_golden -- --test-threads=1 --nocapture
+TACHYON_RUN_ZAYA=1 TACHYON_TORCH_DEVICE=cuda TACHYON_TORCH_GRAPH=1 cargo test --release -p tachyon-torch --test zaya_golden -- --test-threads=1 --nocapture
+```
+
+- `tachyon-zaya-run` (`rust/tachyon-torch/src/bin`) loads the checkpoint once
+  and runs the arms `eager`, `graph`, `eager+fused`, `graph+fused`
+  interleaved (`TACHYON_BENCH_ARMS`, `TACHYON_BENCH_REPS`), switching the
+  graph and the norm on the loaded model; `TACHYON_PASS_ROWS=8,16,24` also
+  times a forward over that many rows against one row.
+
 ## Adding an accelerator
 
 Each backend lives in a module of `tachyon-portable` behind a cargo feature

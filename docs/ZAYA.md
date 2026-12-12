@@ -1,7 +1,8 @@
 # ZAYA on tachyon
 
 tachyon runs Zyphra's ZAYA1.5-8B-Diffusion (`ZayaForCausalLM`) as an
-autoregressive model on MLX. The speculative mode the checkpoint is trained
+autoregressive model on MLX, and in bf16 on libtorch (CUDA, ROCm, CPU; see
+"On torch" below). The speculative mode the checkpoint is trained
 for (a 16-row mask canvas plus draft heads) is ported for offline measurement
 only. Neither the online loop nor serve uses it.
 
@@ -141,6 +142,23 @@ The chat template matches `apply_chat_template` of the shipped Jinja on 5
 cases (thinking hybrid/on/off, system, multi-turn reasoning, tools with a call
 and two results). Known divergences: JSON keys are sorted, so tool parameters
 list alphabetically, and `<|` in data is escaped as in the Qwen renderer.
+
+## On torch
+
+`serve --backend torch --model <dir>` serves the same checkpoint on an NVIDIA
+or AMD GPU (`TACHYON_TORCH_DEVICE`, `docs/BACKENDS.md`): bf16 weights, no
+quantization, the router, CCA attention and top-1 experts as ATen ops, an
+optional captured decode step (`TACHYON_TORCH_GRAPH=1`). Code:
+`rust/tachyon-torch/src/zaya.rs` and `zaya_bridge.cc`. The checks are the
+tiny-checkpoint test (CPU, every build) and `tests/zaya_golden.rs`, which
+compares against the golden files of the MLX port: the argmax at the last 8
+prompt positions must be the reference's top-1 or within 0.25 of it, the
+router's choice must agree on 98% of the 40 x 29 decisions, and the
+teacher-forced greedy tokens on 95% of 64, each miss being a tie of our own
+logits within 0.25 (the MLX bf16 bound is 100%; a GPU sums in another order
+than the CPU the reference ran on, and the first greedy token of the golden
+prompt is a one-step bf16 tie in the reference itself). The free-running text
+follows the reference only up to the first such tie.
 
 ## Not done
 

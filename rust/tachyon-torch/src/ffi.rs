@@ -61,6 +61,29 @@ pub(crate) mod bridge {
         capture: Vec<usize>,
     }
 
+    /// The ZAYA text config the forward pass needs, flattened.
+    struct ZayaDims {
+        hidden: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        vocab: usize,
+        eps: f32,
+        rope_theta: f32,
+        rope_dim: usize,
+        n_experts: usize,
+        moe_inter: usize,
+        router_hidden: usize,
+        max_position: usize,
+        /// Capture the one-row decode step as a CUDA/HIP graph.
+        graph: bool,
+        /// Run the graph's step eagerly, on any device (tests).
+        graph_body: bool,
+        /// One fused RMSNorm op: weight applied before the bf16 rounding.
+        fused_norm: bool,
+    }
+
     /// The text config the forward pass needs, flattened.
     struct ModelConfig {
         hidden: usize,
@@ -190,5 +213,55 @@ pub(crate) mod bridge {
         /// Each fused kernel against the ATen ops it replaces, on random
         /// weights of the supported geometry; the message holds the errors.
         fn selftest_tk(device: &str) -> Status;
+    }
+
+    unsafe extern "C++" {
+        include!("zaya_bridge.h");
+
+        type ZayaModel;
+        type ZayaState;
+
+        fn zaya_model_new(dims: &ZayaDims, device: &str, out: &mut UniquePtr<ZayaModel>) -> Status;
+
+        /// Registers a checkpoint tensor without copying it.
+        ///
+        /// # Safety
+        /// `data` must stay valid until [`zaya_finalize`] returns.
+        unsafe fn zaya_add_tensor(
+            model: Pin<&mut ZayaModel>,
+            name: &str,
+            dtype: &str,
+            shape: &[i64],
+            data: &[u8],
+        ) -> Status;
+
+        /// Builds the device weights from the registered tensors.
+        fn zaya_finalize(model: Pin<&mut ZayaModel>) -> Status;
+        fn zaya_device(model: &ZayaModel) -> String;
+        fn zaya_device_bytes(model: &ZayaModel) -> u64;
+        fn zaya_summary(model: &ZayaModel) -> String;
+
+        fn zaya_state_new(model: &ZayaModel, out: &mut UniquePtr<ZayaState>) -> Status;
+        fn zaya_state_reset(state: Pin<&mut ZayaState>);
+        fn zaya_state_len(state: &ZayaState) -> u64;
+        /// Records the expert each layer picked for every row of the next
+        /// forwards (see [`zaya_trace`]).
+        fn zaya_state_set_graph(state: Pin<&mut ZayaState>, on: bool) -> Status;
+        fn zaya_set_fused_norm(model: Pin<&mut ZayaModel>, on: bool);
+        fn zaya_set_trace(state: Pin<&mut ZayaState>, on: bool);
+        /// The experts of the last traced forward, layer-major `[layers][rows]`.
+        fn zaya_trace(state: &ZayaState) -> Vec<i32>;
+
+        /// Runs `tokens` after the state's tokens. Fills `logits` with the f32
+        /// logits of the last `tail_rows` rows (row-major); always sets `argmax`
+        /// to the greedy token after the last row.
+        fn zaya_forward(
+            model: &ZayaModel,
+            state: Pin<&mut ZayaState>,
+            tokens: &[u32],
+            tail_rows: u32,
+            logits: &mut Vec<f32>,
+            argmax: &mut u32,
+        ) -> Status;
     }
 }

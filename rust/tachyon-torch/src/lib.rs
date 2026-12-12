@@ -10,6 +10,7 @@
 //! false and [`TorchQwen4::load`] returns an error.
 
 pub mod weights;
+pub mod zaya;
 
 #[cfg(tachyon_torch)]
 mod ffi;
@@ -105,7 +106,7 @@ pub const fn linked() -> bool {
 }
 
 #[cfg(not(tachyon_torch))]
-fn not_linked() -> Error {
+pub(crate) fn not_linked() -> Error {
     Error::Torch(
         "tachyon-torch was built without libtorch; install torch and rebuild with \
          TORCH_ROOT or TACHYON_TORCH_PYTHON set"
@@ -114,7 +115,7 @@ fn not_linked() -> Error {
 }
 
 #[cfg(tachyon_torch)]
-fn check(status: bridge::Status) -> Result<(), Error> {
+pub(crate) fn check(status: bridge::Status) -> Result<(), Error> {
     match status.code {
         0 => Ok(()),
         1 => Err(Error::InvalidConfig(status.message)),
