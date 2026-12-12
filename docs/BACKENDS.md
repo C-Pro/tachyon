@@ -132,7 +132,8 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   of the MTP head. The draft proposes a whole block (8 rows: the anchor and 7
   proposals) in one forward from the target's hidden states, so every verify
   pass takes 8 rows and greedy decode runs it by default
-  (`TACHYON_TORCH_SPEC=0` turns it off). The target records the mixer input of
+  (`TACHYON_TORCH_SPEC=0` turns it off, `n` makes it verify only the first `n`
+  of the 7 proposals). The target records the mixer input of
   the draft's tapped layers inside the verify pass, the draft's context (a
   sliding window of 2048 positions, kept as a ring a block wider than the
   window) is appended and the next block proposed in the same captured graph,

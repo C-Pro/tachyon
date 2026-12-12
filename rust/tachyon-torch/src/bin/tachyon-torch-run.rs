@@ -307,11 +307,13 @@ fn spec_run(
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let dflash = kind == "dflash";
     let k = if dflash {
-        // A block's width is the draft's: every pass takes `block - 1` drafts.
+        // The draft proposes its whole block; a pass takes the first `k` of it.
         graph.set_spec_drafts(1)?;
-        graph
-            .dflash_width()
-            .ok_or("kind dflash needs TACHYON_TORCH_DFLASH")?
+        k.min(
+            graph
+                .dflash_width()
+                .ok_or("kind dflash needs TACHYON_TORCH_DFLASH")?,
+        )
     } else {
         k
     };
@@ -332,7 +334,8 @@ fn spec_run(
         let cur = *out.last().unwrap();
         let drafts = match kind {
             "wrong" => vec![1u32; k],
-            "mtp" | "dflash" => head_drafts.clone(),
+            "mtp" => head_drafts.clone(),
+            "dflash" => head_drafts[..k.min(head_drafts.len())].to_vec(),
             "oracle" => {
                 let at = out.len();
                 let mut d: Vec<u32> = generated.iter().copied().skip(at).take(k).collect();

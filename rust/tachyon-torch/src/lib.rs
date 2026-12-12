@@ -614,8 +614,9 @@ struct SpecRun {
 /// `TACHYON_TORCH_SPEC`: drafts per verify pass of the speculative greedy
 /// decode (1 to 6; unset or 0 decodes one token per pass). Needs the MTP head
 /// (`TACHYON_TORCH_MTP`) and does not change sampled decoding. With a DFlash
-/// draft (`TACHYON_TORCH_DFLASH`) a pass always takes the draft's whole block
-/// (`block - 1` drafts): unset or any positive value turns it on, 0 turns it off.
+/// draft (`TACHYON_TORCH_DFLASH`) a pass takes up to the draft's block
+/// (`block - 1` drafts): unset means the whole block, `n` the first `n` of it
+/// (a larger value the whole block), 0 turns it off.
 fn spec_gamma(dflash_block: Option<usize>) -> Result<u32, Error> {
     let env = std::env::var("TACHYON_TORCH_SPEC").ok();
     let env = env.as_deref().map(str::trim).filter(|v| !v.is_empty());
@@ -623,12 +624,9 @@ fn spec_gamma(dflash_block: Option<usize>) -> Result<u32, Error> {
         let width = (block - 1) as u32;
         return match env {
             None => Ok(width),
-            Some(v) => v
-                .parse::<u32>()
-                .map(|g| if g == 0 { 0 } else { width })
-                .map_err(|_| {
-                    Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected a number"))
-                }),
+            Some(v) => v.parse::<u32>().map(|g| g.min(width)).map_err(|_| {
+                Error::InvalidConfig(format!("TACHYON_TORCH_SPEC={v:?}: expected a number"))
+            }),
         };
     }
     match env {
@@ -674,7 +672,7 @@ impl TorchGraph {
     /// `prefill_token` on (what `TACHYON_TORCH_SPEC` sets at load; 0: off).
     pub fn set_spec_drafts(&mut self, gamma: u32) -> Result<(), Error> {
         if let Some(c) = &self.model.dflash {
-            self.gamma = if gamma == 0 { 0 } else { (c.block - 1) as u32 };
+            self.gamma = gamma.min((c.block - 1) as u32);
             self.spec = SpecRun::default();
             return Ok(());
         }
@@ -787,7 +785,8 @@ impl TorchGraph {
     /// Resets, runs the prompt, returns the greedy next token (no logits copy).
     pub fn prefill_token(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         if self.gamma > 0 {
-            let (first, drafts) = self.prefill_spec(tokens, self.gamma)?;
+            let (first, mut drafts) = self.prefill_spec(tokens, self.gamma)?;
+            drafts.truncate(self.gamma as usize);
             self.spec = SpecRun {
                 active: true,
                 drafts,
@@ -1010,6 +1009,8 @@ impl TorchGraph {
                 let drafts = std::mem::take(&mut self.spec.drafts);
                 let (committed, next) = self.verify_round(token, &drafts)?;
                 self.spec.drafts = next;
+                // A block draft proposes its whole width; the pass takes `gamma`.
+                self.spec.drafts.truncate(self.gamma as usize);
                 self.spec.pending.extend(&committed[1..]);
                 committed[0]
             }
