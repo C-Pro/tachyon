@@ -85,6 +85,9 @@ pub struct Split {
     held: String,
     started: bool,
     trim: bool,
+    /// No reasoning text is out yet: the line break after `<think>` is
+    /// dropped, later blank lines are the model's paragraphs.
+    lead: bool,
 }
 
 impl Split {
@@ -95,6 +98,7 @@ impl Split {
             held: String::new(),
             started: false,
             trim: true,
+            lead: true,
         }
     }
 
@@ -126,6 +130,7 @@ impl Split {
                     self.thinking = true;
                     self.started = true;
                     self.trim = true;
+                    self.lead = true;
                     continue;
                 }
                 if lead.is_empty() || OPEN.starts_with(lead) {
@@ -144,9 +149,10 @@ impl Split {
             }
             answer = t;
         }
-        let reasoning = if reasoning.starts_with('\n') && reasoning.trim().is_empty() {
+        let reasoning = if self.lead && reasoning.starts_with('\n') && reasoning.trim().is_empty() {
             String::new()
         } else {
+            self.lead &= reasoning.is_empty();
             reasoning
         };
         (answer, reasoning)
@@ -235,6 +241,19 @@ mod tests {
         assert_eq!(
             run(true, &["still thinking <"]),
             (String::new(), "still thinking <".into())
+        );
+    }
+
+    #[test]
+    fn reasoning_keeps_its_blank_lines_but_not_the_first_break() {
+        assert_eq!(
+            run(
+                false,
+                &[
+                    "<think>", "\n", "First", ".", "\n\n", "Second", "</think>", "\n\n", "4"
+                ]
+            ),
+            ("4".into(), "First.\n\nSecond".into())
         );
     }
 }
