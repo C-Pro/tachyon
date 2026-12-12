@@ -465,8 +465,7 @@ pub static PAIR_ABLATION: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 /// Timing-only ablation of the fused rows path: bit 1 skips the MoE, 2 the
 /// GDN mixers, 4 the attention mixers, 8 the LM head (zeros), bits 4..6 stop
 /// the MoE after a stage, bits 8..10 stop the GDN mixer after a stage. Results
-/// are wrong while set. Bit 12 (4096) is not an ablation: it disables the
-/// active-expert grid compaction (A/B arm, results stay exact).
+/// are wrong while set.
 pub static ROWS_ABLATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn rows_ablation() -> u32 {

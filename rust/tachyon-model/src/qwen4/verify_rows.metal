@@ -405,7 +405,6 @@ struct TqVMoe {
   int experts;
   int top_k;
   int tokens;
-  int cap;
 };
 
 // `tachyon_moe_route2` for the rows `TQ_KC * tid.y ..`: the f32 router logits
@@ -481,18 +480,16 @@ struct TqVMoe {
 // has every token.
 [[kernel]] void tachyon_v_moe_group(
     const device uint32_t* idx [[buffer(0)]],
-    device uint32_t* offsets [[buffer(1)]],
-    device uint32_t* members [[buffer(2)]],
-    device uint32_t* active [[buffer(3)]],
-    constant TqVMoe& p [[buffer(4)]],
+    device uint32_t* members [[buffer(1)]],
+    device uint32_t* slot_expert [[buffer(2)]],
+    constant TqVMoe& p [[buffer(3)]],
     uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint threads [[threads_per_threadgroup]]) {
   threadgroup atomic_uint count[TQ_EXPERTS];
-  threadgroup uint start[TQ_EXPERTS + 2];
+  threadgroup uint start[TQ_EXPERTS + 1];
   threadgroup uint sums_c[32];
-  threadgroup uint sums_f[32];
   const uint rows = uint(p.tokens * p.top_k);
   for (uint e = lid; e < uint(TQ_EXPERTS); e += threads) {
     atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
@@ -503,49 +500,36 @@ struct TqVMoe {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   {
-    // Exclusive scans of the counts (member offsets) and of the non-empty
-    // flags (the active list), one expert per thread.
+    // Exclusive scan of the counts (member offsets), one expert per thread.
     const uint c = lid < uint(TQ_EXPERTS) ? atomic_load_explicit(&count[lid], memory_order_relaxed) : 0u;
-    const uint fl = c != 0 ? 1u : 0u;
     const uint pc = simd_prefix_exclusive_sum(c);
-    const uint pf = simd_prefix_exclusive_sum(fl);
     if (simd_lid == 31) {
       sums_c[simd_gid] = pc + c;
-      sums_f[simd_gid] = pf + fl;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint base_c = 0;
-    uint base_f = 0;
     for (uint g = 0; g < simd_gid; g++) {
       base_c += sums_c[g];
-      base_f += sums_f[g];
     }
     if (lid < uint(TQ_EXPERTS)) {
       start[lid] = base_c + pc;
-      if (fl != 0) {
-        active[1 + base_f + pf] = lid;
-      }
       atomic_store_explicit(&count[lid], 0u, memory_order_relaxed);
       if (lid == uint(TQ_EXPERTS - 1)) {
-        const uint total = base_c + pc + c;
-        start[TQ_EXPERTS] = total;
-        start[TQ_EXPERTS + 1] = total + uint(p.tokens);
-        active[0] = base_f + pf + fl;
+        start[TQ_EXPERTS] = base_c + pc + c;
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e <= uint(TQ_EXPERTS + 1); e += threads) {
-    offsets[e] = start[e];
-  }
   const uint slots = uint(p.top_k + 1);
   for (uint r = lid; r < rows; r += threads) {
     const uint e = idx[r];
     const uint at = atomic_fetch_add_explicit(&count[e], 1u, memory_order_relaxed);
     members[start[e] + at] = (r / uint(p.top_k)) * slots + r % uint(p.top_k);
+    slot_expert[start[e] + at] = e;
   }
   for (uint t = lid; t < uint(p.tokens); t += threads) {
     members[start[TQ_EXPERTS] + t] = t * slots + uint(p.top_k);
+    slot_expert[start[TQ_EXPERTS] + t] = uint(TQ_EXPERTS);
   }
 }
 
@@ -607,8 +591,8 @@ METAL_FUNC void tq_fast_many(
 
 MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
 
-// Expert `tid.y` of `experts` (the shared expert is `experts`, the shared
-// gate is `experts + 1`): gate and up projections of every member, two gate
+// Member slot `tid.y - 1` (slots are grouped by expert, the shared expert's
+// last; grid row 0 is the shared gate): its gate and up projections, two gate
 // and two up rows per simdgroup as `tachyon_moe_gate_up`.
 [[kernel]] void tachyon_v_moe_gate_up(
     const device uint32_t* gate_w [[buffer(0)]],
@@ -626,13 +610,12 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
     const device uint32_t* mix_w [[buffer(12)]],
     const device bfloat16_t* mix_s [[buffer(13)]],
     const device bfloat16_t* mix_b [[buffer(14)]],
-    const device uint32_t* offsets [[buffer(15)]],
-    const device uint32_t* members [[buffer(16)]],
-    const device uint32_t* active [[buffer(17)]],
-    const device bfloat16_t* x [[buffer(18)]],
-    device bfloat16_t* act [[buffer(19)]],
-    device bfloat16_t* share [[buffer(20)]],
-    constant TqVMoe& p [[buffer(21)]],
+    const device uint32_t* members [[buffer(15)]],
+    const device uint32_t* slot_expert [[buffer(16)]],
+    const device bfloat16_t* x [[buffer(17)]],
+    device bfloat16_t* act [[buffer(18)]],
+    device bfloat16_t* share [[buffer(19)]],
+    constant TqVMoe& p [[buffer(20)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -642,15 +625,18 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
   const int row_g = p.hidden / 64;
   const int pairs = p.inner / R;
   const int slots = p.top_k + 1;
-  // Grid rows `0 .. cap` are the active experts in ascending order, `cap` the
-  // shared expert and `cap + 1` the shared gate.
   uint expert;
-  if (int(tid.y) >= p.cap) {
-    expert = uint(p.experts) + (tid.y - uint(p.cap));
-  } else if (tid.y >= active[0]) {
-    return;
+  uint first = 0;
+  uint last = 0;
+  // One member per threadgroup row: every threadgroup does the same work, and
+  // the slots of one expert are neighbours in dispatch order, so their weight
+  // reads hit the cache.
+  if (tid.y == 0) {
+    expert = uint(p.experts) + 1;
   } else {
-    expert = active[1 + tid.y];
+    first = tid.y - 1;
+    last = first + 1;
+    expert = slot_expert[first];
   }
   if (int(expert) == p.experts + 1) {
     if (tid.x != 0 || simd_gid != 0) {
@@ -675,11 +661,6 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
         }
       }
     }
-    return;
-  }
-  const uint first = offsets[expert];
-  const uint last = offsets[expert + 1];
-  if (first == last) {
     return;
   }
   const int pair = int(tid.x) * 2 + int(simd_gid);
@@ -736,8 +717,8 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
   }
 }
 
-// Down projection of every member of expert `tid.y`, `TQ_MOE_COLS` output
-// columns per simdgroup as `tachyon_moe_down`: `[tokens * (top_k + 1), hidden]`.
+// Down projection of member slot `tid.y`, `TQ_MOE_COLS` output columns per
+// simdgroup as `tachyon_moe_down`: `[tokens * (top_k + 1), hidden]`.
 [[kernel]] void tachyon_v_moe_down(
     const device uint32_t* down_w [[buffer(0)]],
     const device bfloat16_t* down_s [[buffer(1)]],
@@ -745,30 +726,20 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
     const device uint32_t* sdown_w [[buffer(3)]],
     const device bfloat16_t* sdown_s [[buffer(4)]],
     const device bfloat16_t* sdown_b [[buffer(5)]],
-    const device uint32_t* offsets [[buffer(6)]],
-    const device uint32_t* members [[buffer(7)]],
-    const device uint32_t* active [[buffer(8)]],
-    const device bfloat16_t* act [[buffer(9)]],
-    device bfloat16_t* down [[buffer(10)]],
-    constant TqVMoe& p [[buffer(11)]],
+    const device uint32_t* members [[buffer(6)]],
+    const device uint32_t* slot_expert [[buffer(7)]],
+    const device bfloat16_t* act [[buffer(8)]],
+    device bfloat16_t* down [[buffer(9)]],
+    constant TqVMoe& p [[buffer(10)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int C = TQ_MOE_COLS;
   constexpr int KM = TQ_MEMBERS;
-  uint expert;
-  if (int(tid.y) >= p.cap) {
-    expert = uint(p.experts);
-  } else if (tid.y >= active[0]) {
-    return;
-  } else {
-    expert = active[1 + tid.y];
-  }
-  const uint first = offsets[expert];
-  const uint last = offsets[expert + 1];
-  if (first == last) {
-    return;
-  }
+  // Grid row `m` is member slot `m` alone, as in `tachyon_v_moe_gate_up`.
+  const uint first = tid.y;
+  const uint last = first + 1;
+  const uint expert = slot_expert[first];
   const int row_w = p.inner / 2;
   const int row_g = p.inner / 64;
   const int col0 = (int(tid.x) * 2 + int(simd_gid)) * C;

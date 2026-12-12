@@ -287,15 +287,6 @@ impl RowKernels {
         Ok((up.remove(0), inject))
     }
 
-    /// Grid rows for the active experts: at most one per pick.
-    fn expert_cap(&self, m: &Moe) -> usize {
-        let experts = m.gate.shape()[0];
-        if rows_ablation() & (1 << 12) != 0 {
-            return experts;
-        }
-        experts.min(self.rows * m.top_k)
-    }
-
     fn moe_params(&self, m: &Moe) -> Vec<u8> {
         let int = |v: usize| (v as i32).to_le_bytes();
         pack(&[
@@ -304,7 +295,6 @@ impl RowKernels {
             int(m.gate.shape()[0]),
             int(m.top_k),
             int(self.rows),
-            int(self.expert_cap(m)),
         ])
     }
 
@@ -345,15 +335,11 @@ impl RowKernels {
             &[&idx],
             &[
                 MetalOutput {
-                    shape: vec![experts + 2],
-                    dtype: DType::U32,
-                },
-                MetalOutput {
                     shape: vec![rows * slots],
                     dtype: DType::U32,
                 },
                 MetalOutput {
-                    shape: vec![experts + 1],
+                    shape: vec![rows * slots],
                     dtype: DType::U32,
                 },
             ],
@@ -361,10 +347,8 @@ impl RowKernels {
             [1024, 1, 1],
             [1024, 1, 1],
         )?;
-        let active = grouped.remove(2);
-        let members = grouped.remove(1);
-        let offsets = grouped.remove(0);
-        let cap = self.expert_cap(m);
+        let slot_expert = grouped.remove(1);
+        let members = grouped.remove(0);
         if level == 2 {
             return stub(&members);
         }
@@ -387,16 +371,16 @@ impl RowKernels {
                 &m.shared_gate.weight,
                 &m.shared_gate.scales,
                 biases(&m.shared_gate)?,
-                &offsets,
                 &members,
-                &active,
+                &slot_expert,
                 x,
             ],
             &[bf16(vec![rows * slots, inner]), bf16(vec![rows])],
             &params,
+            // Row 0 the shared gate, then one row per member slot.
             [
                 32 * (inner / (2 * GATE_UP_ROWS)) as u32,
-                2 * (cap + 2) as u32,
+                2 * (rows * slots + 1) as u32,
                 1,
             ],
             [32, 2, 1],
@@ -416,16 +400,15 @@ impl RowKernels {
                     &shared.down.weight,
                     &shared.down.scales,
                     biases(&shared.down)?,
-                    &offsets,
                     &members,
-                    &active,
+                    &slot_expert,
                     &act,
                 ],
                 &[bf16(vec![rows * slots, hidden])],
                 &params,
                 [
                     32 * (hidden / (2 * MOE_COLS)) as u32,
-                    2 * (cap + 1) as u32,
+                    2 * (rows * slots) as u32,
                     1,
                 ],
                 [32, 2, 1],
