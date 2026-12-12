@@ -14,8 +14,10 @@ png mark-mono.svg 44 "$out/tray.png"
 sed 's/<g fill="#000000">/<g fill="#000000" opacity="0.42">/' "$here/mark-mono.svg" > "$out/.tray-idle.svg"
 rsvg-convert -w 44 -h 44 "$out/.tray-idle.svg" -o "$out/tray-idle.png"
 rm -f "$out/.tray-idle.svg"
+png tray-warning-mono.svg 44 "$out/tray-warning.png"
 png tray-tile.svg 64 "$out/tray-color.png"
 png tray-tile-idle.svg 64 "$out/tray-color-idle.png"
+png tray-warning-tile.svg 64 "$out/tray-warning-color.png"
 tmp=$(mktemp -d)
 for n in 16 24 32 48; do png tray-tile.svg $n "$tmp/$n.png"; done
 for n in 64 256; do png app-icon.svg $n "$tmp/$n.png"; done

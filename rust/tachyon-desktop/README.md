@@ -4,7 +4,7 @@ A small tray app for macOS, Windows and Linux that downloads models, configures 
 
 ## What it does
 
-- Tray / menu-bar icon with a short menu: server status, start/stop/restart, chat, quick prompt, copy the API address, switch profile, open a coding agent, download progress, quit. A click on the icon opens the full window; closing the window keeps the app in the tray.
+- Tray / menu-bar icon with a short menu: server status, start/stop/restart, chat, quick prompt, copy the API address, switch profile, open a coding agent, download progress, quit. A click on the icon opens the full window; closing the window keeps the app in the tray. The icon turns to a warning triangle while the memory guard sees swap growing, and back once it stops.
 - Server: preflight before start (binary found, port free, checkpoint on disk, memory against the checkpoint size), live metrics from `/metrics`, logs, a test prompt. The server is stopped with SIGTERM so it can write prefix snapshots, then SIGKILL after 15 s.
 - One copy of the weights: the app takes the same `/tmp/tachyon-qwen4.lock` as the on-demand launcher, refuses a busy port, and shows a server it did not start as "External".
 - Chat: a plain chat tab over `/v1/chat/completions` with streaming, folded reasoning, Markdown and code copy, per-chat temperature, max tokens and reasoning effort. Sending starts the server if it is stopped. Chats stay in memory unless Keep chats is on.

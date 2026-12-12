@@ -239,6 +239,9 @@ fn refresh(app: &AppHandle) {
             let _ = t.set_menu(Some(menu));
             *ts.handles.lock().unwrap() = Some(handles);
             *ts.texts.lock().unwrap() = Default::default();
+            // Some platforms drop the icon with the old menu; the previous
+            // code re-applied it here too, so forget what was applied.
+            *ts.icon.lock().unwrap() = None;
         }
     }
     let state = app.state::<App>();
@@ -285,19 +288,14 @@ fn refresh(app: &AppHandle) {
         }
     };
     let current_mood = mood(v.phase, guard_level);
-    let icon_changed = {
-        let mut last = ts.icon.lock().unwrap();
-        if *last == Some(current_mood) {
-            false
-        } else {
-            *last = Some(current_mood);
-            true
-        }
-    };
-    if icon_changed {
-        if let Some(t) = tray(app) {
-            let _ = t.set_icon_templated(Some(icon(current_mood)));
-        }
+    // Remember the glyph only once the platform took it, so a failed
+    // set_icon is retried on the next refresh instead of being cached.
+    let applied = *ts.icon.lock().unwrap();
+    if applied != Some(current_mood)
+        && let Some(t) = tray(app)
+        && t.set_icon_templated(Some(icon(current_mood))).is_ok()
+    {
+        *ts.icon.lock().unwrap() = Some(current_mood);
     }
     let next = (
         status.clone(),
