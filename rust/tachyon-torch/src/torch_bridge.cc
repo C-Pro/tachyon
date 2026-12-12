@@ -41,6 +41,7 @@
 #include "tk.h"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -367,6 +368,31 @@ struct MtpHead {
   GatedRes mixer;
 };
 
+/// One layer of the DFlash block draft (dense bf16).
+struct DraftLayer {
+  Tensor in_norm, post_norm;  // [d]
+  Tensor q_norm, k_norm;      // [hd]
+  QLinear q, k, v, o, gate, up, down;
+  Tensor a_base, m_base;   // [2, taps, d]: input side, output side
+  QLinear a_proj, m_proj;  // d -> 2 * taps * groups
+};
+
+/// The DFlash 2 block draft: from the target's hidden states of the committed
+/// positions it proposes `block - 1` tokens after an anchor in one forward,
+/// reading the target's token table and output head.
+struct Draft {
+  bool want = false;
+  bool ok = false;
+  bool causal = true;
+  int64_t layers = 0, heads = 0, kv = 0, hd = 0, inter = 0, block = 0, window = 0, cap = 0;
+  int64_t taps = 0, group = 0, groups = 0, rank = 0, top_k = 0, mask_token = 0;
+  double eps = 1e-6, theta = 1e7;
+  std::vector<int64_t> capture;  // target layers whose mixer input feeds the context
+  QLinear fc, sel;
+  Tensor hidden_norm, norm, pred, succ, inv_freq;
+  std::vector<DraftLayer> L;
+};
+
 } // namespace
 
 struct Model::Impl {
@@ -395,6 +421,8 @@ struct Model::Impl {
   GatedRes mixer;
   std::vector<Layer> layers;
   MtpHead mtp;
+  Draft draft;
+  std::vector<int8_t> cap_slot;  // per target layer: its column block in the draft context, or -1
   Tensor inv_freq;
   uint64_t device_bytes = 0;
   uint64_t host_bytes = 0;
@@ -560,6 +588,78 @@ struct Model::Impl {
     return g;
   }
 
+  QLinear dense(const std::string& prefix) {
+    const auto& w = take_raw(prefix + ".weight");
+    if (w.dim() != 2) {
+      fail(prefix + ": expected a matrix");
+    }
+    QLinear l;
+    l.n = w.size(0);
+    l.k = w.size(1);
+    l.npad = l.n;
+    l.mode = 0;
+    l.w = w.to(at::kBFloat16).to(device).contiguous();
+    count(l);
+    return l;
+  }
+
+  void build_draft() {
+    Draft& D = draft;
+    if (D.capture.empty() || D.block < 2 || D.window <= 0 || D.group <= 0 || d % D.group != 0) {
+      fail("dflash draft: bad config");
+    }
+    if (!D.causal) {
+      fail("dflash draft: only a causal block is supported");
+    }
+    D.groups = d / D.group;
+    D.cap = D.window + D.block;
+    D.fc = dense("dflash.fc");
+    if (D.fc.k != static_cast<int64_t>(D.capture.size()) * d || D.fc.n != d) {
+      fail("dflash.fc.weight has the wrong shape");
+    }
+    D.sel = dense("dflash.candidate_selector.hidden_projection");
+    D.hidden_norm = dev("dflash.hidden_norm.weight", at::kBFloat16);
+    D.norm = dev("dflash.norm.weight", at::kBFloat16);
+    D.pred = dev("dflash.candidate_selector.predecessor_codebook", at::kBFloat16);
+    D.succ = dev("dflash.candidate_selector.successor_codebook", at::kBFloat16);
+    if (D.pred.size(0) != vocab || D.pred.size(1) != D.rank || D.succ.sizes() != D.pred.sizes()) {
+      fail("dflash selector codebooks do not match the target vocabulary");
+    }
+    std::vector<double> freqs;
+    for (int64_t i = 0; i < D.hd / 2; ++i) {
+      freqs.push_back(std::pow(D.theta, -2.0 * static_cast<double>(i) / D.hd));
+    }
+    D.inv_freq = at::tensor(freqs, at::kDouble).to(at::kFloat).to(device);
+    D.L.resize(D.layers);
+    for (int64_t l = 0; l < D.layers; ++l) {
+      DraftLayer& L = D.L[l];
+      const std::string p = "dflash.layers." + std::to_string(l);
+      L.in_norm = dev(p + ".input_layernorm.weight", at::kBFloat16);
+      L.post_norm = dev(p + ".post_attention_layernorm.weight", at::kBFloat16);
+      L.q_norm = dev(p + ".self_attn.q_norm.weight", at::kBFloat16);
+      L.k_norm = dev(p + ".self_attn.k_norm.weight", at::kBFloat16);
+      L.q = dense(p + ".self_attn.q_proj");
+      L.k = dense(p + ".self_attn.k_proj");
+      L.v = dense(p + ".self_attn.v_proj");
+      L.o = dense(p + ".self_attn.o_proj");
+      L.gate = dense(p + ".mlp.gate_proj");
+      L.up = dense(p + ".mlp.up_proj");
+      L.down = dense(p + ".mlp.down_proj");
+      L.a_base = dev(p + ".attention_conv.base_kernel", at::kBFloat16);
+      L.m_base = dev(p + ".mlp_conv.base_kernel", at::kBFloat16);
+      L.a_proj = dense(p + ".attention_conv.kernel_projection");
+      L.m_proj = dense(p + ".mlp_conv.kernel_projection");
+    }
+    cap_slot.assign(n_layers, -1);
+    for (size_t j = 0; j < D.capture.size(); ++j) {
+      if (D.capture[j] < 0 || D.capture[j] >= n_layers) {
+        fail("dflash draft reads a target layer that does not exist");
+      }
+      cap_slot[D.capture[j]] = static_cast<int8_t>(j);
+    }
+    D.ok = true;
+  }
+
   // conv1d weight [C, K, 1] (MLX layout) to [C, K] f32.
   Tensor conv_weight(const std::string& name) {
     auto w = take_raw(name);
@@ -685,6 +785,9 @@ struct Model::Impl {
       mtp.mixer = gated("mtp.hyper_connection_mixer", false);
       mtp.ok = true;
     }
+    if (draft.want) {
+      build_draft();
+    }
   }
 };
 
@@ -739,6 +842,8 @@ struct SpecRun {
   Tensor pos;   // [1] long: the position of the pending token
   Tensor ple;   // flat bf16, K rows per PLE site
   Tensor out;   // [1 + K (+ K - 1)] long: accepted drafts, each row's greedy token, the next drafts
+  Tensor aux;   // [K, taps * d] bf16: the draft's context rows of this pass (DFlash)
+  Tensor sel;   // [slots, top_k, top_k] f32: the next block's transition scores (DFlash)
 };
 
 /// What a deltanet layer needs to rewind to the state after any of the K rows.
@@ -756,6 +861,9 @@ struct State::Impl {
   std::unique_ptr<GraphRun> graph;
   std::unordered_map<int64_t, std::unique_ptr<SpecRun>> spec;
   LayerState head;  // the MTP head layer's attention cache
+  // The DFlash draft's context keys and values per layer, [kv, cap, hd]: a
+  // ring over the positions, slot = position % cap.
+  std::vector<Tensor> dk, dv;
   // Positions the head's cache is valid for (-1: not prepared by spec_prefill).
   int64_t head_len = -1;
   int64_t len = 0;
@@ -769,6 +877,15 @@ struct State::Impl {
     head = LayerState{};
     head_len = -1;
     layers.assign(m.n_layers, LayerState{});
+    dk.clear();
+    dv.clear();
+    if (m.draft.ok) {
+      auto dbf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+      for (int64_t l = 0; l < m.draft.layers; ++l) {
+        dk.push_back(at::zeros({m.draft.kv, m.draft.cap, m.draft.hd}, dbf));
+        dv.push_back(at::zeros({m.draft.kv, m.draft.cap, m.draft.hd}, dbf));
+      }
+    }
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
     // The private pools of the graphs just dropped are only given back to the
     // driver here: without it every new sequence's captures pile up.
@@ -952,6 +1069,10 @@ Tensor attention(const MI& m, const Layer& L, LayerState& st, const Tensor& x, i
 /// Extends shorter than this run the token-by-token recurrence.
 constexpr int64_t kMinChunkedTokens = 8;
 
+/// Rows of the widest verify pass (the pending token and its drafts); a traced
+/// deltanet pass always runs the token recurrence, whatever its length.
+constexpr int64_t kMaxVerifyRows = 8;
+
 /// The gated delta rule over S tokens in chunks of C (the WY form of
 /// fla's chunk_gated_delta_rule / transformers' torch_chunk_gated_delta_rule),
 /// all in f32. Same recurrence as the loop in gdn(): per head, with the state
@@ -1057,13 +1178,10 @@ Tensor gdn(const MI& m, const Layer& L, LayerState& st, const Tensor& x, GdnTrac
 
   Tensor& s = st.rec;
   Tensor y;
-  if (tr != nullptr && m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
-    fail("a traced deltanet pass runs the token recurrence (fewer than 8 rows)");
-  }
   if (tr != nullptr) {
     tr->rec = at::empty({S, m.n_v, m.dv, m.dk}, s.options());
   }
-  if (m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
+  if (tr == nullptr && m.gdn_chunk > 0 && S >= kMinChunkedTokens) {
     y = gdn_chunked(s, qf, kf, vf, beta, lg, m.gdn_chunk).to(at::kBFloat16);
   } else {
     std::vector<Tensor> ys;
@@ -1515,47 +1633,120 @@ Tensor moe_fused(const MI& m, const Layer& L, const Tensor& x_in) {
 #endif
 }
 
+#if defined(TACHYON_TORCH_TK)
+// The per-token buffers of the fused forward for up to `rows` token rows, with
+// attention scratch for caches of up to `cap` positions.
+struct TkScratch {
+  Tensor low, inj, rstd, mixed, proj, att, attn, logits, shg, ids, probs, act;
+};
+
+TkScratch tk_scratch(const MI& m, int64_t rows, int64_t cap) {
+  auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+  auto f32 = bf.dtype(at::kFloat);
+  int64_t in_rows = 0;
+  for (const Layer& L : m.layers) {
+    in_rows = std::max(in_rows, L.t_in.q.size(0));
+  }
+  if (m.mtp.ok) {
+    in_rows = std::max(in_rows, m.mtp.layer.t_in.q.size(0));
+  }
+  TkScratch b;
+  b.low = at::empty({rows, m.lowrank}, bf);
+  b.inj = at::empty({rows, m.hc}, bf);
+  b.rstd = at::empty({rows, m.hc}, f32);
+  b.mixed = at::empty({rows, m.d}, bf);
+  b.proj = at::empty({rows, in_rows}, bf);
+  b.att = at::empty({rows, std::max(m.n_v * m.dv, m.n_heads * m.hd)}, bf);
+  b.attn = at::empty({rows * static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(cap)))}, f32);
+  b.logits = at::empty({rows, m.n_experts}, f32);
+  b.shg = at::empty({rows}, bf);
+  b.ids = at::empty({rows, m.top_k}, bf.dtype(at::kInt));
+  b.probs = at::empty({rows, m.top_k}, f32);
+  b.act = at::empty({rows, m.top_k + 1, m.moe_ff}, bf);
+  return b;
+}
+
+// The hyper-connection input mix of the streams h [rows, hc * d] into
+// b.mixed (and b.inj when the mix combines).
+void tk_mix(const MI& m, const GatedRes& gr, uint16_t* h, TkScratch& b, int rows) {
+  void* s = tk_stream();
+  tk_ok(tk::hc_down(s, tk_qw(gr.t_down), static_cast<int>(gr.t_down.q.size(0)), h, tk_ptr<uint16_t>(gr.norm),
+                    static_cast<float>(m.eps), tk_ptr<uint16_t>(b.low),
+                    gr.combine ? tk_ptr<uint16_t>(b.inj) : nullptr, tk_ptr<float>(b.rstd), rows),
+        "hc_down");
+  tk_ok(tk::hc_up_mix(s, tk_qw(gr.t_up), tk_ptr<uint16_t>(b.low), h, tk_ptr<uint16_t>(gr.norm),
+                      tk_ptr<float>(b.rstd), tk_ptr<uint16_t>(b.mixed), rows),
+        "hc_up_mix");
+}
+
+// One decoder layer (without its PLE) over `rows` consecutive tokens: the
+// streams h [rows, hc * d] at positions pos[0], pos[0] + 1, ... (on the
+// device), added into in place. With traces a deltanet layer keeps its state
+// and writes the state after each row there instead (tk::gdn_in, gdn_rec).
+// Every row gets the arithmetic of a one-row call, so a verify pass sees the
+// numbers the single-token decode would.
+void tk_layer(
+    const MI& m,
+    const Layer& L,
+    LayerState& ls,
+    int64_t cap,
+    const int64_t* pos,
+    uint16_t* h,
+    TkScratch& b,
+    int rows,
+    float* rec_trace = nullptr,
+    uint16_t* conv_trace = nullptr) {
+  void* s = tk_stream();
+  const float eps = static_cast<float>(m.eps);
+  tk_mix(m, L.attn_hc, h, b, rows);
+  if (L.full) {
+    tk_ok(tk::qmv_2048(s, tk_qw(L.t_in), static_cast<int>(L.t_in.q.size(0)), tk_ptr<uint16_t>(b.mixed),
+                       tk_ptr<uint16_t>(b.proj), rows),
+          "qmv_2048");
+    tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(b.proj), tk_ptr<uint16_t>(L.q_norm), tk_ptr<uint16_t>(L.k_norm),
+                        tk_ptr<uint16_t>(ls.k), tk_ptr<uint16_t>(ls.v), static_cast<int>(cap), pos,
+                        tk_ptr<float>(m.inv_freq), eps, tk_ptr<float>(b.attn), tk_ptr<uint16_t>(b.att), rows),
+          "attn_core");
+  } else {
+    tk_ok(tk::gdn_in(s, tk_qw(L.t_in), tk_ptr<uint16_t>(b.mixed), tk_ptr<uint16_t>(ls.conv), tk_ptr<float>(L.conv),
+                     tk_ptr<uint16_t>(b.proj), rows, conv_trace),
+          "gdn_in");
+    tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(b.proj), tk_ptr<float>(ls.rec), tk_ptr<float>(L.neg_a),
+                      tk_ptr<uint16_t>(L.dt_bias), tk_ptr<uint16_t>(L.gdn_norm), eps, m.gate_silu ? 1 : 0,
+                      tk_ptr<uint16_t>(b.att), rows, rec_trace),
+          "gdn_rec");
+  }
+  tk_ok(tk::out_inject(s, tk_qw(L.t_out), tk_ptr<uint16_t>(b.att), tk_ptr<uint16_t>(b.inj), h, rows), "out_inject");
+  tk_mix(m, L.mlp_hc, h, b, rows);
+  tk_ok(tk::moe_router(s, tk_ptr<uint16_t>(L.t_router), tk_qw(L.t_shg), tk_ptr<uint16_t>(b.mixed), rows,
+                       tk_ptr<float>(b.logits), tk_ptr<uint16_t>(b.shg)),
+        "moe_router");
+  tk_ok(tk::moe_gate_up(s, tk_qw(L.t_gate), tk_qw(L.t_up), tk_qw(L.t_sh_gate), tk_qw(L.t_sh_up),
+                        tk_ptr<float>(b.logits), tk_ptr<uint16_t>(b.mixed), rows, tk_ptr<int32_t>(b.ids),
+                        tk_ptr<float>(b.probs), tk_ptr<uint16_t>(b.act)),
+        "moe_gate_up");
+  tk_ok(tk::moe_down(s, tk_qw(L.t_down), tk_qw(L.t_sh_down), tk_ptr<int32_t>(b.ids), tk_ptr<float>(b.probs),
+                     tk_ptr<uint16_t>(b.shg), tk_ptr<uint16_t>(b.act), rows, tk_ptr<uint16_t>(b.inj), h, nullptr),
+        "moe_down");
+}
+#endif
+
 // graph_body through the fused kernels: the streams h stay one bf16 buffer
 // that every block adds into in place.
 void graph_body_fused(const MI& m, State::Impl& st, GraphRun& g) {
 #if defined(TACHYON_TORCH_TK)
   void* s = tk_stream();
   auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
-  auto f32 = bf.dtype(at::kFloat);
-  const float eps = static_cast<float>(m.eps);
+  TkScratch b = tk_scratch(m, 1, g.cap);
   auto h = at::empty({1, m.hc * m.d}, bf);
-  auto low = at::empty({m.lowrank}, bf);
-  auto inj = at::empty({m.hc}, bf);
-  auto rstd = at::empty({m.hc}, f32);
-  auto mixed = at::empty({1, m.d}, bf);
-  int64_t in_rows = 0;
-  for (const Layer& L : m.layers) {
-    in_rows = std::max(in_rows, L.t_in.q.size(0));
-  }
-  auto proj = at::empty({in_rows}, bf);
-  auto att = at::empty({std::max(m.n_v * m.dv, m.n_heads * m.hd)}, bf);
-  auto scratch = at::empty({static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(g.cap)))}, f32);
-  auto logits = at::empty({1, m.n_experts}, f32);
-  auto shg = at::empty({1}, bf);
-  auto ids = at::empty({1, m.top_k}, bf.dtype(at::kInt));
-  auto probs = at::empty({1, m.top_k}, f32);
-  auto act = at::empty({1, m.top_k + 1, m.moe_ff}, bf);
   auto amax = at::empty({1}, bf.dtype(at::kLong));
   const auto* ctl = tk_ptr<const int64_t>(g.ctl);
   auto* hp = tk_ptr<uint16_t>(h);
+  auto* am = tk_ptr<unsigned long long>(amax);
 
   tk_ok(tk::embed(s, tk_ptr<const uint32_t>(m.embed_q), tk_ptr<uint16_t>(m.embed_s),
-                  tk_ptr<uint16_t>(m.embed_b), ctl, 1, hp, tk_ptr<unsigned long long>(amax)),
+                  tk_ptr<uint16_t>(m.embed_b), ctl, 1, hp, am),
         "embed");
-  auto mix = [&](const GatedRes& gr) {
-    tk_ok(tk::hc_down(s, tk_qw(gr.t_down), static_cast<int>(gr.t_down.q.size(0)), hp,
-                      tk_ptr<uint16_t>(gr.norm), eps, tk_ptr<uint16_t>(low),
-                      gr.combine ? tk_ptr<uint16_t>(inj) : nullptr, tk_ptr<float>(rstd)),
-          "hc_down");
-    tk_ok(tk::hc_up_mix(s, tk_qw(gr.t_up), tk_ptr<uint16_t>(low), hp, tk_ptr<uint16_t>(gr.norm),
-                        tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed)),
-          "hc_up_mix");
-  };
   int64_t ple_at = 0;
   for (int64_t i = 0; i < m.n_layers; ++i) {
     const Layer& L = m.layers[i];
@@ -1565,42 +1756,13 @@ void graph_body_fused(const MI& m, State::Impl& st, GraphRun& g) {
       h.add_(ple_device(m, *L.ple, ls, h, g.ple.narrow(0, ple_at, w).view({1, w})));
       ple_at += w;
     }
-    mix(L.attn_hc);
-    if (L.full) {
-      tk_ok(tk::qmv_2048(s, tk_qw(L.t_in), static_cast<int>(L.t_in.q.size(0)), tk_ptr<uint16_t>(mixed),
-                         tk_ptr<uint16_t>(proj)),
-            "qmv_2048");
-      tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(proj), tk_ptr<uint16_t>(L.q_norm), tk_ptr<uint16_t>(L.k_norm),
-                          tk_ptr<uint16_t>(ls.k), tk_ptr<uint16_t>(ls.v), static_cast<int>(g.cap), ctl,
-                          tk_ptr<float>(m.inv_freq), eps, tk_ptr<float>(scratch), tk_ptr<uint16_t>(att)),
-            "attn_core");
-    } else {
-      tk_ok(tk::gdn_in(s, tk_qw(L.t_in), tk_ptr<uint16_t>(mixed), tk_ptr<uint16_t>(ls.conv),
-                       tk_ptr<float>(L.conv), tk_ptr<uint16_t>(proj)),
-            "gdn_in");
-      tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(proj), tk_ptr<float>(ls.rec), tk_ptr<float>(L.neg_a),
-                        tk_ptr<uint16_t>(L.dt_bias), tk_ptr<uint16_t>(L.gdn_norm), eps, m.gate_silu ? 1 : 0,
-                        tk_ptr<uint16_t>(att)),
-            "gdn_rec");
-    }
-    tk_ok(tk::out_inject(s, tk_qw(L.t_out), tk_ptr<uint16_t>(att), tk_ptr<uint16_t>(inj), hp), "out_inject");
-    mix(L.mlp_hc);
-    tk_ok(tk::moe_router(s, tk_ptr<uint16_t>(L.t_router), tk_qw(L.t_shg), tk_ptr<uint16_t>(mixed), 1,
-                         tk_ptr<float>(logits), tk_ptr<uint16_t>(shg)),
-          "moe_router");
-    tk_ok(tk::moe_gate_up(s, tk_qw(L.t_gate), tk_qw(L.t_up), tk_qw(L.t_sh_gate), tk_qw(L.t_sh_up),
-                          tk_ptr<float>(logits), tk_ptr<uint16_t>(mixed), 1, tk_ptr<int32_t>(ids),
-                          tk_ptr<float>(probs), tk_ptr<uint16_t>(act)),
-          "moe_gate_up");
-    tk_ok(tk::moe_down(s, tk_qw(L.t_down), tk_qw(L.t_sh_down), tk_ptr<int32_t>(ids), tk_ptr<float>(probs),
-                       tk_ptr<uint16_t>(shg), tk_ptr<uint16_t>(act), 1, tk_ptr<uint16_t>(inj), hp, nullptr),
-          "moe_down");
+    tk_layer(m, L, ls, g.cap, ctl + 1, hp, b, 1);
   }
-  mix(m.mixer);
-  tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(mixed),
-                    tk_ptr<float>(g.logits), tk_ptr<unsigned long long>(amax)),
+  tk_mix(m, m.mixer, hp, b, 1);
+  tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(b.mixed),
+                    tk_ptr<float>(g.logits), am, 1),
         "lm_head");
-  tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), tk_ptr<int64_t>(g.argmax)), "amax_index");
+  tk_ok(tk::amax_index(s, am, 1, tk_ptr<int64_t>(g.argmax)), "amax_index");
 #else
   (void)m;
   (void)st;
@@ -1767,6 +1929,166 @@ Tensor causal_bias(const MI& m, const Tensor& posv, int64_t cap) {
       .masked_fill_(at::arange(cap, lopts).unsqueeze(0) > posv.unsqueeze(1), -INFINITY);
 }
 
+// Token rows of the target's embedding table, dequantized to bf16: [n, d].
+Tensor embed_rows(const MI& m, const Tensor& ids) {
+  return dequant(
+             m.embed_q.index_select(0, ids),
+             m.embed_s.index_select(0, ids),
+             m.embed_b.index_select(0, ids),
+             m.group)
+      .to(at::kBFloat16);
+}
+
+// Non-traditional RoPE over every lane of x [H, S, hd] at the positions
+// `pos_f` ([S] f32), with the draft's own frequencies.
+Tensor draft_rope(const Tensor& x, const Tensor& pos_f, const Tensor& inv_freq) {
+  const int64_t half = x.size(-1) / 2;
+  auto ang = pos_f.unsqueeze(1) * inv_freq.unsqueeze(0);
+  auto c = ang.cos();
+  auto s = ang.sin();
+  auto xf = x.to(at::kFloat);
+  auto x1 = xf.narrow(-1, 0, half);
+  auto x2 = xf.narrow(-1, half, half);
+  return at::cat({x1 * c - x2 * s, x1 * s + x2 * c}, -1).to(x.scalar_type());
+}
+
+// DFlashGroupedConv: out[t] = sum_tap (base[side, tap] + delta[t, side, tap])
+// * h[t - tap] per channel, one delta per group of channels, rows before the
+// block's first counting as zero. `deltas` is [S, 2, taps, groups].
+Tensor draft_gconv(const Draft& D, const Tensor& h, const Tensor& deltas, const Tensor& base, int64_t side) {
+  const int64_t S = h.size(0);
+  const int64_t d = h.size(1);
+  auto delta = deltas.select(1, side).unsqueeze(-1).expand({S, D.taps, D.groups, D.group}).reshape({S, D.taps, d});
+  auto coef = base.select(0, side).unsqueeze(0) + delta;
+  auto out = coef.select(1, 0) * h;
+  for (int64_t t = 1; t < D.taps && t < S; ++t) {
+    auto prev = at::cat({at::zeros({t, d}, h.options()), h.narrow(0, 0, S - t)}, 0);
+    out = out + coef.select(1, t) * prev;
+  }
+  return out;
+}
+
+// Writes the draft's context keys and values for R committed rows: `aux`
+// [R, taps * d] are the target's mixer inputs of the positions pos0 ..
+// pos0 + R - 1 (`pos0` [1] long, R <= cap), through fc and hidden_norm once and
+// every draft layer's own k/v projection.
+void draft_append(const MI& m, State::Impl& st, const Tensor& aux, const Tensor& pos0) {
+  const Draft& D = m.draft;
+  const int64_t R = aux.size(0);
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  auto posv = pos0 + at::arange(R, lopts);
+  auto pos_f = posv.to(at::kFloat);
+  auto slots = at::remainder(posv, D.cap);
+  auto c = rms_w(D.fc(aux), D.hidden_norm, D.eps);
+  for (int64_t l = 0; l < D.layers; ++l) {
+    const DraftLayer& L = D.L[l];
+    auto k = rms_w(L.k(c).view({R, D.kv, D.hd}), L.k_norm, D.eps).transpose(0, 1);
+    k = draft_rope(k, pos_f, D.inv_freq);
+    auto v = L.v(c).view({R, D.kv, D.hd}).transpose(0, 1);
+    st.dk[l].index_copy_(1, slots, k.contiguous());
+    st.dv[l].index_copy_(1, slots, v.contiguous());
+  }
+}
+
+// The block forward: `embeds` [block, d] (the anchor's row, then the mask
+// token's) at the positions len .. len + block - 1, over the ring of the
+// positions before `len` (`len` [1] long). Returns the normed rows [block, d].
+Tensor draft_block(const MI& m, const State::Impl& st, const Tensor& embeds, const Tensor& len) {
+  const Draft& D = m.draft;
+  const int64_t S = D.block;
+  const int64_t g = D.heads / D.kv;
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  auto fopts = at::TensorOptions().dtype(at::kFloat).device(m.device);
+  auto qpos = len + at::arange(S, lopts);
+  auto pos_f = qpos.to(at::kFloat);
+  // The position each ring slot holds: the latest one before `len` of its residue.
+  auto slot = at::arange(D.cap, lopts);
+  auto held = (len - 1) - at::remainder(len - 1 - slot, D.cap);
+  auto visible = (held >= 0).unsqueeze(0) & ((qpos.unsqueeze(1) - held.unsqueeze(0)) < D.window);
+  auto ring_bias = at::zeros({S, D.cap}, fopts).masked_fill_(visible.logical_not(), -INFINITY);
+  auto rows = at::arange(S, lopts);
+  auto block_bias = at::zeros({S, S}, fopts).masked_fill_(rows.unsqueeze(0) > rows.unsqueeze(1), -INFINITY);
+  auto bias = at::cat({ring_bias, block_bias}, 1);
+  const double scale = 1.0 / std::sqrt(static_cast<double>(D.hd));
+  auto h = embeds;
+  for (int64_t l = 0; l < D.layers; ++l) {
+    const DraftLayer& L = D.L[l];
+    auto x = rms_w(h, L.in_norm, D.eps);
+    auto ad = L.a_proj(x).view({S, 2, D.taps, D.groups});
+    auto xc = draft_gconv(D, x, ad, L.a_base, 0);
+    auto q = rms_w(L.q(xc).view({S, D.heads, D.hd}), L.q_norm, D.eps).transpose(0, 1);
+    q = draft_rope(q, pos_f, D.inv_freq);
+    auto k = rms_w(L.k(xc).view({S, D.kv, D.hd}), L.k_norm, D.eps).transpose(0, 1);
+    k = draft_rope(k, pos_f, D.inv_freq);
+    auto v = L.v(xc).view({S, D.kv, D.hd}).transpose(0, 1);
+    auto keys = at::cat({st.dk[l], k}, 1);
+    auto vals = at::cat({st.dv[l], v}, 1);
+    const int64_t total = D.cap + S;
+    auto qh = q.reshape({D.kv, g * S, D.hd});
+    auto scores = at::bmm(qh, keys.transpose(1, 2)).to(at::kFloat) * scale;
+    scores = scores.view({D.kv, g, S, total}) + bias;
+    auto probs = at::softmax(scores.view({D.kv, g * S, total}), -1).to(at::kBFloat16);
+    auto att = at::bmm(probs, vals).view({D.heads, S, D.hd}).transpose(0, 1).reshape({S, D.heads * D.hd});
+    auto a = draft_gconv(D, L.o(att), ad, L.a_base, 1);
+    h = h + a;
+    auto y = rms_w(h, L.post_norm, D.eps);
+    auto md = L.m_proj(y).view({S, 2, D.taps, D.groups});
+    auto yc = draft_gconv(D, y, md, L.m_base, 0);
+    auto mm = L.down(at::silu(L.gate(yc)) * L.up(yc));
+    h = h + draft_gconv(D, mm, md, L.m_base, 1);
+  }
+  return rms_w(h, D.norm, D.eps);
+}
+
+// The selector over the block rows 1 .. block - 1: each slot's top-k tokens
+// under the target's head and the score of every (previous pick, candidate)
+// transition. Returns (candidates [slots, k] long, scores [slots, k, k] f32);
+// slot 0's previous pick is the anchor `anchor` ([1] long).
+std::pair<Tensor, Tensor> draft_select(const MI& m, const Tensor& rows, const Tensor& anchor) {
+  const Draft& D = m.draft;
+  const int64_t slots = D.block - 1;
+  const int64_t k = D.top_k;
+  auto r = rows.narrow(0, 1, slots);
+  auto logits = m.lm_head(r).to(at::kFloat);
+  auto top = logits.topk(k, -1);
+  auto unary = std::get<0>(top);
+  auto cand = std::get<1>(top);
+  auto proj = D.sel(r).to(at::kFloat);
+  auto first = anchor.reshape({1, 1}).expand({1, k});
+  auto pred_ids = slots > 1 ? at::cat({first, cand.narrow(0, 0, slots - 1)}, 0) : first;
+  auto a = D.pred.index_select(0, pred_ids.reshape({-1})).to(at::kFloat).view({slots, k, D.rank});
+  auto b = D.succ.index_select(0, cand.reshape({-1})).to(at::kFloat).view({slots, k, D.rank});
+  a = a * proj.view({slots, 1, D.rank});
+  auto scores = at::bmm(a, b.transpose(1, 2)) + unary.view({slots, 1, k});
+  return {cand, scores};
+}
+
+// Appends the context rows `aux` (positions from `pos0`), then drafts the
+// block after the anchor at position `len`.
+std::pair<Tensor, Tensor> draft_step(
+    const MI& m,
+    State::Impl& st,
+    const Tensor& aux,
+    const Tensor& pos0,
+    const Tensor& anchor,
+    const Tensor& len) {
+  const Draft& D = m.draft;
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  draft_append(m, st, aux, pos0);
+  auto ids = at::cat({anchor.reshape({1}), at::full({D.block - 1}, D.mask_token, lopts)}, 0);
+  return draft_select(m, draft_block(m, st, embed_rows(m, ids), len), anchor);
+}
+
+// Copies the mixer input `x` [S, d] of target layer `i` into its column block
+// of the draft's context rows `sink` ([R, taps * d]; the last R rows of x).
+void tap_layer(const MI& m, const Tensor* sink, int64_t i, const Tensor& x) {
+  if (sink == nullptr || !sink->defined() || m.cap_slot.empty() || m.cap_slot[i] < 0) {
+    return;
+  }
+  const int64_t R = sink->size(0);
+  sink->narrow(1, static_cast<int64_t>(m.cap_slot[i]) * m.d, m.d).copy_(x.narrow(0, x.size(0) - R, R));
+}
+
 // `gamma` chained drafts after head streams `stream` ([1, hc * d]) whose first
 // draft is `draft` ([1] long); the head rows go to positions first_pos, +1, ...
 // (device scalars, [1] long). Returns all gamma drafts, [gamma] long.
@@ -1819,6 +2141,7 @@ void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
       ple_at += K * w;
     }
     auto [x, inject] = gated_residual(m, L.attn_hc, h);
+    tap_layer(m, &g.aux, i, x);
     x = L.full ? attention_rows(m, L, ls, x, posv, pos_f, bias) : gdn(m, L, ls, x, &gdn_trace[i]);
     h = inject_add(m, h, x, inject);
     auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
@@ -1845,6 +2168,15 @@ void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
     }
   }
   std::vector<Tensor> out{accepted, ys};
+  if (m.draft.ok) {
+    // The rows of this pass past the accepted one go into the ring as scratch:
+    // the ring is a block wider than the window, so no later query reads them,
+    // and the next pass overwrites them.
+    auto anchor = ys.index_select(0, accepted);
+    auto next = draft_step(m, st, g.aux, g.pos, anchor, g.pos + accepted + 1);
+    out.push_back(next.first.reshape({-1}));
+    g.sel.copy_(next.second);
+  }
   if (m.mtp.ok) {
     // The head takes the K rows with the main model's own streams and tokens
     // (rows past the accepted one are scratch the next pass overwrites), then
@@ -1858,17 +2190,145 @@ void verify_body(const MI& m, State::Impl& st, SpecRun& g) {
   g.out.copy_(at::cat(out, 0));
 }
 
+// verify_body through the fused kernels (TACHYON_TORCH_TK=1). In the fused
+// kernels the K rows get the per-row arithmetic of the single-token decode;
+// the PLE sites stay on ATen over K rows, so whether a pass commits exactly
+// the tokens plain decoding would rests on those matching a one-row call (the
+// selftest reports it as ple_rows_info). The deltanet layers keep their state
+// and write per-row traces; one kernel rolls all of them back after the
+// verdict. The MTP head runs on the fused kernels as well, all but its input
+// mix (two 2048-wide linears on ATen).
+void verify_body_fused(const MI& m, State::Impl& st, SpecRun& g) {
+#if defined(TACHYON_TORCH_TK)
+  const int64_t K = g.k;
+  const int rows = static_cast<int>(K);
+  void* s = tk_stream();
+  auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+  auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+  const int64_t hs = m.hc * m.d;
+  const int64_t conv_c = 2 * m.n_k * m.dk + m.n_v * m.dv;
+  int64_t n_gdn = 0;
+  for (const Layer& L : m.layers) {
+    n_gdn += L.full ? 0 : 1;
+  }
+  if (n_gdn > tk::kMaxGdnLayers) {
+    fail("TACHYON_TORCH_TK=1: more deltanet layers than the rollback kernel takes");
+  }
+  TkScratch b = tk_scratch(m, K, std::max(g.cap, g.head_cap));
+  auto h = at::empty({K, hs}, bf);
+  auto amax = at::empty({K}, lopts);
+  auto ys = at::empty({K}, lopts);
+  auto chain_pos = at::empty({std::max<int64_t>(K - 2, 1)}, lopts);
+  auto rec_tr = at::empty({n_gdn, K, m.n_v, m.dv, m.dk}, bf.dtype(at::kFloat));
+  auto conv_tr = at::empty({n_gdn, m.conv_k - 1 + K, conv_c}, bf);
+  const auto* pos = tk_ptr<const int64_t>(g.pos);
+  auto* hp = tk_ptr<uint16_t>(h);
+  auto* am = tk_ptr<unsigned long long>(amax);
+  auto* out = tk_ptr<int64_t>(g.out);
+
+  tk_ok(tk::embed(s, tk_ptr<const uint32_t>(m.embed_q), tk_ptr<uint16_t>(m.embed_s),
+                  tk_ptr<uint16_t>(m.embed_b), tk_ptr<const int64_t>(g.toks), rows, hp, am),
+        "embed");
+  std::vector<Tensor> ple_full(m.n_layers);
+  tk::GdnRoll roll{};
+  int64_t ple_at = 0;
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    LayerState& ls = st.layers[i];
+    if (L.ple) {
+      const int64_t w = ple_row_width(*L.ple);
+      h.add_(ple_device(m, *L.ple, ls, h, g.ple.narrow(0, ple_at, K * w).view({K, w}), &ple_full[i]));
+      ple_at += K * w;
+    }
+    float* rt = nullptr;
+    uint16_t* ct = nullptr;
+    if (!L.full) {
+      const int j = roll.layers++;
+      rt = tk_ptr<float>(rec_tr[j]);
+      ct = tk_ptr<uint16_t>(conv_tr[j]);
+      roll.rec[j] = tk_ptr<float>(ls.rec);
+      roll.rec_trace[j] = rt;
+      roll.conv[j] = tk_ptr<uint16_t>(ls.conv);
+      roll.conv_trace[j] = ct;
+    }
+    tk_layer(m, L, ls, g.cap, pos, hp, b, rows, rt, ct);
+  }
+  tk_mix(m, m.mixer, hp, b, rows);
+  tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(b.mixed), nullptr, am,
+                    rows),
+        "lm_head");
+  tk_ok(tk::amax_index(s, am, rows, tk_ptr<int64_t>(ys)), "amax_index");
+  tk_ok(tk::spec_accept(s, tk_ptr<const int64_t>(g.toks), tk_ptr<const int64_t>(ys), rows, pos, out,
+                        tk_ptr<int64_t>(chain_pos)),
+        "spec_accept");
+  // Every recurrent state back to just after the accepted row.
+  tk_ok(tk::gdn_rollback(s, roll, out), "gdn_rollback");
+  auto accepted = g.out.narrow(0, 0, 1);
+  for (int64_t i = 0; i < m.n_layers; ++i) {
+    const Layer& L = m.layers[i];
+    if (L.ple) {
+      auto rows_t = accepted + 1 + at::arange(L.ple->cfg.state_len, lopts);
+      st.layers[i].ple_conv.copy_(ple_full[i].index_select(0, rows_t));
+    }
+  }
+  if (m.mtp.ok) {
+    // As in verify_body: the head takes the K rows with the main model's
+    // streams and greedy tokens, drafts from the accepted row and chains on
+    // from its own streams.
+    const Layer& HL = m.mtp.layer;
+    auto heads = at::empty({K}, lopts);
+    auto hin = mtp_inputs(m, h, g.out.narrow(0, 1, K)).contiguous();
+    tk_layer(m, HL, st.head, g.head_cap, pos, tk_ptr<uint16_t>(hin), b, rows);
+    tk_mix(m, m.mtp.mixer, tk_ptr<uint16_t>(hin), b, rows);
+    tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(b.mixed), nullptr, am,
+                      rows),
+          "lm_head");
+    tk_ok(tk::amax_index(s, am, rows, tk_ptr<int64_t>(heads)), "amax_index");
+    auto cur = at::empty({1, hs}, bf);
+    tk_ok(tk::pick_row(s, tk_ptr<uint16_t>(hin), static_cast<int>(hs), tk_ptr<const int64_t>(heads), out,
+                       tk_ptr<uint16_t>(cur), out + 1 + K),
+          "pick_row");
+    for (int64_t j = 1; j + 1 < K; ++j) {
+      auto x = mtp_inputs(m, cur, g.out.narrow(0, K + j, 1)).contiguous();
+      tk_layer(m, HL, st.head, g.head_cap, tk_ptr<const int64_t>(chain_pos) + (j - 1), tk_ptr<uint16_t>(x), b, 1);
+      tk_mix(m, m.mtp.mixer, tk_ptr<uint16_t>(x), b, 1);
+      tk_ok(tk::lm_head(s, tk_qw(m.t_lm_head), static_cast<int>(m.vocab), tk_ptr<uint16_t>(b.mixed), nullptr, am,
+                        1),
+            "lm_head");
+      tk_ok(tk::amax_index(s, am, 1, out + 1 + K + j), "amax_index");
+      cur = x;
+    }
+  }
+#else
+  (void)m;
+  (void)st;
+  (void)g;
+  fail("this build has no fused kernels");
+#endif
+}
+
+void run_verify_body(const MI& m, State::Impl& st, SpecRun& g) {
+  if (m.tk) {
+    verify_body_fused(m, st, g);
+  } else {
+    verify_body(m, st, g);
+  }
+}
+
 Tensor layer_forward(
     const MI& m,
     const Layer& L,
     LayerState& st,
     Tensor h,
     const std::vector<int64_t>& ids,
-    int64_t offset) {
+    int64_t offset,
+    const Tensor* sink = nullptr,
+    int64_t index = 0) {
   if (L.ple) {
     h = h + ple_forward(m, *L.ple, st, h, ids);
   }
   auto [x, inject] = gated_residual(m, L.attn_hc, h);
+  tap_layer(m, sink, index, x);
   x = L.full ? attention(m, L, st, x, offset) : gdn(m, L, st, x);
   h = inject_add(m, h, x, inject);
   auto [y, inject2] = gated_residual(m, L.mlp_hc, h);
@@ -1987,11 +2447,48 @@ void model_set_gdn_chunk(Model& model, uint32_t chunk) {
   model.impl().gdn_chunk = chunk;
 }
 
+Status model_set_dflash(Model& model, const DflashCfg& cfg) {
+  return guarded([&] {
+    auto& m = model.impl();
+    if (m.finalized) {
+      fail("model already finalized");
+    }
+    Draft& D = m.draft;
+    D.want = true;
+    D.layers = cfg.layers;
+    D.heads = cfg.heads;
+    D.kv = cfg.kv_heads;
+    D.hd = cfg.head_dim;
+    D.inter = cfg.intermediate;
+    D.eps = cfg.eps;
+    D.theta = cfg.rope_theta;
+    D.block = cfg.block;
+    D.window = cfg.window;
+    D.causal = cfg.causal;
+    D.taps = cfg.conv_taps;
+    D.group = cfg.conv_group;
+    D.rank = cfg.selector_rank;
+    D.top_k = cfg.top_k;
+    D.mask_token = cfg.mask_token;
+    D.capture.clear();
+    for (size_t id : cfg.capture) {
+      D.capture.push_back(static_cast<int64_t>(id));
+    }
+    if (D.heads % D.kv != 0 || D.hd % 2 != 0 || D.block > kMaxVerifyRows) {
+      fail("dflash draft: unsupported shape (heads/kv_heads, even head_dim, block <= " +
+           std::to_string(kMaxVerifyRows) + ")");
+    }
+  });
+}
+
 Status model_finalize(Model& model) {
   return guarded([&] {
     auto& m = model.impl();
     if (m.finalized) {
       fail("model already finalized");
+    }
+    if (m.draft.want && m.has("mtp.fc_embedding.weight")) {
+      fail("an MTP head and a DFlash draft cannot both be loaded");
     }
     const char* tk_env = std::getenv("TACHYON_TORCH_TK");
     m.tk = tk_env != nullptr && std::string(tk_env) == "1";
@@ -2002,6 +2499,10 @@ Status model_finalize(Model& model) {
 #endif
       if (!m.device.is_cuda()) {
         fail("TACHYON_TORCH_TK=1 runs on a CUDA or ROCm device, not " + m.device.str());
+      }
+      if (m.draft.want) {
+        fail("TACHYON_TORCH_TK=1 does not run a DFlash draft: its fused verify pass drafts "
+             "with the MTP head only");
       }
       tk_check_geometry(m);
     }
@@ -2059,7 +2560,7 @@ rust::String model_summary(const Model& model) {
     << " int4_linears=" << m.n_int4 << " dense_linears=" << m.n_dense
     << " device_mb=" << (m.device_bytes >> 20) << " host_ple_mb=" << (m.host_bytes >> 20)
     << " checkpoint_tensors=" << m.unused << " mtp=" << (m.mtp.ok ? 1 : 0)
-    << " tk=" << (m.tk ? 1 : 0);
+    << " tk=" << (m.tk ? 1 : 0) << " dflash=" << (m.draft.ok ? 1 : 0);
   return rust::String(s.str());
 }
 
@@ -2194,7 +2695,13 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
     g->toks = at::zeros({K}, lopts);
     g->pos = at::zeros({1}, lopts);
     g->ple = at::zeros({ple_total}, at::TensorOptions().dtype(at::kBFloat16).device(m.device));
-    g->out = at::zeros({1 + K + (m.mtp.ok ? K - 1 : 0)}, lopts);
+    const int64_t slots = m.draft.ok ? m.draft.block - 1 : 0;
+    g->out = at::zeros({1 + K + (m.mtp.ok ? K - 1 : 0) + slots * (m.draft.ok ? m.draft.top_k : 0)}, lopts);
+    if (m.draft.ok) {
+      auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+      g->aux = at::zeros({K, static_cast<int64_t>(m.draft.capture.size()) * m.d}, bf);
+      g->sel = at::zeros({slots, m.draft.top_k, m.draft.top_k}, at::TensorOptions().dtype(at::kFloat).device(m.device));
+    }
     slot = std::move(g);
   }
   SpecRun& g = *slot;
@@ -2246,7 +2753,7 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
       {
         c10::cuda::CUDAStreamGuard guard(side);
         g.graph->capture_begin();
-        verify_body(m, st, g);
+        run_verify_body(m, st, g);
         g.graph->capture_end();
       }
       g.captured = true;
@@ -2256,7 +2763,7 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
 #endif
   if (!replay || !g.warmed) {
     g.cap = cap;
-    verify_body(m, st, g);
+    run_verify_body(m, st, g);
     g.warmed = true;
   }
 
@@ -2272,6 +2779,19 @@ void verify_step(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, 
   if (m.mtp.ok) {
     for (int64_t j = 0; j < K - 1; ++j) {
       out.drafts.push_back(static_cast<uint32_t>(o[1 + K + j]));
+    }
+  }
+  out.cands.clear();
+  out.scores.clear();
+  if (m.draft.ok) {
+    const int64_t n = (m.draft.block - 1) * m.draft.top_k;
+    for (int64_t j = 0; j < n; ++j) {
+      out.cands.push_back(static_cast<uint32_t>(o[1 + K + j]));
+    }
+    auto sel = g.sel.to(at::kCPU).contiguous();
+    const float* sp = sel.data_ptr<float>();
+    for (int64_t j = 0; j < sel.numel(); ++j) {
+      out.scores.push_back(sp[j]);
     }
   }
   st.len += accepted + 1;
@@ -2311,8 +2831,8 @@ Status spec_verify(
       fail("the MTP head is not at this position: prefill with spec_prefill and keep to verify passes");
     }
     const int64_t K = 1 + static_cast<int64_t>(drafts.size());
-    if (K < 2 || K >= kMinChunkedTokens) {
-      fail("a verify pass takes 1 to " + std::to_string(kMinChunkedTokens - 2) + " drafts");
+    if (K < 2 || K > kMaxVerifyRows || (m.draft.ok && K > m.draft.block)) {
+      fail("a verify pass takes 1 to " + std::to_string(kMaxVerifyRows - 1) + " drafts");
     }
     std::vector<int64_t> ids{static_cast<int64_t>(cur)};
     for (uint32_t d : drafts) {
@@ -2330,7 +2850,12 @@ Status spec_verify(
 }
 
 // The final streams [S, hc * d] of `ids` run after `offset` tokens.
-Tensor forward_streams(const MI& m, State::Impl& st, const std::vector<int64_t>& ids, int64_t offset) {
+Tensor forward_streams(
+    const MI& m,
+    State::Impl& st,
+    const std::vector<int64_t>& ids,
+    int64_t offset,
+    const Tensor* sink = nullptr) {
   auto ids_t = at::tensor(ids, at::kLong).to(m.device);
   auto h = dequant(
                m.embed_q.index_select(0, ids_t),
@@ -2340,7 +2865,7 @@ Tensor forward_streams(const MI& m, State::Impl& st, const std::vector<int64_t>&
                .to(at::kBFloat16);
   h = h.repeat({1, m.hc});
   for (int64_t i = 0; i < m.n_layers; ++i) {
-    h = layer_forward(m, m.layers[i], st.layers[i], h, ids, offset);
+    h = layer_forward(m, m.layers[i], st.layers[i], h, ids, offset, sink, i);
   }
   return h;
 }
@@ -2365,8 +2890,8 @@ Status spec_prefill(
     if (tokens.empty()) {
       fail("prefill needs at least one token");
     }
-    if (gamma < 1 || static_cast<int64_t>(gamma) >= kMinChunkedTokens - 1) {
-      fail("a verify pass takes 1 to " + std::to_string(kMinChunkedTokens - 2) + " drafts");
+    if (gamma < 1 || static_cast<int64_t>(gamma) >= kMaxVerifyRows) {
+      fail("a verify pass takes 1 to " + std::to_string(kMaxVerifyRows - 1) + " drafts");
     }
     std::vector<int64_t> ids;
     ids.reserve(tokens.size());
@@ -2379,7 +2904,14 @@ Status spec_prefill(
     st.reset(m);
     st.poisoned = true;
     const int64_t S = static_cast<int64_t>(ids.size());
-    auto h = forward_streams(m, st, ids, 0);
+    Tensor sink;
+    if (m.draft.ok) {
+      // Only the last `window` positions can ever be read back.
+      sink = at::zeros(
+          {std::min(S, m.draft.window), static_cast<int64_t>(m.draft.capture.size()) * m.d},
+          at::TensorOptions().dtype(at::kBFloat16).device(m.device));
+    }
+    auto h = forward_streams(m, st, ids, 0, m.draft.ok ? &sink : nullptr);
     auto x = gated_residual(m, m.mixer, h.narrow(0, S - 1, 1)).first;
     const int64_t first = m.lm_head(x).to(at::kFloat).reshape({-1}).argmax().item<int64_t>();
     st.len = S;
@@ -2388,6 +2920,22 @@ Status spec_prefill(
     out.tokens.push_back(static_cast<uint32_t>(first));
     out.accepted = 0;
     out.drafts.clear();
+    out.cands.clear();
+    out.scores.clear();
+    if (m.draft.ok) {
+      auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+      auto next = draft_step(
+          m, st, sink, at::full({1}, S - sink.size(0), lopts), at::full({1}, first, lopts),
+          at::full({1}, S, lopts));
+      auto cand = next.first.to(at::kCPU).contiguous();
+      for (int64_t j = 0; j < cand.numel(); ++j) {
+        out.cands.push_back(static_cast<uint32_t>(cand.data_ptr<int64_t>()[j]));
+      }
+      auto sc = next.second.to(at::kCPU).contiguous();
+      for (int64_t j = 0; j < sc.numel(); ++j) {
+        out.scores.push_back(sc.data_ptr<float>()[j]);
+      }
+    }
     if (m.mtp.ok) {
       // Row j of the head: the streams of position j and the token at j + 1.
       auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
@@ -2464,6 +3012,47 @@ Status forward(
     }
     st.len = offset + S;
     st.poisoned = false;
+  });
+}
+
+Status draft_probe(
+    const Model& model,
+    State& state,
+    rust::Slice<const float> aux,
+    uint32_t rows,
+    uint32_t anchor,
+    SpecOut& out) {
+  return guarded([&] {
+    const auto& m = model.impl();
+    auto& st = state.impl();
+    if (!m.draft.ok) {
+      fail("no DFlash draft is loaded");
+    }
+    const int64_t width = static_cast<int64_t>(m.draft.capture.size()) * m.d;
+    if (rows == 0 || static_cast<int64_t>(aux.size()) != static_cast<int64_t>(rows) * width) {
+      fail("draft_probe: aux must hold rows x taps x hidden values");
+    }
+    st.reset(m);
+    const int64_t S = rows;
+    const int64_t R = std::min(S, m.draft.window);
+    auto bf = at::TensorOptions().dtype(at::kBFloat16).device(m.device);
+    auto lopts = at::TensorOptions().dtype(at::kLong).device(m.device);
+    auto host = at::from_blob(
+        const_cast<float*>(aux.data()), {S, width}, at::TensorOptions().dtype(at::kFloat));
+    auto tail = host.narrow(0, S - R, R).to(bf).to(m.device);
+    auto next = draft_step(
+        m, st, tail, at::full({1}, S - R, lopts), at::full({1}, static_cast<int64_t>(anchor), lopts),
+        at::full({1}, S, lopts));
+    out.cands.clear();
+    out.scores.clear();
+    auto cand = next.first.to(at::kCPU).contiguous();
+    for (int64_t j = 0; j < cand.numel(); ++j) {
+      out.cands.push_back(static_cast<uint32_t>(cand.data_ptr<int64_t>()[j]));
+    }
+    auto sc = next.second.to(at::kCPU).contiguous();
+    for (int64_t j = 0; j < sc.numel(); ++j) {
+      out.scores.push_back(sc.data_ptr<float>()[j]);
+    }
   });
 }
 
@@ -2565,6 +3154,22 @@ Status selftest_tk(rust::Str device) {
       }
     };
 
+    // Bit for bit: several token rows in one call against one call per row,
+    // as a verify pass must match the single-token decode.
+    auto same = [&](const char* name, const Tensor& got, const Tensor& want, bool fatal = true) {
+      c10::cuda::device_synchronize();
+      auto bits = [](const Tensor& t) {
+        auto c = t.contiguous().cpu();
+        return c.element_size() == 2 ? c.view(at::kShort) : c.element_size() == 4 ? c.view(at::kInt)
+                                                                                   : c.view(at::kLong);
+      };
+      const bool eq = got.sizes() == want.sizes() && at::equal(bits(got), bits(want));
+      o << name << (eq ? "=same " : "=DIFF ");
+      if (!eq && fatal) {
+        bad += std::string(" ") + name;
+      }
+    };
+
     // embedding
     {
       auto w = rand_w(50, 2048);
@@ -2583,16 +3188,16 @@ Status selftest_tk(rust::Str device) {
       auto w = rand_w(300, 2048);
       auto x = rnd({1, 2048}, 1.0);
       auto y = at::empty({300}, bf);
-      tk_ok(tk::qmv_2048(s, tk_qw(w.t), 300, tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(y)), "qmv_2048");
+      tk_ok(tk::qmv_2048(s, tk_qw(w.t), 300, tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(y), 1), "qmv_2048");
       check("qmv_2048", y, lin(x, w.dense(dev)), 1e-2);
       auto head = rand_w(1000, 2048);
       auto logits = at::empty({1000}, f32);
       auto amax = at::zeros({1}, lng);
       auto idx = at::zeros({}, lng);
       tk_ok(tk::lm_head(s, tk_qw(head.t), 1000, tk_ptr<uint16_t>(x), tk_ptr<float>(logits),
-                        tk_ptr<unsigned long long>(amax)),
+                        tk_ptr<unsigned long long>(amax), 1),
             "lm_head");
-      tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), tk_ptr<int64_t>(idx)), "amax_index");
+      tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), 1, tk_ptr<int64_t>(idx)), "amax_index");
       auto ref = lin(x, head.dense(dev)).to(at::kFloat).reshape({-1});
       check("lm_head", logits, ref, 1e-2);
       // The kernel's own argmax over its own logits.
@@ -2609,10 +3214,10 @@ Status selftest_tk(rust::Str device) {
       auto rstd = at::empty({4}, f32);
       auto mixed = at::empty({1, 2048}, bf);
       tk_ok(tk::hc_down(s, tk_qw(wd.t), 260, tk_ptr<uint16_t>(h), tk_ptr<uint16_t>(norm), epsf,
-                        tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(inj), tk_ptr<float>(rstd)),
+                        tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(inj), tk_ptr<float>(rstd), 1),
             "hc_down");
       tk_ok(tk::hc_up_mix(s, tk_qw(wu.t), tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(h), tk_ptr<uint16_t>(norm),
-                          tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed)),
+                          tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed), 1),
             "hc_up_mix");
       auto normed = rms_group(h, norm, 2048, eps);
       auto down = lin(normed, wd.dense(dev));
@@ -2639,10 +3244,11 @@ Status selftest_tk(rust::Str device) {
       auto gin = at::empty({12352}, bf);
       auto out = at::empty({4096}, bf);
       tk_ok(tk::gdn_in(s, tk_qw(win.t), tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(conv_state), tk_ptr<float>(conv_w),
-                       tk_ptr<uint16_t>(gin)),
+                       tk_ptr<uint16_t>(gin), 1, nullptr),
             "gdn_in");
       tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(gin), tk_ptr<float>(rec), tk_ptr<float>(neg_a),
-                        tk_ptr<uint16_t>(dt_bias), tk_ptr<uint16_t>(norm_w), epsf, 0, tk_ptr<uint16_t>(out)),
+                        tk_ptr<uint16_t>(dt_bias), tk_ptr<uint16_t>(norm_w), epsf, 0, tk_ptr<uint16_t>(out), 1,
+                        nullptr),
             "gdn_rec");
       // gdn() for one row with dense weights
       auto dense = win.dense(dev);
@@ -2684,7 +3290,7 @@ Status selftest_tk(rust::Str device) {
       auto x = rnd({4096}, 1.0);
       auto inj = rnd({4}, 0.3, 1.0);
       auto h2 = h.clone();
-      tk_ok(tk::out_inject(s, tk_qw(w.t), tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(h2)),
+      tk_ok(tk::out_inject(s, tk_qw(w.t), tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(h2), 1),
             "out_inject");
       auto y = lin(x.view({1, 4096}), w.dense(dev));
       check("out_inject", h2, h + (y.unsqueeze(1) * inj.view({1, 4, 1})).reshape({1, 8192}), 1e-2);
@@ -2714,8 +3320,9 @@ Status selftest_tk(rust::Str device) {
       auto scratch = at::empty({static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(cap)))}, f32);
       auto out = at::empty({4096}, bf);
       tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(qkv), tk_ptr<uint16_t>(qn), tk_ptr<uint16_t>(kn),
-                          tk_ptr<uint16_t>(kc), tk_ptr<uint16_t>(vc), static_cast<int>(cap), tk_ptr<int64_t>(ctl),
-                          tk_ptr<float>(inv_freq), epsf, tk_ptr<float>(scratch), tk_ptr<uint16_t>(out)),
+                          tk_ptr<uint16_t>(kc), tk_ptr<uint16_t>(vc), static_cast<int>(cap),
+                          tk_ptr<int64_t>(ctl) + 1, tk_ptr<float>(inv_freq), epsf, tk_ptr<float>(scratch),
+                          tk_ptr<uint16_t>(out), 1),
             "attn_core");
       auto rope1 = [&](const Tensor& t) {  // [H, 1, 256] at `pos`
         auto ang = at::full({1, 1}, static_cast<double>(pos), f32) * inv_freq.unsqueeze(0);
@@ -2803,6 +3410,259 @@ Status selftest_tk(rust::Str device) {
       run(1, x.narrow(0, 0, 1), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(h2), nullptr);
       check("moe_inject", h2, h + (ref.narrow(0, 0, 1).unsqueeze(1) * inj.view({1, 4, 1})).reshape({1, 8192}),
             2e-2);
+      // R rows into their own streams against one row at a time.
+      auto injr = rnd({R, 4}, 0.3, 1.0);
+      auto hr = rnd({R, 8192}, 1.0);
+      auto hr1 = hr.clone();
+      run(R, x, tk_ptr<uint16_t>(injr), tk_ptr<uint16_t>(hr), nullptr);
+      for (int64_t r = 0; r < R; ++r) {
+        run(1, x.narrow(0, r, 1), tk_ptr<uint16_t>(injr.narrow(0, r, 1)), tk_ptr<uint16_t>(hr1.narrow(0, r, 1)),
+            nullptr);
+      }
+      same("rows_moe_inject", hr, hr1);
+    }
+    // The row-aware kernels over 2, 3 and 7 token rows (7: the most a verify
+    // pass takes), each against one call per row.
+    for (const int64_t R : {int64_t{2}, int64_t{3}, int64_t{7}}) {
+      const int rows = static_cast<int>(R);
+      auto nm = [&](const std::string& what) { return what + "@" + std::to_string(R); };
+      auto rowp = [](const Tensor& t, int64_t r) { return t.narrow(0, r, 1); };
+      // projections and the output head
+      {
+        auto w = rand_w(300, 2048);
+        auto x = rnd({R, 2048}, 1.0);
+        auto y = at::empty({R, 300}, bf);
+        auto y1 = at::empty({R, 300}, bf);
+        tk_ok(tk::qmv_2048(s, tk_qw(w.t), 300, tk_ptr<uint16_t>(x), tk_ptr<uint16_t>(y), rows), "qmv_2048");
+        auto head = rand_w(1000, 2048);
+        auto logits = at::empty({R, 1000}, f32);
+        auto logits1 = at::empty({R, 1000}, f32);
+        auto amax = at::zeros({R}, lng);
+        auto idx = at::zeros({R}, lng);
+        auto idx_nolog = at::zeros({R}, lng);
+        auto idx1 = at::zeros({R}, lng);
+        tk_ok(tk::lm_head(s, tk_qw(head.t), 1000, tk_ptr<uint16_t>(x), tk_ptr<float>(logits),
+                          tk_ptr<unsigned long long>(amax), rows),
+              "lm_head");
+        tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), rows, tk_ptr<int64_t>(idx)), "amax_index");
+        tk_ok(tk::lm_head(s, tk_qw(head.t), 1000, tk_ptr<uint16_t>(x), nullptr, tk_ptr<unsigned long long>(amax),
+                          rows),
+              "lm_head");
+        tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), rows, tk_ptr<int64_t>(idx_nolog)), "amax_index");
+        for (int64_t r = 0; r < R; ++r) {
+          tk_ok(tk::qmv_2048(s, tk_qw(w.t), 300, tk_ptr<uint16_t>(rowp(x, r)), tk_ptr<uint16_t>(rowp(y1, r)), 1),
+                "qmv_2048");
+          tk_ok(tk::lm_head(s, tk_qw(head.t), 1000, tk_ptr<uint16_t>(rowp(x, r)), tk_ptr<float>(rowp(logits1, r)),
+                            tk_ptr<unsigned long long>(amax), 1),
+                "lm_head");
+          tk_ok(tk::amax_index(s, tk_ptr<unsigned long long>(amax), 1, tk_ptr<int64_t>(rowp(idx1, r))),
+                "amax_index");
+        }
+        same(nm("rows_qmv_2048").c_str(), y, y1);
+        same(nm("rows_lm_head").c_str(), logits, logits1);
+        same(nm("rows_argmax").c_str(), idx, idx1);
+        same(nm("rows_argmax_no_logits").c_str(), idx_nolog, idx1);
+        same(nm("amax_cleared").c_str(), amax, at::zeros({R}, lng));
+      }
+      // the hyper-connection mix and the projection back into the streams
+      {
+        auto norm = rnd({8192}, 0.1, 1.0);
+        auto wd = rand_w(260, 8192, 0.25f);
+        auto wu = rand_w(8192, 256);
+        auto wo = rand_w(2048, 4096);
+        auto hr = rnd({R, 8192}, 1.0);
+        auto low = at::empty({R, 256}, bf), low1 = at::empty({R, 256}, bf);
+        auto inj = at::empty({R, 4}, bf), inj1 = at::empty({R, 4}, bf);
+        auto rstd = at::empty({R, 4}, f32), rstd1 = at::empty({R, 4}, f32);
+        auto mixed = at::empty({R, 2048}, bf), mixed1 = at::empty({R, 2048}, bf);
+        auto xo = rnd({R, 4096}, 1.0);
+        auto ho = hr.clone(), ho1 = hr.clone();
+        tk_ok(tk::hc_down(s, tk_qw(wd.t), 260, tk_ptr<uint16_t>(hr), tk_ptr<uint16_t>(norm), epsf,
+                          tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(inj), tk_ptr<float>(rstd), rows),
+              "hc_down");
+        tk_ok(tk::hc_up_mix(s, tk_qw(wu.t), tk_ptr<uint16_t>(low), tk_ptr<uint16_t>(hr), tk_ptr<uint16_t>(norm),
+                            tk_ptr<float>(rstd), tk_ptr<uint16_t>(mixed), rows),
+              "hc_up_mix");
+        tk_ok(tk::out_inject(s, tk_qw(wo.t), tk_ptr<uint16_t>(xo), tk_ptr<uint16_t>(inj), tk_ptr<uint16_t>(ho), rows),
+              "out_inject");
+        for (int64_t r = 0; r < R; ++r) {
+          tk_ok(tk::hc_down(s, tk_qw(wd.t), 260, tk_ptr<uint16_t>(rowp(hr, r)), tk_ptr<uint16_t>(norm), epsf,
+                            tk_ptr<uint16_t>(rowp(low1, r)), tk_ptr<uint16_t>(rowp(inj1, r)),
+                            tk_ptr<float>(rowp(rstd1, r)), 1),
+                "hc_down");
+          tk_ok(tk::hc_up_mix(s, tk_qw(wu.t), tk_ptr<uint16_t>(rowp(low1, r)), tk_ptr<uint16_t>(rowp(hr, r)),
+                              tk_ptr<uint16_t>(norm), tk_ptr<float>(rowp(rstd1, r)),
+                              tk_ptr<uint16_t>(rowp(mixed1, r)), 1),
+                "hc_up_mix");
+          tk_ok(tk::out_inject(s, tk_qw(wo.t), tk_ptr<uint16_t>(rowp(xo, r)), tk_ptr<uint16_t>(rowp(inj1, r)),
+                               tk_ptr<uint16_t>(rowp(ho1, r)), 1),
+                "out_inject");
+        }
+        same(nm("rows_hc_low").c_str(), low, low1);
+        same(nm("rows_hc_inject").c_str(), inj, inj1);
+        same(nm("rows_hc_rstd").c_str(), rstd, rstd1);
+        same(nm("rows_hc_mixed").c_str(), mixed, mixed1);
+        same(nm("rows_out_inject").c_str(), ho, ho1);
+      }
+      // the deltanet over three rows with traces, against three steps, and the
+      // rollback to the state after row 1
+      {
+        auto win = rand_w(12352, 2048);
+        auto x = rnd({R, 2048}, 1.0);
+        auto cs0 = rnd({3, 8192}, 1.0);
+        auto conv_w = (at::randn({8192, 4}, gen) * 0.3).to(dev);
+        auto rec0 = (at::randn({32, 128, 128}, gen) * 0.1).to(dev);
+        auto neg_a = (-at::exp(at::randn({1, 32}, gen) * 0.5)).to(dev);
+        auto dt_bias = rnd({32}, 0.5);
+        auto norm_w = rnd({128}, 0.1, 1.0);
+        auto step = [&](const Tensor& xr, Tensor& cs, Tensor& rec, const Tensor& gin, const Tensor& out, int n,
+                        uint16_t* ctr, float* rtr) {
+          tk_ok(tk::gdn_in(s, tk_qw(win.t), tk_ptr<uint16_t>(xr), tk_ptr<uint16_t>(cs), tk_ptr<float>(conv_w),
+                           tk_ptr<uint16_t>(gin), n, ctr),
+                "gdn_in");
+          tk_ok(tk::gdn_rec(s, tk_ptr<uint16_t>(gin), tk_ptr<float>(rec), tk_ptr<float>(neg_a),
+                            tk_ptr<uint16_t>(dt_bias), tk_ptr<uint16_t>(norm_w), epsf, 0, tk_ptr<uint16_t>(out), n,
+                            rtr),
+                "gdn_rec");
+        };
+        auto cs = cs0.clone(), rec = rec0.clone();
+        auto gin = at::empty({R, 12352}, bf), out = at::empty({R, 4096}, bf);
+        auto ctr = at::empty({3 + R, 8192}, bf);
+        auto rtr = at::empty({R, 32, 128, 128}, f32);
+        step(x, cs, rec, gin, out, rows, tk_ptr<uint16_t>(ctr), tk_ptr<float>(rtr));
+        auto cs1 = cs0.clone(), rec1 = rec0.clone();
+        auto gin1 = at::empty({R, 12352}, bf), out1 = at::empty({R, 4096}, bf);
+        std::vector<Tensor> recs, convs;
+        for (int64_t r = 0; r < R; ++r) {
+          step(rowp(x, r), cs1, rec1, rowp(gin1, r), rowp(out1, r), 1, nullptr, nullptr);
+          recs.push_back(rec1.clone());
+          convs.push_back(cs1.clone());
+        }
+        same(nm("rows_gdn_in").c_str(), gin, gin1);
+        same(nm("rows_gdn_out").c_str(), out, out1);
+        same(nm("rows_gdn_keeps_conv").c_str(), cs, cs0);
+        same(nm("rows_gdn_keeps_rec").c_str(), rec, rec0);
+        for (int64_t r = 0; r < R; ++r) {
+          same(nm("rows_gdn_rec_trace" + std::to_string(r)).c_str(), rtr.select(0, r), recs[r]);
+          same(nm("rows_gdn_conv_trace" + std::to_string(r)).c_str(), ctr.narrow(0, r + 1, 3), convs[r]);
+        }
+        tk::GdnRoll roll{};
+        roll.layers = 1;
+        roll.rec[0] = tk_ptr<float>(rec);
+        roll.rec_trace[0] = tk_ptr<float>(rtr);
+        roll.conv[0] = tk_ptr<uint16_t>(cs);
+        roll.conv_trace[0] = tk_ptr<uint16_t>(ctr);
+        auto acc = at::full({1}, 1, lng);
+        tk_ok(tk::gdn_rollback(s, roll, tk_ptr<int64_t>(acc)), "gdn_rollback");
+        same(nm("rollback_rec").c_str(), rec, recs[1]);
+        same(nm("rollback_conv").c_str(), cs, convs[1]);
+        auto cs2 = cs0.clone(), rec2 = rec0.clone();
+        auto gin2 = at::empty({R, 12352}, bf), out2 = at::empty({R, 4096}, bf);
+        step(x, cs2, rec2, gin2, out2, rows, nullptr, nullptr);
+        same(nm("rows_gdn_in_place_rec").c_str(), rec2, recs[R - 1]);
+        same(nm("rows_gdn_in_place_conv").c_str(), cs2, convs[R - 1]);
+      }
+      // attention over three rows at positions pos .. pos + 2, against three
+      // single-token steps
+      struct RowsCase {
+        int64_t cap, pos;
+        const char* tag;
+      };
+      for (const RowsCase& rc : {RowsCase{256, 37, ""}, RowsCase{8192, 4094, "_long"}}) {
+        const int64_t cap = rc.cap;
+        auto name = [&](const char* what) { return nm(std::string(what) + rc.tag); };
+        auto qkv = rnd({R, 9216}, 1.0);
+        auto qn = rnd({256}, 0.1, 1.0);
+        auto kn = rnd({256}, 0.1, 1.0);
+        auto kc = rnd({2, cap, 256}, 1.0);
+        auto vc = rnd({2, cap, 256}, 1.0);
+        auto kc1 = kc.clone(), vc1 = vc.clone();
+        std::vector<double> fr;
+        for (int i = 0; i < 32; ++i) {
+          fr.push_back(std::pow(1e7, -2.0 * i / 64));
+        }
+        auto inv_freq = at::tensor(fr, at::kDouble).to(at::kFloat).to(dev);
+        const auto per = static_cast<int64_t>(tk::attn_scratch_floats(static_cast<int>(cap)));
+        auto scratch = at::empty({R * per}, f32);
+        auto out = at::empty({R, 4096}, bf), out1 = at::empty({R, 4096}, bf);
+        auto pos = at::full({1}, rc.pos, lng);
+        tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(qkv), tk_ptr<uint16_t>(qn), tk_ptr<uint16_t>(kn),
+                            tk_ptr<uint16_t>(kc), tk_ptr<uint16_t>(vc), static_cast<int>(cap), tk_ptr<int64_t>(pos),
+                            tk_ptr<float>(inv_freq), epsf, tk_ptr<float>(scratch), tk_ptr<uint16_t>(out), rows),
+              "attn_core");
+        for (int64_t r = 0; r < R; ++r) {
+          auto pr = at::full({1}, rc.pos + r, lng);
+          tk_ok(tk::attn_core(s, tk_ptr<uint16_t>(rowp(qkv, r)), tk_ptr<uint16_t>(qn), tk_ptr<uint16_t>(kn),
+                              tk_ptr<uint16_t>(kc1), tk_ptr<uint16_t>(vc1), static_cast<int>(cap),
+                              tk_ptr<int64_t>(pr), tk_ptr<float>(inv_freq), epsf, tk_ptr<float>(scratch),
+                              tk_ptr<uint16_t>(rowp(out1, r)), 1),
+                "attn_core");
+        }
+        same(name("rows_attn_out").c_str(), out, out1);
+        same(name("rows_attn_k_cache").c_str(), kc, kc1);
+        same(name("rows_attn_v_cache").c_str(), vc, vc1);
+      }
+      // The PLE sites stay on ATen: three rows at once in a verify pass, one
+      // in a decode step. Reported, not failed: whether their rows match bit
+      // for bit decides whether a verify pass commits exactly the plain tokens.
+      {
+        Model::Impl mi;
+        mi.d = 2048;
+        mi.hc = 4;
+        mi.eps = eps;
+        PleW p;
+        p.cfg.ngram = 3;
+        p.cfg.heads_per_ngram = 4;
+        p.cfg.head_dim = 128;
+        p.cfg.conv_kernel = 4;
+        p.cfg.state_len = 9;
+        const int64_t w = ple_row_width(p);
+        auto qlin = [&](int64_t n, int64_t k) {
+          W x = rand_w(n, k);
+          return make_qlinear(x.q, x.sc, x.bi, 64, dev, true);
+        };
+        p.key = qlin(8192, w);
+        p.value = qlin(2048, w);
+        p.norm_key = rnd({8192}, 0.1, 1.0);
+        p.norm_query = rnd({8192}, 0.1, 1.0);
+        p.norm_conv = rnd({8192}, 0.1, 1.0);
+        p.conv = (at::randn({8192, 4}, gen) * 0.3).to(dev);
+        auto hid = rnd({R, 8192}, 1.0);
+        auto emb = rnd({R, w}, 1.0);
+        LayerState a, b;
+        a.ple_conv = rnd({9, 8192}, 1.0);
+        b.ple_conv = a.ple_conv.clone();
+        auto y = ple_device(mi, p, a, hid, emb);
+        std::vector<Tensor> y1;
+        for (int64_t r = 0; r < R; ++r) {
+          y1.push_back(ple_device(mi, p, b, rowp(hid, r), rowp(emb, r)));
+        }
+        same(nm("ple_rows_info").c_str(), y, at::cat(y1, 0), false);
+        same(nm("ple_rows_state_info").c_str(), a.ple_conv, b.ple_conv, false);
+      }
+      // the verdict and the row pick (no row count)
+      if (R == 3) {
+        auto toks = at::tensor(std::vector<int64_t>{5, 7, 9, 11}, at::kLong).to(dev);
+        auto ys = at::tensor(std::vector<int64_t>{7, 9, 4, 2}, at::kLong).to(dev);
+        auto pos = at::full({1}, 100, lng);
+        auto out = at::zeros({5}, lng);
+        auto chain = at::zeros({2}, lng);
+        tk_ok(tk::spec_accept(s, tk_ptr<int64_t>(toks), tk_ptr<int64_t>(ys), 4, tk_ptr<int64_t>(pos),
+                              tk_ptr<int64_t>(out), tk_ptr<int64_t>(chain)),
+              "spec_accept");
+        same(nm("spec_accept").c_str(), out, at::tensor(std::vector<int64_t>{2, 7, 9, 4, 2}, at::kLong));
+        same(nm("spec_chain_pos").c_str(), chain, at::tensor(std::vector<int64_t>{103, 104}, at::kLong));
+        auto src = rnd({3, 16}, 1.0);
+        auto ids = at::tensor(std::vector<int64_t>{4, 5, 6}, at::kLong).to(dev);
+        auto dst = at::empty({16}, bf);
+        auto id = at::zeros({1}, lng);
+        auto two = at::full({1}, 2, lng);
+        tk_ok(tk::pick_row(s, tk_ptr<uint16_t>(src), 16, tk_ptr<int64_t>(ids), tk_ptr<int64_t>(two),
+                           tk_ptr<uint16_t>(dst), tk_ptr<int64_t>(id)),
+              "pick_row");
+        same(nm("pick_row").c_str(), dst, src.select(0, 2));
+        same(nm("pick_row_id").c_str(), id, at::full({1}, 6, at::kLong));
+      }
     }
     message = o.str();
     if (!bad.empty()) {

@@ -243,18 +243,60 @@ function metric(label, value, unit, dim = false) {
   return `<div class="metric ${dim ? "dim" : ""}"><div class="label">${label}</div><div class="value">${value}<span class="unit">${unit}</span></div></div>`;
 }
 
+function sparkChart(samples, x, total, label, series) {
+  const W = 300, H = 44;
+  const paths = series.map(([color, value]) => {
+    let d = "", dots = "", connected = false;
+    samples.forEach((s, i) => {
+      const v = value(s);
+      if (!Number.isFinite(v)) { connected = false; return; }
+      const px = 1 + x(s, i) * (W - 2);
+      const py = H - 2 - Math.min(1, v / total) * (H - 4);
+      const at = `${px.toFixed(1)} ${py.toFixed(1)}`;
+      d += `${connected ? "L" : "M"}${at}`;
+      // A line needs two points: a sample with no valid neighbour gets a dot
+      // (a zero-length round-capped stroke) so it is not lost on either side of a gap.
+      if (!connected && !Number.isFinite(i + 1 < samples.length ? value(samples[i + 1]) : NaN)) dots += `M${at}h0`;
+      connected = true;
+    });
+    return `<path class="${color}" d="${d}"/>` + (dots ? `<path class="${color} dot" d="${dots}"/>` : "");
+  });
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">${paths.join("")}</svg>`;
+}
+
 /* Last hour of memory in use (line) and swap (amber), from 10 s samples. */
 function spark(h, total) {
   if (!h || h.length < 2 || !total) return "";
-  const W = 300, H = 44;
   const t0 = h[0].t, span = Math.max(60, h[h.length - 1].t - t0);
-  const x = (s) => ((s.t - t0) / span) * W;
-  const y = (v) => H - 2 - Math.min(1, v / total) * (H - 4);
-  const line = (f) => h.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)} ${y(f(s)).toFixed(1)}`).join("");
   const swapMax = Math.max(...h.map((s) => s.swap));
-  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Memory over the last hour">
-    <path class="a" d="${line((s) => s.used)}"/>${swapMax > 1e8 ? `<path class="b" d="${line((s) => s.swap)}"/>` : ""}</svg>
+  const series = [["a", (s) => s.used]];
+  if (swapMax > 1e8) series.push(["b", (s) => s.swap]);
+  return `${sparkChart(h, (s) => (s.t - t0) / span, total, "Memory over the last hour", series)}
     <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="legend-key a"></i>in use${swapMax > 1e8 ? ` <i class="legend-key b"></i>swap` : ""}</span></div>`;
+}
+
+function benchTrends(history) {
+  const profiles = new Map();
+  for (const run of history) {
+    if (!profiles.has(run.profile)) profiles.set(run.profile, []);
+    profiles.get(run.profile).push(run);
+  }
+  const metrics = [
+    ["Prefill 4k, tok/s", (r) => r.prefill[0]?.tps],
+    ["Prefill 16k, tok/s", (r) => r.prefill[1]?.tps],
+    ["Decode, tok/s", (r) => r.decode_tps],
+    ["Agent first token (cold), ms", (r) => r.agent?.cold_ttft_ms],
+  ];
+  return Array.from(profiles, ([profile, runs]) => {
+    const charts = metrics.map(([label, value]) => {
+      const samples = runs.map(value);
+      const valid = samples.filter(Number.isFinite);
+      const chart = valid.length ? sparkChart(samples, (_, i) => i / Math.max(1, runs.length - 1),
+        Math.max(1, ...valid), label, [["a", (v) => v]]) : '<span class="faint">No samples</span>';
+      return `<div><div class="small muted">${label}</div>${chart}</div>`;
+    });
+    return `<section><h4>${esc(profile)} · ${runs.length} ${runs.length === 1 ? "run" : "runs"}</h4><div class="metrics">${charts.join("")}</div></section>`;
+  }).join("");
 }
 
 function benchCard(live) {
@@ -274,6 +316,7 @@ function benchCard(live) {
     <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, 256 tokens of decode, then an agent trace: a 6k-token agent prompt over three turns, first token cold and warm. Takes about a minute on an Apple Silicon Mac, much longer on the cpu backend.</span><span class="spacer"></span>
       <button class="btn" data-act="bench" ${r?.pending ? "disabled" : ""}>${r?.pending ? "Running..." : "Run"}</button></div>
     ${r?.pending ? `<div class="small muted">${esc(r.step || "")}</div>` : r?.error ? `<div class="small" style="color:var(--signal-err)">${esc(r.error)}</div>` : ""}
+    ${benchTrends(S.bench || [])}
     ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th><th title="Time to the first token: the first turn of an agent conversation (nothing cached), then the slowest later turn">Agent first token, cold → warm</th></tr></thead><tbody>
       ${rows.map((b) => `<tr><td>${new Date(b.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(b.profile)}</td><td class="mono">${pre(b, 0)}</td><td class="mono">${pre(b, 1)}</td><td class="mono">${tps(b.decode_tps)}</td><td class="mono">${agent(b)}</td></tr>`).join("")}
       </tbody></table>` : `<div class="small faint">${live ? "No runs yet." : "No runs yet. The server starts for the run."}</div>`}
@@ -286,7 +329,11 @@ async function runBench() {
   const ch = new window.__TAURI__.core.Channel();
   ch.onmessage = (ev) => {
     if (ev.kind === "step") S.benchRun.step = ev.text;
-    if (ev.kind === "done") { S.benchRun = null; (S.bench ||= []).push(ev.result); }
+    if (ev.kind === "done") {
+      S.benchRun = null;
+      (S.bench ||= []).push(ev.result);
+      if (S.bench.length > 30) S.bench.shift(); // Match bench.json retention.
+    }
     if (ev.kind === "error") S.benchRun = { error: ev.message };
     serverPage.tick();
   };
@@ -351,6 +398,21 @@ function workerCard(s) {
     <div class="row"><h3>Mesh worker</h3>${chip}<span class="spacer"></span>${button}</div>
     ${body}${errLine}${log}</div>`;
 }
+/* The engine's crash bundle: what panicked, and the file to hand to a bug
+   report. It holds no prompt or reply text. */
+function crashCard(c) {
+  if (!c) return "";
+  const when = c.at ? new Date(c.at * 1000).toLocaleString() : "";
+  return `<div class="card stack">
+    <div class="row"><h3>The engine crashed</h3><span class="spacer"></span>
+      <button class="btn" data-act="crash-reveal" data-path="${esc(c.path || "")}" ${c.path ? "" : "disabled"}>Show the crash bundle</button></div>
+    <div class="small selectable" style="color:var(--signal-err)">${esc(c.panic)}</div>
+    <div class="small muted selectable">${esc(c.version)} · ${esc(c.backend)} · ${esc(c.model_id)}${when ? ` · ${esc(when)}` : ""}</div>
+    ${c.log && c.log.length ? `<pre class="cmd tail selectable">${esc(c.log.join("\n"))}</pre>` : ""}
+    <div class="small muted">The bundle has no prompt or reply text.</div>
+  </div>`;
+}
+
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -396,7 +458,7 @@ const serverPage = {
         }
         title = "The server is stopped";
         sub = S.profileView
-          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
+          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>${S.profileView.plan ? `<br><span class="small muted">${esc(S.profileView.plan.summary)}</span>` : ""}`
           : "";
     }
     const workerOn = s.worker && ["starting", "ready", "stopping"].includes(s.worker.phase);
@@ -442,6 +504,7 @@ const serverPage = {
           ${url ? `<button class="btn icon big" data-act="copy-url" title="Copy API address">${ICON.copy}</button>` : ""}
         </div>
       </div>
+      ${crashCard(v.crash)}
       ${workerOn ? workerCard(s) : ""}
       <div class="metrics">
         ${metric("Decode", live && itl > 0 ? (1000 / itl).toFixed(1) : "-", "tok/s", !live)}
@@ -534,6 +597,7 @@ serverPage.el.addEventListener("click", async (e) => {
     case "stop": return run(() => invoke("server_stop"));
     case "restart": return run(() => invoke("server_restart"));
     case "copy-url": return copy(url_of(S.snap));
+    case "crash-reveal": return run(() => invoke("reveal", { path: b.dataset.path }));
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
@@ -617,12 +681,15 @@ const modelsPage = {
     let st;
     try { st = await invoke("storage_get"); } catch { return; }
     const row = (name, bytes, extra = "") => `<div class="row small"><span>${esc(name)}</span><span class="spacer"></span><span class="mono">${bytes ? gb(bytes) : "-"}</span>${extra}</div>`;
+    const pinNames = (st.pins || []).map((p) => p.name);
+    const pinsLabel = pinNames.length ? `Pinned prompts: ${pinNames.slice(0, 6).join(", ")}${pinNames.length > 6 ? ` and ${pinNames.length - 6} more` : ""}${st.pins_private ? "; readable only by you" : ""}` : "Pinned prompts: none";
     morph($("#storage"), `
       <div class="row"><h3>Storage</h3>${st.low ? `<span class="chip warn">Disk nearly full</span>` : ""}<span class="spacer"></span>
         <span class="small muted">${st.models_free != null ? `${gb(st.models_free)} free on the models disk` : ""}</span></div>
       ${st.models.map((m) => row(m.name, m.bytes)).join("") || `<div class="small faint">No models on disk.</div>`}
       <div class="storage-sep"></div>
       ${row(`${st.prefix.name}: saved prompt prefixes that make repeat requests start fast`, st.prefix.bytes, `<button class="btn ghost" data-act="prefix-clear" ${st.prefix.bytes && ["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "disabled"} title="${["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "Stop the server first: it reads and writes them while it runs."}">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.prefix.path)}" title="Show in file manager">${ICON.folder}</button>`)}
+      ${row(pinsLabel, st.pins_total, `<button class="btn ghost" data-act="pins-clear" ${st.pins_total ? "" : "disabled"} title="Delete every pinned prompt">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.pins_dir)}" title="Show in file manager">${ICON.folder}</button>`)}
       ${row(st.app.name, st.app.bytes, `<button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.app.path)}" title="Show in file manager">${ICON.folder}</button>`)}`);
   },
   async search(q) {
@@ -860,6 +927,11 @@ modelsPage.el.addEventListener("click", async (e) => {
     case "prefix-clear": {
       const ok = await ask({ title: "Clear prefix snapshots?", body: "The server saves the start of long prompts so a repeat request skips most of the prefill. Clearing frees the disk space; the next long requests start slower until the snapshots are rebuilt.", ok: "Clear" });
       if (ok) { await run(() => invoke("prefix_clear"), (m) => m); modelsPage.storage(); }
+      return;
+    }
+    case "pins-clear": {
+      const ok = await ask({ title: "Clear pinned prompts?", body: "A pin is a client's last generation request kept whole on disk, so its prefix can be loaded after a start. Clearing deletes every pin; those clients warm up again from their next request.", ok: "Clear" });
+      if (ok) { await run(() => invoke("pins_clear"), (m) => m); modelsPage.storage(); }
       return;
     }
     case "reveal-path": return run(() => invoke("reveal", { path: b.dataset.path }));
@@ -1420,13 +1492,17 @@ const logsPage = {
   show() {
     if (!this.pre) {
       this.el.innerHTML = `<div class="row"><span class="muted small">Output of the server this app started. The last 4000 lines are kept.</span><span class="spacer"></span>
-        <button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
+        <button class="btn ghost" data-act="diagnostics" title="App and engine versions, OS and chip, backend, the active profile without tokens, and the last 200 log lines. Read it before pasting a bug report.">${ICON.copy} Copy diagnostics</button><button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
         <pre class="log selectable mono" id="log"></pre>`;
       this.pre = $("#log", this.el);
-      this.el.addEventListener("click", (e) => {
+      this.el.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-act]");
-        if (b?.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
-        if (b?.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
+        if (!b) return;
+        if (b.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
+        if (b.dataset.act === "diagnostics") {
+          try { await copy(await invoke("diagnostics")); } catch (e) { toast("error", errText(e), 9000); }
+        }
+        if (b.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
       });
     }
     this.tick();
