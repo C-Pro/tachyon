@@ -30,9 +30,11 @@
 # (its server and its launcher), so a client-side bench is not refused by the
 # model it is talking to. GUARD_WAIT=<seconds> queues for the lock instead of
 # refusing; GUARD_TAG names the caller; GUARD_SAMPLE_S sets the sample period.
-# GUARD_LOCK_DIR, GUARD_PROC_NAMES (space-separated process names) and
-# GUARD_PY_MODULE (the Python module whose servers count) replace the defaults;
-# tests use them to stay independent of whatever else runs on the host.
+# GUARD_LOCK_DIR, GUARD_PROC_NAMES (space-separated process names),
+# GUARD_PY_MODULE (the Python module whose servers count) and GUARD_FREE_MB (a
+# number of MiB, or `none` for an unreadable measurement) replace the defaults;
+# tests use them to stay independent of whatever else runs on the host. With a
+# plan, a free-memory reading that cannot be taken refuses like a short one.
 set -euo pipefail
 
 LOCK="${GUARD_LOCK_DIR:-/tmp/tachyon-qwen4.lock}"
@@ -92,6 +94,11 @@ swapouts() {
 }
 
 free_mb() {
+  # Test hook: a number replaces the measurement, `none` is an unreadable one.
+  if [ -n "${GUARD_FREE_MB:-}" ]; then
+    [ "$GUARD_FREE_MB" = none ] && return 1
+    echo "$GUARD_FREE_MB"; return 0
+  fi
   if [ -r /proc/meminfo ]; then
     awk '/^MemAvailable:/{print int($2/1024); exit}' /proc/meminfo
   elif [ "$(uname -s)" = "Darwin" ]; then
@@ -225,7 +232,11 @@ collect_refusals() {
   if [ -n "$BUSY_WHY" ]; then REFUSALS="$BUSY_WHY"; fi
   if [ "$PLAN_MB" -gt 0 ]; then
     FREE=$(free_mb 2>/dev/null || true)
-    if [ -n "$FREE" ] && [ "$FREE" -lt "$PLAN_MB" ]; then
+    if [ -z "$FREE" ]; then
+      # A plan that cannot be compared with the free memory is not met.
+      REFUSALS="${REFUSALS:+$REFUSALS
+}free memory unreadable, cannot check plan ${PLAN_MB} MiB"
+    elif [ "$FREE" -lt "$PLAN_MB" ]; then
       REFUSALS="${REFUSALS:+$REFUSALS
 }free ${FREE} MiB < plan ${PLAN_MB} MiB"
     fi
@@ -284,8 +295,12 @@ fi
 
 # ---- run: memory preflight, then the model lock, then the command.
 FREE=$(free_mb 2>/dev/null || true)
-if [ "$PLAN_MB" -gt 0 ] && [ -n "$FREE" ] && [ "$FREE" -lt "$PLAN_MB" ]; then
-  REFUSALS="free ${FREE} MiB < plan ${PLAN_MB} MiB"
+if [ "$PLAN_MB" -gt 0 ] && { [ -z "$FREE" ] || [ "$FREE" -lt "$PLAN_MB" ]; }; then
+  if [ -z "$FREE" ]; then
+    REFUSALS="free memory unreadable, cannot check plan ${PLAN_MB} MiB"
+  else
+    REFUSALS="free ${FREE} MiB < plan ${PLAN_MB} MiB"
+  fi
   if [ "$FORCE" != 1 ]; then
     echo "guard: $REFUSALS; refusing (--force overrides)" >&2
     exit 3

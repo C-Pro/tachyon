@@ -92,6 +92,37 @@ class GuardPreflight(unittest.TestCase):
         self.assertTrue(record["refusals"])
         self.assertIsNotNone(record["free_mb"])
 
+    def test_unreadable_free_memory_refuses_with_a_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**_isolated_env(tmp), "GUARD_FREE_MB": "none"}
+            refused = _guard("check", "--json", "--plan-mb", "1000", env=env)
+            forced = _guard("check", "--json", "--plan-mb", "1000", "--force", env=env)
+            no_plan = _guard("check", "--json", env=env)
+            ran = _guard("--plan-mb", "1000", "--", "true", env=env)
+            ran_forced = _guard("--plan-mb", "1000", "--force", "--", "true", env=env)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        record = _record(refused)
+        self.assertFalse(record["ok"])
+        self.assertIsNone(record["free_mb"])
+        self.assertTrue(any("unreadable" in reason for reason in record["refusals"]),
+                        record["refusals"])
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertTrue(_record(forced)["forced"])
+        # No plan, nothing to compare: not a refusal.
+        self.assertEqual(no_plan.returncode, 0, no_plan.stderr)
+        self.assertEqual(ran.returncode, 3, ran.stderr)
+        self.assertEqual(ran_forced.returncode, 0, ran_forced.stderr)
+        self.assertIn("unreadable", ran_forced.stdout)
+
+    def test_free_memory_hook_is_a_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**_isolated_env(tmp), "GUARD_FREE_MB": "500"}
+            short = _guard("check", "--json", "--plan-mb", "1000", env=env)
+            enough = _guard("check", "--json", "--plan-mb", "400", env=env)
+        self.assertEqual(short.returncode, 3)
+        self.assertEqual(_record(short)["free_mb"], 500)
+        self.assertEqual(enough.returncode, 0, enough.stderr)
+
     def test_sample_shape(self):
         proc = _guard("sample", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
