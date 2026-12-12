@@ -149,6 +149,11 @@ pub trait Kernels: Send + Sync {
     /// The kernel set's name, as `--backend` takes it.
     fn name(&self) -> &str;
 
+    /// Pack compatible GGUF projections at load to save a dispatch per step.
+    fn pack_projections(&self) -> bool {
+        false
+    }
+
     /// What it runs on, for logs and the MCP `runtime_stats` tool.
     fn device(&self) -> String {
         format!("host, {} threads", rayon::current_num_threads())

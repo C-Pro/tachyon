@@ -41,8 +41,7 @@ struct GatedRes<D: Device> {
 
 struct Attn<D: Device> {
     q: Lin<D::Weight>,
-    k: Lin<D::Weight>,
-    v: Lin<D::Weight>,
+    kv: Pair<D::Weight>,
     o: Lin<D::Weight>,
     q_norm: D::Buf,
     k_norm: D::Buf,
@@ -96,8 +95,7 @@ enum Mixer<D: Device> {
 
 struct Moe<D: Device> {
     experts: D::Experts,
-    sh_gate: Lin<D::Weight>,
-    sh_up: Lin<D::Weight>,
+    sh_gate_up: Pair<D::Weight>,
     sh_down: Lin<D::Weight>,
     sh_g: Lin<D::Weight>,
 }
@@ -198,6 +196,24 @@ impl<D: Device> Loader<'_, D> {
         self.gguf_prepare(l, name)
     }
 
+    fn gguf_pair(&mut self, first: &str, second: &str) -> Result<Pair<D::Weight>, Error> {
+        if self.dev.pack_projections() {
+            let a = self.ck.get_gguf(first)?;
+            let b = self.ck.get_gguf(second)?;
+            if let Some(stacked) = a.stack_rows(&b, self.resident)? {
+                let linear = self.gguf_linear_from(&stacked)?;
+                return Ok(Pair::Fused {
+                    linear: self.prepare(linear)?,
+                    widths: [a.matrix_dims()?.0, b.matrix_dims()?.0],
+                });
+            }
+        }
+        Ok(Pair::Separate {
+            first: self.gguf_linear(first)?,
+            second: self.gguf_linear(second)?,
+        })
+    }
+
     fn gguf_experts(&mut self, name: &str, n: usize) -> Result<Vec<Linear>, Error> {
         let t = self.ck.get_gguf(name)?;
         if t.dims.get(2).copied() != Some(n) {
@@ -283,8 +299,10 @@ impl<D: Device> Loader<'_, D> {
         }
         Ok(Moe {
             experts: self.dev.experts(bank)?,
-            sh_gate: self.gguf_linear(&format!("{p}.ffn_gate_shexp.weight"))?,
-            sh_up: self.gguf_linear(&format!("{p}.ffn_up_shexp.weight"))?,
+            sh_gate_up: self.gguf_pair(
+                &format!("{p}.ffn_gate_shexp.weight"),
+                &format!("{p}.ffn_up_shexp.weight"),
+            )?,
             sh_down: self.gguf_linear(&format!("{p}.ffn_down_shexp.weight"))?,
             sh_g: self.gguf_linear(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
         })
@@ -458,8 +476,10 @@ impl<D: Device> Loader<'_, D> {
         }
         Ok(Moe {
             experts: self.dev.experts(bank)?,
-            sh_gate: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
-            sh_up: self.linear(&format!("{m}.shared_expert.up_proj"))?,
+            sh_gate_up: Pair::Separate {
+                first: self.linear(&format!("{m}.shared_expert.gate_proj"))?,
+                second: self.linear(&format!("{m}.shared_expert.up_proj"))?,
+            },
             sh_down: self.linear(&format!("{m}.shared_expert.down_proj"))?,
             sh_g: self.linear(&format!("{m}.shared_expert_gate"))?,
         })
@@ -572,8 +592,10 @@ impl<D: Device> Model<D> {
                     let a = format!("{p}.self_attn");
                     Mixer::Attn(Attn {
                         q: ld.linear(&format!("{a}.q_proj"))?,
-                        k: ld.linear(&format!("{a}.k_proj"))?,
-                        v: ld.linear(&format!("{a}.v_proj"))?,
+                        kv: Pair::Separate {
+                            first: ld.linear(&format!("{a}.k_proj"))?,
+                            second: ld.linear(&format!("{a}.v_proj"))?,
+                        },
                         o: ld.linear(&format!("{a}.o_proj"))?,
                         q_norm: ld.vector(&format!("{a}.q_norm.weight"))?,
                         k_norm: ld.vector(&format!("{a}.k_norm.weight"))?,
@@ -706,8 +728,8 @@ impl<D: Device> Model<D> {
             let mixer = match c.layer_types[i] {
                 LayerType::FullAttention => Mixer::Attn(Attn {
                     q: ld.gguf_linear(&format!("{p}.attn_q.weight"))?,
-                    k: ld.gguf_linear(&format!("{p}.attn_k.weight"))?,
-                    v: ld.gguf_linear(&format!("{p}.attn_v.weight"))?,
+                    kv: ld
+                        .gguf_pair(&format!("{p}.attn_k.weight"), &format!("{p}.attn_v.weight"))?,
                     o: ld.gguf_linear(&format!("{p}.attn_output.weight"))?,
                     q_norm: ld.gguf_vector(&format!("{p}.attn_q_norm.weight"))?,
                     k_norm: ld.gguf_vector(&format!("{p}.attn_k_norm.weight"))?,
@@ -911,7 +933,11 @@ impl<D: Device> Model<D> {
             }
             w.extend([&l.attn_hc.down.w, &l.attn_hc.up.w]);
             match &l.mixer {
-                Mixer::Attn(a) => w.extend([&a.q.w, &a.k.w, &a.v.w, &a.o.w]),
+                Mixer::Attn(a) => {
+                    w.push(&a.q.w);
+                    a.kv.prefetch(&mut w);
+                    w.push(&a.o.w);
+                }
                 Mixer::DeltaNet(g) => {
                     g.qkv_z.prefetch(&mut w);
                     g.ba.prefetch(&mut w);
@@ -920,7 +946,8 @@ impl<D: Device> Model<D> {
             }
             w.extend([&l.mlp_hc.down.w, &l.mlp_hc.up.w]);
             let m = &l.moe;
-            w.extend([&m.sh_gate.w, &m.sh_up.w, &m.sh_down.w, &m.sh_g.w]);
+            m.sh_gate_up.prefetch(&mut w);
+            w.extend([&m.sh_down.w, &m.sh_g.w]);
             dev.prefetch(&w);
         } else if stage == n
             && head
@@ -997,9 +1024,8 @@ impl<D: Device> Model<D> {
         let qg = dev.linear(&a.q.w, x, rows)?;
         let [q, gate] = parts(dev.split(&qg, rows * heads, &[hd, hd])?)?;
         let mut q = dev.rms_norm(&q, &a.q_norm, hd, c.eps)?;
-        let k = dev.linear(&a.k.w, x, rows)?;
+        let [k, v] = a.kv.forward(dev, x, rows)?;
         let mut k = dev.rms_norm(&k, &a.k_norm, hd, c.eps)?;
-        let v = dev.linear(&a.v.w, x, rows)?;
         dev.rope(&mut q, &self.inv_freq, rows, heads, hd, offset)?;
         dev.rope(&mut k, &self.inv_freq, rows, kvh, hd, offset)?;
         dev.append(k_cache, &k)?;
@@ -1069,8 +1095,7 @@ impl<D: Device> Model<D> {
 
     fn moe(&self, dev: &D, m: &Moe<D>, x: &D::Buf, rows: usize) -> Result<D::Buf, Error> {
         let mut acc = dev.moe(&m.experts, x, rows)?;
-        let sg = dev.linear(&m.sh_gate.w, x, rows)?;
-        let mut mid = dev.linear(&m.sh_up.w, x, rows)?;
+        let [sg, mut mid] = m.sh_gate_up.forward(dev, x, rows)?;
         dev.mul_act(&mut mid, &sg, Act::Silu)?;
         let shared = dev.linear(&m.sh_down.w, &mid, rows)?;
         let gate = dev.linear(&m.sh_g.w, x, rows)?;
@@ -1277,6 +1302,32 @@ mod tests {
                 weights,
             },
         }
+    }
+
+    #[test]
+    fn stack_preserves_projection_order_and_requires_compatible_formats() {
+        let first = matrix(&[1., 2., 3., 4.]);
+        let mut second = matrix(&[5., 6.]);
+        let packed = first.stack_rows(&second, false).unwrap().unwrap();
+        assert_eq!(packed.to_f32().unwrap(), [1., 2., 3., 4., 5., 6.]);
+        let left = packed.row_slice(0, 2).unwrap();
+        let right = packed.row_slice(2, 1).unwrap();
+        let view = left.stack_rows(&right, false).unwrap().unwrap();
+        assert_eq!(
+            view.bytes.as_slice().as_ptr(),
+            packed.bytes.as_slice().as_ptr()
+        );
+        let copy = left.stack_rows(&right, true).unwrap().unwrap();
+        assert_ne!(
+            copy.bytes.as_slice().as_ptr(),
+            packed.bytes.as_slice().as_ptr()
+        );
+        assert_eq!(copy.bytes.as_slice(), packed.bytes.as_slice());
+        second.dims = vec![1, 2];
+        assert!(first.stack_rows(&second, false).unwrap().is_none());
+        second.dims = vec![2, 1];
+        second.ty = GgmlType::F16;
+        assert!(first.stack_rows(&second, false).unwrap().is_none());
     }
 
     #[test]

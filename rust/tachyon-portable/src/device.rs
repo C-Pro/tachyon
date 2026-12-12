@@ -116,6 +116,11 @@ pub trait Device: Send {
     /// The backend name, as `--backend` takes it.
     fn name(&self) -> &str;
 
+    /// Pack compatible GGUF projections at load to save a dispatch per step.
+    fn pack_projections(&self) -> bool {
+        false
+    }
+
     /// What it runs on, for logs and the MCP `runtime_stats` tool.
     fn device(&self) -> String;
 
@@ -506,6 +511,10 @@ fn open_trace() -> Option<Mutex<BufWriter<File>>> {
 }
 
 impl Device for Host {
+    fn pack_projections(&self) -> bool {
+        self.kernels.pack_projections()
+    }
+
     type Buf = Vec<f32>;
     type Weight = Linear;
     type Experts = ExpertBank;

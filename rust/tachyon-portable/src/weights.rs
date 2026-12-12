@@ -335,6 +335,48 @@ impl GgufTensor {
         }
     }
 
+    pub(crate) fn stack_rows(&self, other: &Self, force_copy: bool) -> Result<Option<Self>, Error> {
+        let (a, cols) = self.matrix_dims()?;
+        let (b, other_cols) = other.matrix_dims()?;
+        if self.ty != other.ty || cols != other_cols {
+            return Ok(None);
+        }
+        let rows = a
+            .checked_add(b)
+            .ok_or_else(|| Error::ShapeOverflow(vec![a, b]))?;
+        let len = self
+            .bytes
+            .len()
+            .checked_add(other.bytes.len())
+            .ok_or_else(|| Error::ShapeOverflow(vec![rows, cols]))?;
+        let bytes = if !force_copy
+            && Arc::ptr_eq(&self.bytes.map, &other.bytes.map)
+            && self.bytes.start + self.bytes.len == other.bytes.start
+        {
+            Bytes {
+                map: self.bytes.map.clone(),
+                start: self.bytes.start,
+                len,
+            }
+        } else {
+            let mut map = memmap2::MmapMut::map_anon(len).map_err(|e| Error::Io(e.to_string()))?;
+            let (first, second) = map.split_at_mut(self.bytes.len());
+            first.copy_from_slice(self.bytes.as_slice());
+            second.copy_from_slice(other.bytes.as_slice());
+            Bytes {
+                map: Arc::new(map.make_read_only().map_err(|e| Error::Io(e.to_string()))?),
+                start: 0,
+                len,
+            }
+        };
+        Ok(Some(Self {
+            name: format!("{}+{}", self.name, other.name),
+            ty: self.ty,
+            dims: vec![cols, rows],
+            bytes,
+        }))
+    }
+
     pub fn row_slice(&self, row_start: usize, row_count: usize) -> Result<GgufTensor, Error> {
         let (rows, cols) = self.matrix_dims()?;
         if row_start + row_count > rows {

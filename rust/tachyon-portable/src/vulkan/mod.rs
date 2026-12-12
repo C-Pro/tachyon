@@ -256,6 +256,10 @@ impl Vulkan {
 }
 
 impl Kernels for Vulkan {
+    fn pack_projections(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         if self.experts.is_some() {
             "vulkan-resident"
