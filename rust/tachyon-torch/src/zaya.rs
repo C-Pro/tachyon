@@ -34,6 +34,7 @@ use cxx::UniquePtr;
 /// overrides it): bounds the attention mask and the per-expert gathers.
 pub const DEFAULT_PREFILL_CHUNK: usize = 4096;
 
+#[cfg_attr(not(tachyon_torch), allow(dead_code))]
 fn prefill_chunk() -> usize {
     std::env::var("TACHYON_TORCH_PREFILL_CHUNK")
         .ok()

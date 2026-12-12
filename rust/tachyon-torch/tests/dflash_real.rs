@@ -40,8 +40,10 @@ fn torch_draft_matches_the_mlx_reference() {
     for (i, m) in meta.iter().enumerate() {
         let bytes = std::fs::read(out.join(format!("aux{i}.f32"))).unwrap();
         let rows: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let len = m["rows"].as_u64().unwrap() as u32;
         let first = m["first"].as_u64().unwrap() as u32;
