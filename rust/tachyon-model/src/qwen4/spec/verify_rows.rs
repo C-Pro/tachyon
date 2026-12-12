@@ -64,8 +64,11 @@ pub(crate) struct RowKernels {
     mix_up: FusedKernel,
     moe_route: FusedKernel,
     moe_group: FusedKernel,
+    mix_down_mma: FusedKernel,
+    mix_up_mma: FusedKernel,
     moe_gate_up: FusedKernel,
     moe_down: FusedKernel,
+
     moe_combine: FusedKernel,
 }
 
@@ -109,6 +112,7 @@ impl RowKernels {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
+
         let source = format!(
             "{METAL_PREAMBLE}\n{METAL_QUANTIZED}\n{FUSED_SOURCE}\n#define TQ_ROWS {rows}\n#define TQ_KC {chunk}\n#define TQ_MEMB {memb}\n{ROWS_SOURCE}"
         );
@@ -124,8 +128,11 @@ impl RowKernels {
             mix_up: kernel("tachyon_v_mix_up")?,
             moe_route: kernel("tachyon_v_moe_route")?,
             moe_group: kernel("tachyon_v_moe_group")?,
+            mix_down_mma: kernel("tachyon_v_mix_down_mma")?,
+            mix_up_mma: kernel("tachyon_v_mix_up_mma")?,
             moe_gate_up: kernel("tachyon_v_moe_gate_up")?,
             moe_down: kernel("tachyon_v_moe_down")?,
+
             moe_combine: kernel("tachyon_v_moe_combine")?,
         })
     }
@@ -254,9 +261,20 @@ impl RowKernels {
 
     /// [`Fused::mix`] for `normed` `[1, rows, hc * d]`: `(mixed, inject)`.
     pub fn mix(&self, m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+        if rows_ablation() & (1 << 13) != 0 {
+            // Timing only: the mix's outputs as zeros that wait for `normed`.
+            let low = MlxArray::zeros(&[1, self.rows, m.d], DType::BF16)?;
+            let inj = MlxArray::zeros(&[1, self.rows, m.hc], DType::BF16)?;
+            let mut out = tachyon_mlx::depends(&[&low, &inj], &[normed])?;
+            let inj = out.remove(1);
+            return Ok((out.remove(0), inj));
+        }
         let rows = m.down.weight.shape()[0];
         let threads = (m.hc * m.d / 16) as u32;
         let params = self.mix_params(m);
+        if mlx_rows() && m.hc == 4 && self.rows <= 8 {
+            return self.mix_mma(m, normed, &params);
+        }
         let mut down = self.mix_down.launch(
             &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
             &[
@@ -285,6 +303,40 @@ impl RowKernels {
             [32, 2, 1],
         )?;
         Ok((up.remove(0), inject))
+    }
+
+    /// [`Self::mix`] on simdgroup matrices (`TACHYON_VERIFY_EXACT=0`, at most
+    /// 8 rows, 4 streams): each weight is unpacked once for every row.
+    fn mix_mma(
+        &self,
+        m: &GatedResidual,
+        normed: &MlxArray,
+        params: &[u8],
+    ) -> R<(MlxArray, MlxArray)> {
+        let rows = m.down.weight.shape()[0];
+        let mut down = self.mix_down_mma.launch(
+            &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
+            &[
+                bf16(vec![1, self.rows, m.lowrank]),
+                bf16(vec![1, self.rows, m.hc]),
+            ],
+            params,
+            [32 * 16 * rows.div_ceil(8) as u32, 1, 1],
+            [32 * 16, 1, 1],
+        )?;
+        let inject = down.remove(1);
+        let low = down.remove(0);
+        let mixed = self
+            .mix_up_mma
+            .launch(
+                &[&m.up.weight, &m.up.scales, biases(&m.up)?, &low, normed],
+                &[bf16(vec![1, self.rows, m.d])],
+                params,
+                [32 * 4 * m.d.div_ceil(8) as u32, 1, 1],
+                [32 * 4, 1, 1],
+            )?
+            .remove(0);
+        Ok((mixed, inject))
     }
 
     fn moe_params(&self, m: &Moe) -> Vec<u8> {
@@ -349,6 +401,7 @@ impl RowKernels {
         )?;
         let slot_expert = grouped.remove(1);
         let members = grouped.remove(0);
+
         if level == 2 {
             return stub(&members);
         }
@@ -793,7 +846,19 @@ impl Attention {
             self.head_dim as i32,
         );
         let mut outs = Vec::with_capacity(rows);
-        for i in 0..rows {
+        let batched = mlx_rows() && sels.iter().all(Option::is_none);
+        if batched {
+            // `TACHYON_VERIFY_EXACT=0`: one causal-mask attention for all rows.
+            let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
+            outs.push(q.scaled_dot_product_attention(
+                &keys,
+                &values,
+                self.scale,
+                Some(&mask),
+                "",
+            )?);
+        }
+        for i in (0..rows).filter(|_| !batched) {
             let n = (offset + i + 1) as i32;
             let kr = keys.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;
             let vr = values.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;

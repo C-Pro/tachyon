@@ -399,6 +399,158 @@ struct TqVMix {
   }
 }
 
+#include <metal_simdgroup_matrix>
+
+// Inexact multi-row kernels (TACHYON_VERIFY_EXACT=0). A simdgroup multiplies
+// an 8-row weight tile by the 8 positions with simdgroup matrices, so each
+// weight is unpacked once for all positions instead of once per position;
+// the reduction order differs from the one-row kernels.
+//
+// Fragment layout of an 8x8 simdgroup matrix: lane `l` holds (fm, fn) and
+// (fm, fn + 1). The 32 inputs of a step `base` are permuted so a lane's weight
+// operand is one packed word: in multiply `t` (0..3) the inner index
+// kk = 2q + r stands for input base + 8q + 2t + r.
+struct TqFrag {
+  short fm;
+  short fn;
+};
+
+METAL_FUNC TqFrag tq_frag(uint lane) {
+  const short qid = short(lane / 4);
+  return TqFrag{short((qid & 4) + ((lane / 2) % 4)), short((qid & 2) * 2 + (lane % 2) * 2)};
+}
+
+// C[8 rows x 8 positions] += W[row][k0 .. k1] . X[pos][k0 .. k1]^T for the
+// lane's weight row `row` (4-bit affine, groups of 64, bf16 scales and
+// biases) and the inputs `x + pos * x_stride`, pos clamped to `npos - 1`.
+METAL_FUNC void tq_mma_rows(
+    thread simdgroup_matrix<float, 8, 8>& C,
+    const device uint32_t* w,
+    const device bfloat16_t* scales,
+    const device bfloat16_t* biases,
+    int row,
+    int in_size,
+    const device bfloat16_t* x,
+    int x_stride,
+    int npos,
+    int k0,
+    int k1,
+    TqFrag f) {
+  const device uint32_t* wr = w + size_t(row) * (in_size / 8);
+  const device bfloat16_t* sr = scales + size_t(row) * (in_size / 64);
+  const device bfloat16_t* br = biases + size_t(row) * (in_size / 64);
+  const device bfloat16_t* xa = x + size_t(min(int(f.fn), npos - 1)) * x_stride;
+  const device bfloat16_t* xb = x + size_t(min(int(f.fn) + 1, npos - 1)) * x_stride;
+  const int q_a = f.fn / 2;
+  const int off_b = 8 * (f.fm / 2) + f.fm % 2;
+  simdgroup_matrix<float, 8, 8> A;
+  simdgroup_matrix<float, 8, 8> B;
+  for (int base = k0; base < k1; base += 32) {
+    const uint32_t word = wr[(base + 8 * q_a) / 8];
+    const float s = sr[base / 64];
+    const float b = br[base / 64];
+    for (int t = 0; t < 4; t++) {
+      A.thread_elements()[0] = s * float((word >> (8 * t)) & 0xfu) + b;
+      A.thread_elements()[1] = s * float((word >> (8 * t + 4)) & 0xfu) + b;
+      B.thread_elements()[0] = float(xa[base + off_b + 2 * t]);
+      B.thread_elements()[1] = float(xb[base + off_b + 2 * t]);
+      simdgroup_multiply_accumulate(C, A, B, C);
+    }
+  }
+}
+
+MLX_MTL_CONST int TQ_MIX_SPLIT = 16;
+
+// `tachyon_v_mix_down` for all positions (at most 8): threadgroup `tid.x`
+// owns 8 output rows, its 16 simdgroups split the input.
+[[kernel]] void tachyon_v_mix_down_mma(
+    const device uint32_t* w [[buffer(0)]],
+    const device bfloat16_t* scales [[buffer(1)]],
+    const device bfloat16_t* biases [[buffer(2)]],
+    const device bfloat16_t* x [[buffer(3)]],
+    device bfloat16_t* low [[buffer(4)]],
+    device bfloat16_t* inject [[buffer(5)]],
+    constant TqVMix& p [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[TQ_MIX_SPLIT * 64];
+  const int in_size = p.hidden * p.streams;
+  const TqFrag f = tq_frag(simd_lid);
+  const int row = min(int(tid.x) * 8 + f.fm, p.rows - 1);
+  const int span = in_size / TQ_MIX_SPLIT;
+  simdgroup_matrix<float, 8, 8> C = simdgroup_matrix<float, 8, 8>(0);
+  tq_mma_rows(C, w, scales, biases, row, in_size, x, in_size, p.positions,
+              int(simd_gid) * span, int(simd_gid + 1) * span, f);
+  parts[simd_gid * 64 + f.fm * 8 + f.fn] = C.thread_elements()[0];
+  parts[simd_gid * 64 + f.fm * 8 + f.fn + 1] = C.thread_elements()[1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid >= 64) {
+    return;
+  }
+  const int at = int(tid.x) * 8 + int(lid) / 8;
+  const int pos = int(lid) % 8;
+  if (at >= p.rows || pos >= p.positions) {
+    return;
+  }
+  float acc = 0;
+  for (int g = 0; g < TQ_MIX_SPLIT; g++) {
+    acc += parts[g * 64 + int(lid)];
+  }
+  const bfloat16_t streams = static_cast<bfloat16_t>(float(p.streams));
+  const bfloat16_t d = static_cast<bfloat16_t>(acc) / streams;
+  const bfloat16_t g = Sigmoid()(d);
+  if (at < p.lowrank) {
+    low[pos * p.lowrank + at] = d * g;
+  } else {
+    inject[pos * (p.rows - p.lowrank) + at - p.lowrank] = g * bfloat16_t(2.0f);
+  }
+}
+
+// `tachyon_v_mix_up` for all positions (at most 8, 4 streams): simdgroup
+// `simd_gid` of threadgroup `tid.x` owns columns c0, c0 + 1, its tile rows
+// fm = s + 4 i being stream s of column c0 + i.
+[[kernel]] void tachyon_v_mix_up_mma(
+    const device uint32_t* w [[buffer(0)]],
+    const device bfloat16_t* scales [[buffer(1)]],
+    const device bfloat16_t* biases [[buffer(2)]],
+    const device bfloat16_t* low [[buffer(3)]],
+    const device bfloat16_t* normed [[buffer(4)]],
+    device bfloat16_t* mixed [[buffer(5)]],
+    constant TqVMix& p [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[4 * 64];
+  const TqFrag f = tq_frag(simd_lid);
+  const int c0 = (int(tid.x) * 4 + int(simd_gid)) * 2;
+  const int row = (f.fm % 4) * p.hidden + min(c0 + f.fm / 4, p.hidden - 1);
+  simdgroup_matrix<float, 8, 8> C = simdgroup_matrix<float, 8, 8>(0);
+  tq_mma_rows(C, w, scales, biases, row, p.lowrank, low, p.lowrank, p.positions, 0, p.lowrank, f);
+  threadgroup float* mine = parts + simd_gid * 64;
+  mine[f.fm * 8 + f.fn] = C.thread_elements()[0];
+  mine[f.fm * 8 + f.fn + 1] = C.thread_elements()[1];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_lid >= 16) {
+    return;
+  }
+  const int i = int(simd_lid) / 8;
+  const int pos = int(simd_lid) % 8;
+  const int col = c0 + i;
+  if (col >= p.hidden || pos >= p.positions) {
+    return;
+  }
+  const device bfloat16_t* np = normed + size_t(pos) * p.streams * p.hidden;
+  bfloat16_t total = bfloat16_t(0.0f);
+  for (int s = 0; s < 4; s++) {
+    const bfloat16_t u = static_cast<bfloat16_t>(mine[(s + 4 * i) * 8 + pos]);
+    const bfloat16_t part = Sigmoid()(u) * np[s * p.hidden + col] + bfloat16_t(0.0f);
+    total = s == 0 ? part : part + total;
+  }
+  mixed[pos * p.hidden + col] = total * bfloat16_t(0.25f);
+}
+
 struct TqVMoe {
   int hidden;
   int inner;
