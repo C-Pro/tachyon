@@ -24,6 +24,7 @@
 
 # Project
 
+- [Benchmarks](BENCHMARKS.md)
 - [Roadmap](ROADMAP.md)
 - [Releasing](RELEASING.md)
 - [Brand and design system](BRAND.md)

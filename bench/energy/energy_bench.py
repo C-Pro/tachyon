@@ -6,6 +6,15 @@ power, frequency and thermal pressure every `--interval-ms` (200 by default).
 Each request's decode window (first token to last token) is integrated against
 those samples, so the reported J/token excludes model load and prefill.
 
+Prefill is measured separately, after the decode phase, in both modes:
+requests with a long prompt (`--prefill-tokens`, each with a different leading
+word so a prefix cache cannot answer them) and one output token, whose window
+(request start to first token) is integrated the same way. One prefill is
+shorter than the 200 ms power sample can resolve, so they are repeated until
+the windows add up to `--prefill-min-window-s`; J per prompt token is pooled
+over the windows (`--prefill-tokens 0` skips it). The window includes the
+request's HTTP and tokenizer time, a small share of a multi-second prefill.
+
 `--mode sustained` repeats requests for a fixed duration and reports throughput
 retention, time to settle, peak power, thermal pressure and the CPU speed limit
 before/after.
@@ -13,7 +22,11 @@ before/after.
 A run is marked invalid (`validation.valid` false, reasons listed, exit code 3)
 when the host swapped out more than 256 MiB, thermal pressure left nominal, the
 CPU speed limit dropped below 100, sustained throughput fell below
-`--throttle-ratio`, or no repetition produced an energy window. An interrupted
+`--throttle-ratio`, no repetition produced an energy window, no prefill energy
+window was found, or the host was busy (another model process, GPU use with the
+server idle, other processes using CPU; `host.py`). A busy host at the start
+refuses the run (exit 3) unless `--allow-busy`, which records the reasons as
+invalid. An interrupted
 run (Ctrl-C, SIGTERM) still stops `powermetrics` and writes what it collected,
 marked incomplete.
 
@@ -30,6 +43,7 @@ import http.client
 import json
 import os
 import platform
+import random
 import re
 import signal
 import statistics
@@ -42,6 +56,9 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host  # noqa: E402  (busy-host checks, next to this file)
+
 SCHEMA = "tachyon-energy/1"
 REPO = Path(__file__).resolve().parents[2]
 # Long on purpose: the API has no way to suppress EOS, so a short answer would
@@ -51,6 +68,21 @@ DEFAULT_PROMPT = (
     "from woodblock printing to modern offset presses. Use many paragraphs."
 )
 MIN_ENERGY_WINDOW_S = 5.0
+# A prefill request measures prompt processing: its window is the time to the
+# first token, and the output is one token.
+PREFILL_TOKENS = 4096
+PREFILL_MIN_WINDOW_S = 10.0
+PREFILL_MAX_REPS = 40
+# Common words; the order is shuffled by a fixed generator so a prompt is the
+# same text on every run and on every server.
+FILLER_WORDS = (
+    "river stone paper window garden copper violin harbor market silver forest "
+    "engine bridge candle pillow ladder mirror anchor basket cotton dragon ember "
+    "feather glacier hammer island jungle kettle lantern meadow needle orchard "
+    "pebble quartz ribbon saddle timber umbrella velvet walnut yarn zephyr amber "
+    "breeze cobble delta falcon granite hollow indigo juniper kernel lagoon "
+    "marble nectar obsidian prairie quiver rapids summit tundra upland valley"
+).split()
 # CONTRIBUTING.md: a run is invalid past 256 MiB of swap-outs.
 SWAP_LIMIT_BYTES = 256 * 2**20
 SETTLE_TOLERANCE = 0.05
@@ -415,6 +447,7 @@ class Client:
             gaps: list[float] = []
             chunks = 0
             usage_tokens = None
+            prompt_tokens = None
             finish = None
             text: list[str] = []
             while True:
@@ -433,6 +466,7 @@ class Client:
                     continue
                 if event.get("usage"):
                     usage_tokens = event["usage"].get("completion_tokens")
+                    prompt_tokens = event["usage"].get("prompt_tokens")
                 for choice in event.get("choices") or []:
                     delta = choice.get("delta") or {}
                     piece = (
@@ -474,6 +508,7 @@ class Client:
             "chunks": chunks,
             "tokens": tokens,
             "usage_tokens": usage_tokens,
+            "prompt_tokens": prompt_tokens,
             "itl_ms_p50": _percentile(itl, 50),
             "itl_ms_p95": _percentile(itl, 95),
             "itl_ms_p99": _percentile(itl, 99),
@@ -534,6 +569,88 @@ def attach_energy(
         return
     req["decode_energy_j"] = joules
     req["j_per_token"] = joules / req["tokens"]
+
+
+def build_prefill_prompt(words: int, index: int) -> str:
+    """A prompt of about `words` words: fixed filler text, led by a per-request word."""
+    rnd = random.Random(0x7AC4)
+    body = [FILLER_WORDS[rnd.randrange(len(FILLER_WORDS))] for _ in range(max(1, words))]
+    return (
+        f"Request {index:03d}. Read the following notes and say only OK.\n"
+        + " ".join(body)
+    )
+
+
+def attach_prefill_energy(req: dict, samples: list[dict]) -> None:
+    """Energy of the prefill window [request start, first token] of one request."""
+    req["prefill_energy_j"] = None
+    req["prefill_reason"] = None
+    if not req.get("ok"):
+        req["prefill_reason"] = "request failed"
+        return
+    window = req.get("ttft_s") or 0.0
+    if not req.get("prompt_tokens"):
+        req["prefill_reason"] = "the server did not report prompt tokens"
+        return
+    joules, covered = window_energy(samples, req["t_start"], req["t_start"] + window)
+    if joules <= 0:
+        req["prefill_reason"] = "no power samples in the prefill window"
+    elif covered < 0.8 * window:
+        req["prefill_reason"] = f"power samples cover {covered:.2f} s of a {window:.2f} s window"
+    else:
+        req["prefill_energy_j"] = joules
+
+
+def prefill_summary(reqs: list[dict], min_window_s: float) -> dict:
+    """Pooled J per prompt token over the prefill windows that have energy."""
+    good = [r for r in reqs if r.get("prefill_energy_j") is not None]
+    window = sum(r["ttft_s"] for r in good)
+    tokens = sum(r["prompt_tokens"] for r in good)
+    joules = sum(r["prefill_energy_j"] for r in good)
+    valid = bool(good) and window >= min_window_s and tokens > 0
+    reasons = sorted({r["prefill_reason"] for r in reqs if r.get("prefill_reason")})
+    if good and window < min_window_s:
+        reasons.append(f"prefill windows add up to {window:.1f} s, below {min_window_s:g} s")
+    rates = [r["prompt_tokens"] / r["ttft_s"] for r in good if r.get("ttft_s")]
+    return {
+        "requests": len(reqs),
+        "requests_with_energy": len(good),
+        "prompt_tokens": tokens,
+        "window_s": window,
+        "prefill_tok_s": _median(rates),
+        "j_per_prompt_token": joules / tokens if valid else None,
+        "j_per_1k_prompt_tokens": joules / tokens * 1e3 if valid else None,
+        "valid": valid,
+        "notes": reasons,
+    }
+
+
+def run_prefill(client: "Client", target_tokens: int, min_window_s: float,
+                max_reps: int = PREFILL_MAX_REPS) -> list[dict]:
+    """Long-prompt, one-token requests until their time to first token adds up.
+
+    The first request sizes the prompt: the server's own prompt token count
+    scales the word count to the target. Failed requests end the phase.
+    """
+    words = max(1, int(target_tokens / 1.3))
+    reqs: list[dict] = []
+    total = 0.0
+    for index in range(max_reps):
+        req = client.stream(build_prefill_prompt(words, index), 1)
+        req["phase"] = "prefill"
+        req["_start"] = req.get("t_start")
+        if not req.get("ok"):
+            reqs.append(req)
+            break
+        if index == 0 and req.get("prompt_tokens"):
+            # Rescale once; this request stays in the pool with its own count.
+            scale = target_tokens / max(1, req["prompt_tokens"])
+            words = max(1, int(words * scale))
+        reqs.append(req)
+        total += req.get("ttft_s") or 0.0
+        if total >= min_window_s:
+            break
+    return reqs
 
 
 def build_buckets(
@@ -946,6 +1063,12 @@ def _print_summary(label: str, env: dict, workload: dict, summary: dict, paths: 
     for key in ("decode_tok_s", "j_per_token", "j_per_1k_tokens", "retention_pct"):
         if summary.get(key) is not None:
             print(f"{key}: {summary[key]:.4f}")
+    prefill = summary.get("prefill")
+    if prefill and prefill.get("j_per_prompt_token") is not None:
+        print(
+            f"j_per_prompt_token: {prefill['j_per_prompt_token']:.5f} "
+            f"({prefill['prompt_tokens']} prompt tokens, {prefill['window_s']:.1f} s of prefill)"
+        )
     if summary.get("throttle_reasons"):
         print("throttle: " + ", ".join(summary["throttle_reasons"]))
     if summary.get("settle_s") is not None:
@@ -980,6 +1103,16 @@ def main() -> int:
         help="powermetrics sample interval; the first and last sample of a decode "
         "window are shared with the idle time around it, so shorter is more exact",
     )
+    ap.add_argument("--prefill-tokens", type=int, default=PREFILL_TOKENS,
+                    help="prompt length of the prefill phase; 0 skips it")
+    ap.add_argument("--prefill-min-window-s", type=float, default=PREFILL_MIN_WINDOW_S)
+    ap.add_argument("--max-foreign-cpu", type=float, default=host.FOREIGN_CPU_MAX_PCT,
+                    help="other processes' CPU (percent of one core) above which the "
+                    "host is busy")
+    ap.add_argument("--allow-busy", action="store_true",
+                    help="run on a busy host anyway; the run is recorded as invalid")
+    ap.add_argument("--no-host-check", action="store_true",
+                    help="skip the busy-host checks; the run is recorded as invalid")
     ap.add_argument("--model-sha256", default=None)
     ap.add_argument("--quant", default="unknown")
     ap.add_argument("--build-profile", default="unknown")
@@ -1013,7 +1146,21 @@ def main() -> int:
         "warmup_s": args.warmup_s if args.mode == "sustained" else None,
         "bucket_s": args.bucket_s if args.mode == "sustained" else None,
         "cooldown_s": args.cooldown if args.mode == "energy" else None,
+        "prefill_tokens": args.prefill_tokens,
+        "prefill_min_window_s": args.prefill_min_window_s,
     }
+    watch = None
+    host_reasons: list[str] = []
+    if not args.no_host_check:
+        watch = host.HostWatch(args.base_url, max_foreign_cpu=args.max_foreign_cpu)
+        host_reasons = watch.preflight()
+        if host_reasons and not args.allow_busy:
+            print("energy: the host is busy, nothing was measured:", file=sys.stderr)
+            for reason in host_reasons:
+                print(f"  - {reason}", file=sys.stderr)
+            print("energy: stop the other load, or --allow-busy to record an invalid run",
+                  file=sys.stderr)
+            return 3
     swap_before = _swap_used_bytes()
     swapouts_before = _swapouts()
     speed_before = _speed_limit()
@@ -1030,7 +1177,10 @@ def main() -> int:
         return 2
 
     client = Client(args.base_url, args.model, args.api_key, args.timeout)
+    if watch is not None:
+        watch.start()
     reps: list[dict] = []
+    prefill_reps: list[dict] = []
     measure_start = measure_end = None
     interrupted: str | None = None
     try:
@@ -1062,9 +1212,17 @@ def main() -> int:
                 if not rep["ok"]:
                     print(f"energy: request failed: {rep['error']}", file=sys.stderr)
             measure_end = time.monotonic()
+        if args.prefill_tokens > 0:
+            if args.mode == "energy":
+                time.sleep(args.cooldown)
+            prefill_reps = run_prefill(
+                client, args.prefill_tokens, args.prefill_min_window_s
+            )
     except RuntimeError as exc:
         print(f"energy: {exc}", file=sys.stderr)
         sampler.stop()
+        if watch is not None:
+            watch.stop()
         return 2
     except BaseException as exc:  # Ctrl-C, SIGTERM or a bug: keep what was measured
         interrupted = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -1095,6 +1253,12 @@ def main() -> int:
             min_window=0.0 if args.mode == "sustained" else MIN_ENERGY_WINDOW_S,
         )
 
+    for rep_ in prefill_reps:
+        attach_prefill_energy(rep_, samples)
+    prefill = prefill_summary(prefill_reps, args.prefill_min_window_s)
+    if watch is not None:
+        host_reasons = list(host_reasons)
+        host_reasons += [r for r in watch.stop() if r not in host_reasons]
     swap_after = _swap_used_bytes()
     swapouts_after = _swapouts()
     speed_after = _speed_limit()
@@ -1208,6 +1372,15 @@ def main() -> int:
         if summary["j_per_token"] is None:
             extra.append("no energy window of at least "
                          f"{MIN_ENERGY_WINDOW_S:g} s in the measured phase")
+    if args.prefill_tokens > 0 and not interrupted:
+        if not prefill["valid"]:
+            extra.append("no prefill energy window of at least "
+                         f"{args.prefill_min_window_s:g} s"
+                         + (f" ({'; '.join(prefill['notes'])})" if prefill["notes"] else ""))
+    summary["prefill"] = prefill if args.prefill_tokens > 0 else None
+    if watch is None:
+        extra.append("busy-host checks skipped (--no-host-check)")
+    extra += [f"busy host: {r}" for r in host_reasons]
     swapouts_delta = summary["swapouts_delta"]
     invalid_reasons = run_validity(
         swapouts_delta=swapouts_delta,
@@ -1228,6 +1401,7 @@ def main() -> int:
         "mode": args.mode,
         "summary": summary,
         "reps": [_public_rep(rep, sampler.t0) for rep in reps],
+        "prefill_reps": [_public_rep(rep, sampler.t0) for rep in prefill_reps],
         "buckets": buckets,
         "validation": {
             "gate": False,
@@ -1241,7 +1415,10 @@ def main() -> int:
             # No swap-outs past the limit during the run; swap in use before it is
             # recorded below but is normal on a Mac that has ever been busy.
             "quiet_host": swapouts_delta is not None
-            and swapouts_delta * os.sysconf("SC_PAGE_SIZE") <= SWAP_LIMIT_BYTES,
+            and swapouts_delta * os.sysconf("SC_PAGE_SIZE") <= SWAP_LIMIT_BYTES
+            and watch is not None
+            and not host_reasons,
+            "host": watch.report(host_reasons) if watch is not None else None,
             "swap_used_mib_before": round(swap_before / 2**20, 1) if swap_before is not None else None,
             "sampler_error": sampler.error,
         },
