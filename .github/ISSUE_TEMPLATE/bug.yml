@@ -64,7 +64,17 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Server output around the failure. Remove anything private from prompts.
+      description: Server output around the failure. The desktop app's Log page has Copy diagnostics, which includes the last 200 lines. Remove anything private from prompts.
+      render: text
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        Desktop app: open the Log page and press Copy diagnostics. It copies
+        the app and engine versions, the OS and chip, the backend, the active
+        profile with its tokens masked, and the last 200 log lines. Paste it
+        here after reading it for private paths.
       render: text
   - type: checkboxes
     id: checks

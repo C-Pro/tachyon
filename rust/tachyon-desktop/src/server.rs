@@ -85,6 +85,9 @@ struct Inner {
     clients: BTreeMap<String, ClientStats>,
     /// Set when the server left in nice mode; taken by the poll loop.
     nice_exit: bool,
+    /// Set by a start the user asked for; the poll loop tells the user once
+    /// the server is ready.
+    announce_ready: bool,
     generation: u64,
     crash: Option<Crash>,
 }
@@ -151,6 +154,7 @@ impl Server {
                 nice_reasons: String::new(),
                 clients: BTreeMap::new(),
                 nice_exit: false,
+                announce_ready: false,
                 generation: 0,
                 crash: None,
             }),
@@ -530,6 +534,18 @@ impl Server {
     /// Whether the server exited in nice mode since the last call.
     pub fn take_nice_exit(&self) -> bool {
         std::mem::take(&mut self.inner.lock().unwrap().nice_exit)
+    }
+
+    /// Whether the next Ready is announced: true for a start the user asked
+    /// for, false for one the app or a client's request made. Returns the
+    /// previous value so a start that fails to spawn can put it back.
+    pub fn set_ready_alert(&self, on: bool) -> bool {
+        std::mem::replace(&mut self.inner.lock().unwrap().announce_ready, on)
+    }
+
+    /// Takes the ready alert; one request is announced once.
+    pub fn take_ready_alert(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().announce_ready)
     }
 
     pub fn set_metrics(&self, m: BTreeMap<String, f64>) {
@@ -1025,5 +1041,30 @@ mod tests {
         worker.stop_and_wait(Duration::from_secs(5));
         assert_eq!(worker.phase(), Phase::Stopped);
         assert_eq!(worker.tail(1)[0].text, "worker exited: exit status: 0");
+    }
+
+    #[test]
+    fn tail_keeps_the_last_lines_not_the_first() {
+        let server = Server::named("test");
+        for i in 0..250 {
+            server.log(format!("line {i}"), false);
+        }
+        let lines = server.tail(200);
+        assert_eq!(lines.len(), 200);
+        assert_eq!(lines[0].text, "line 50");
+        assert_eq!(lines[199].text, "line 249");
+    }
+
+    #[test]
+    fn a_ready_alert_is_delivered_once() {
+        let server = Server::named("test");
+        assert!(!server.take_ready_alert());
+        assert!(!server.set_ready_alert(true));
+        assert!(server.take_ready_alert());
+        assert!(!server.take_ready_alert());
+        // A later start that is not the user's withdraws an earlier request.
+        server.set_ready_alert(true);
+        assert!(server.set_ready_alert(false));
+        assert!(!server.take_ready_alert());
     }
 }

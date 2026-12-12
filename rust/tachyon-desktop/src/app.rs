@@ -6,6 +6,7 @@ use crate::{
     watch,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -344,6 +345,212 @@ pub async fn logs(state: State<'_, App>, since: u64) -> Res<LogChunk> {
     Ok(LogChunk { lines, next })
 }
 
+/// The machine facts a bug report asks for, without the host name.
+struct Machine {
+    os: String,
+    arch: String,
+    chip: String,
+    mem_total: u64,
+}
+
+/// The engine binary a diagnostic run found, its version, and what its
+/// `probe` printed.
+struct Cli {
+    path: Option<PathBuf>,
+    version: Option<String>,
+    probe: Option<String>,
+}
+
+fn machine() -> Machine {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    sys.refresh_cpu_all();
+    Machine {
+        os: sysinfo::System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
+        arch: sysinfo::System::cpu_arch(),
+        chip: sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string()),
+        mem_total: sys.total_memory(),
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// What Copy diagnostics puts on the clipboard: versions, the machine, the
+/// active profile with the settings' secrets masked, and the log lines. The
+/// home folder is written as `~` everywhere, so the user name in it stays
+/// out of the text; other paths (a model on another disk) are left as they
+/// are, which is why the text is for reading before it is pasted.
+fn diagnostic_text(
+    cfg: &Config,
+    desktop_version: &str,
+    cli: &Cli,
+    machine: &Machine,
+    checkpoint: Option<&str>,
+    lines: &[server::LogLine],
+    home: &str,
+) -> String {
+    let p = cfg.profile();
+    let mut out = String::new();
+    out.push_str("Tachyon diagnostics\n");
+    out.push_str(&format!("desktop {desktop_version}\n"));
+    match &cli.path {
+        Some(path) => out.push_str(&format!(
+            "cli {} ({})\n",
+            cli.version.as_deref().unwrap_or("unknown version"),
+            path.display()
+        )),
+        None => out.push_str("cli not found\n"),
+    }
+    if let Some(probe) = &cli.probe {
+        out.push_str(&format!("probe {probe}\n"));
+    }
+    out.push_str(&format!("os {} ({})\n", machine.os, machine.arch));
+    out.push_str(&format!("chip {}\n", machine.chip));
+    out.push_str(&format!("memory {}\n", hf::gb(machine.mem_total)));
+    out.push_str(&format!("backend {}\n", settings::backend(&p)));
+    out.push_str(&format!("profile {}\n", cfg.active_profile));
+    out.push_str(&format!("model {}\n", settings::model_id(&p)));
+    out.push_str(&format!("addr {}\n", settings::addr(&p)));
+    out.push_str(&format!(
+        "remote {}\n",
+        if remote_base(&cfg.remote_url).is_empty() {
+            "not set"
+        } else {
+            "set"
+        }
+    ));
+    out.push_str(&format!("on demand {}\n", on_off(cfg.on_demand)));
+    out.push_str(&format!("memory guard {}\n", cfg.memory_guard));
+    out.push_str(&format!(
+        "idle stop {}\n",
+        if cfg.idle_stop_min == 0 {
+            "never".to_string()
+        } else {
+            format!("{} min", cfg.idle_stop_min)
+        }
+    ));
+    out.push_str(&format!(
+        "start on launch {}\n",
+        on_off(cfg.start_server_on_launch)
+    ));
+    out.push_str(&format!("stop on quit {}\n", on_off(cfg.stop_on_quit)));
+    out.push_str(&format!("share {}\n", on_off(cfg.share)));
+    let binary = cli
+        .path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "tachyon-cli".into());
+    out.push_str(&format!(
+        "launch {}\n",
+        settings::preview(&binary, &settings::compose(&p, checkpoint), true)
+    ));
+    out.push_str(&format!("log ({} lines)\n", lines.len()));
+    for line in lines {
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    // A home of "/" or nothing would rewrite every path.
+    if home.len() > 1 {
+        out = out.replace(home, "~");
+    }
+    out
+}
+
+/// How long a diagnostic run of `tachyon-cli` may take before it is killed.
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The last stdout line of `tachyon-cli <arg>`, or `None` when the binary
+/// is missing, fails or does not finish within [`CLI_PROBE_TIMEOUT`]. Blocks:
+/// call it off the async executor.
+fn last_line(cli: &Option<PathBuf>, path_env: &str, arg: &str) -> Option<String> {
+    last_line_within(cli, path_env, arg, CLI_PROBE_TIMEOUT)
+}
+
+fn last_line_within(
+    cli: &Option<PathBuf>,
+    path_env: &str,
+    arg: &str,
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(cli.as_deref()?)
+        .arg(arg)
+        .env("PATH", path_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    Some(
+        String::from_utf8_lossy(&out)
+            .lines()
+            .last()?
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Copy diagnostics: config, CLI probe and the server log; never the pins
+/// folder, so pinned prompts stay out of a public bug report.
+#[tauri::command]
+pub async fn diagnostics(state: State<'_, App>) -> Res<String> {
+    let cfg = state.store.get();
+    let cli = state.cli(&cfg);
+    let path_env = state.path_env();
+    let (version, probe) = {
+        let (cli, path_env) = (cli.clone(), path_env.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            (
+                last_line(&cli, &path_env, "--version"),
+                last_line(&cli, &path_env, "probe"),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let cli = Cli {
+        path: cli,
+        version,
+        probe,
+    };
+    let p = cfg.profile();
+    let checkpoint = state.checkpoint(&cfg, &p).display().to_string();
+    let lines = state.server.tail(200);
+    Ok(diagnostic_text(
+        &cfg,
+        env!("CARGO_PKG_VERSION"),
+        &cli,
+        &machine(),
+        Some(&checkpoint),
+        &lines,
+        &config::home().display().to_string(),
+    ))
+}
+
 #[derive(Serialize)]
 pub struct StartOutcome {
     pub started: bool,
@@ -351,6 +558,17 @@ pub struct StartOutcome {
 }
 
 pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
+    start_server_with(state, force, true)
+}
+
+/// A start the user did not ask for as such: the launch preference, a
+/// client's request that wakes an idle server, a chat or an agent launch that
+/// waits for the model itself. No ready notification for it.
+pub fn start_server_quiet(state: &App, force: bool) -> Res<StartOutcome> {
+    start_server_with(state, force, false)
+}
+
+fn start_server_with(state: &App, force: bool, announce: bool) -> Res<StartOutcome> {
     let cfg = state.store.get();
     let p = cfg.profile();
     if !remote_base(&cfg.remote_url).is_empty() {
@@ -464,7 +682,9 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         "TACHYON_CRASH_DIR".to_string(),
         state.data_dir.join("crashes").display().to_string(),
     ));
-    state.server.start(Spawn {
+    // Set before the spawn: the poll loop can see Ready within a tick of it.
+    let before = state.server.set_ready_alert(announce);
+    if let Err(e) = state.server.start(Spawn {
         binary: cli,
         args: launch.args,
         env,
@@ -474,7 +694,10 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         take_lock: backend != "mock",
         ready_line: server::SERVE_READY,
         on_line: None,
-    })?;
+    }) {
+        state.server.set_ready_alert(before);
+        return Err(e);
+    }
     Ok(StartOutcome {
         started: true,
         warnings,
@@ -1546,7 +1769,7 @@ pub fn launch_agent(
         _ if remote => Err("The remote server does not answer.".into()),
         phase => {
             if phase != Phase::Starting {
-                let out = start_server(&state, false)?;
+                let out = start_server_quiet(&state, false)?;
                 if !out.started {
                     return Err(format!(
                         "{} Start the server from the window first.",
@@ -2083,6 +2306,45 @@ pub async fn refresh_metrics(state: &App) {
     read_metrics(state, &http, &base, &key).await;
 }
 
+/// The notification a phase change deserves; `announce_ready` says the start
+/// was the user's, not the launch preference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Signal {
+    Ready,
+    Crash,
+}
+
+fn phase_signal(prev: Phase, now: Phase, announce_ready: bool) -> Option<Signal> {
+    match now {
+        Phase::Failed if prev != Phase::Failed => Some(Signal::Crash),
+        Phase::Ready if prev != Phase::Ready && announce_ready => Some(Signal::Ready),
+        _ => None,
+    }
+}
+
+/// Downloads that finished or failed since the previous observation, once
+/// each.
+#[derive(Default)]
+struct DownloadWatch {
+    seen: BTreeMap<String, hf::Phase>,
+}
+
+impl DownloadWatch {
+    fn observe(&mut self, views: &[hf::JobView]) -> Vec<hf::JobView> {
+        let mut out = Vec::new();
+        for v in views {
+            let now = v.phase;
+            if self.seen.get(&v.id).copied() != Some(now)
+                && matches!(now, hf::Phase::Done | hf::Phase::Failed)
+            {
+                out.push(v.clone());
+            }
+            self.seen.insert(v.id.clone(), now);
+        }
+        out
+    }
+}
+
 pub async fn poll(app: AppHandle) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -2091,6 +2353,7 @@ pub async fn poll(app: AppHandle) {
     let mut tick: u64 = 0;
     let mut last_phase = Phase::Stopped;
     let mut activity = watch::Activity::new();
+    let mut downloads = DownloadWatch::default();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tick += 1;
@@ -2113,6 +2376,67 @@ pub async fn poll(app: AppHandle) {
                 "The server gave its memory back: memory ran critically short and nice mode let other apps have it. Start it again once memory frees up.",
                 None,
             );
+        }
+        let announce = if phase == Phase::Ready {
+            state.server.take_ready_alert()
+        } else {
+            false
+        };
+        match phase_signal(last_phase, phase, announce) {
+            Some(Signal::Ready) => {
+                let loaded = state
+                    .server
+                    .view()
+                    .load_s
+                    .map(|s| format!("; the model loaded in {s:.0} s"))
+                    .unwrap_or_default();
+                alert(
+                    &app,
+                    "info",
+                    format!(
+                        "The server is ready{loaded}. It answers at {}/v1.",
+                        state.base_url(&cfg)
+                    ),
+                    None,
+                );
+            }
+            Some(Signal::Crash) => {
+                state.server.take_ready_alert();
+                let detail = state.server.view().detail;
+                let detail = if detail.is_empty() {
+                    "it exited".to_string()
+                } else {
+                    detail
+                };
+                alert(
+                    &app,
+                    "error",
+                    format!("The server stopped unexpectedly: {detail}."),
+                    None,
+                );
+            }
+            None => {}
+        }
+        for job in downloads.observe(&state.downloads.views()) {
+            match job.phase {
+                hf::Phase::Done => alert(
+                    &app,
+                    "info",
+                    format!("Downloaded {}. It is on the Models page.", job.repo),
+                    None,
+                ),
+                hf::Phase::Failed => alert(
+                    &app,
+                    "error",
+                    format!(
+                        "The download of {} failed: {}.",
+                        job.repo,
+                        job.error.as_deref().unwrap_or("unknown error")
+                    ),
+                    None,
+                ),
+                _ => {}
+            }
         }
         last_phase = phase;
         reconcile_worker_advert(&state);
@@ -2292,5 +2616,175 @@ mod tests {
             "http://mac.local:9000"
         );
         assert_eq!(remote_base("https://x.example"), "https://x.example");
+    }
+
+    fn job(phase: hf::Phase, error: Option<&str>) -> hf::JobView {
+        hf::JobView {
+            id: "m".into(),
+            repo: "org/model".into(),
+            phase,
+            error: error.map(str::to_string),
+            current: String::new(),
+            total: 10,
+            done: 10,
+            files_total: 2,
+            files_done: 2,
+            bps: 0.0,
+            eta_s: None,
+        }
+    }
+
+    #[test]
+    fn a_download_is_announced_once_when_it_finishes_or_fails() {
+        let mut watch = DownloadWatch::default();
+        assert!(
+            watch
+                .observe(&[job(hf::Phase::Downloading, None)])
+                .is_empty()
+        );
+        assert_eq!(watch.observe(&[job(hf::Phase::Done, None)]).len(), 1);
+        assert!(watch.observe(&[job(hf::Phase::Done, None)]).is_empty());
+        assert!(watch.observe(&[job(hf::Phase::Cancelled, None)]).is_empty());
+
+        // Started and finished between two polls: still announced.
+        let mut watch = DownloadWatch::default();
+        assert_eq!(watch.observe(&[job(hf::Phase::Done, None)]).len(), 1);
+
+        let mut watch = DownloadWatch::default();
+        assert!(
+            watch
+                .observe(&[job(hf::Phase::Downloading, None)])
+                .is_empty()
+        );
+        let failed = watch.observe(&[job(hf::Phase::Failed, Some("HTTP 404"))]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].error.as_deref(), Some("HTTP 404"));
+    }
+
+    #[test]
+    fn only_a_user_start_ready_or_a_crash_raises_a_signal() {
+        assert_eq!(
+            phase_signal(Phase::Starting, Phase::Ready, true),
+            Some(Signal::Ready)
+        );
+        assert_eq!(phase_signal(Phase::Starting, Phase::Ready, false), None);
+        assert_eq!(phase_signal(Phase::Ready, Phase::Ready, true), None);
+        assert_eq!(
+            phase_signal(Phase::Starting, Phase::Failed, false),
+            Some(Signal::Crash)
+        );
+        assert_eq!(
+            phase_signal(Phase::Ready, Phase::Failed, false),
+            Some(Signal::Crash)
+        );
+        assert_eq!(phase_signal(Phase::Failed, Phase::Failed, false), None);
+        // A stop the user asked for, and nice mode giving memory back, are
+        // not crashes.
+        assert_eq!(phase_signal(Phase::Ready, Phase::Stopped, false), None);
+    }
+
+    #[test]
+    fn diagnostics_mask_the_profile_secrets_and_keep_the_log_lines() {
+        // The secret settings are the ones the diagnostics read; the tokens
+        // kept elsewhere in the config are never read, which the last loop
+        // checks against the whole text.
+        let mut cfg = Config::default();
+        cfg.hf_token = "hf-secret".into();
+        cfg.remote_token = "remote-secret".into();
+        cfg.share_token = "share-secret".into();
+        cfg.clients.push(crate::config::ClientToken {
+            name: "phone".into(),
+            token: "client-secret".into(),
+            created: 0,
+        });
+        let values = &mut cfg
+            .profiles
+            .get_mut("Default")
+            .expect("default profile")
+            .values;
+        values.insert("--mcp-token".into(), "mcp-secret".into());
+        // A mesh run puts the token in the launch environment.
+        values.insert("--mesh".into(), "worker.local:9101".into());
+        values.insert("TACHYON_MESH_TOKEN".into(), "mesh-secret-0123456789".into());
+        let machine = Machine {
+            os: "macOS 26.1".into(),
+            arch: "aarch64".into(),
+            chip: "Apple M4 Pro".into(),
+            mem_total: 48_000_000_000,
+        };
+        let lines: Vec<server::LogLine> = (0..200)
+            .map(|i| server::LogLine {
+                n: i,
+                text: format!("line {i}"),
+                err: false,
+            })
+            .collect();
+        let cli = Cli {
+            path: Some(PathBuf::from("/work/ann/bin/tachyon-cli")),
+            version: Some("tachyon-cli 0.1.0".into()),
+            probe: Some(r#"{"backends":["mlx"],"mlx":"0.32.5"}"#.into()),
+        };
+        let text = diagnostic_text(
+            &cfg,
+            "0.1.0",
+            &cli,
+            &machine,
+            Some("/work/ann/models/qwen"),
+            &lines,
+            "/work/ann",
+        );
+        for secret in [
+            "hf-secret",
+            "remote-secret",
+            "share-secret",
+            "client-secret",
+            "mcp-secret",
+            "mesh-secret",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
+        }
+        assert!(text.contains("TACHYON_MCP_TOKEN='***'"), "{text}");
+        assert!(text.contains("TACHYON_MESH_TOKEN='***'"), "{text}");
+        assert!(text.contains("\"mlx\":\"0.32.5\""), "{text}");
+        assert!(text.contains("Apple M4 Pro"), "{text}");
+        assert!(text.contains("48.0 GB"), "{text}");
+        assert!(text.contains("line 0"), "{text}");
+        assert!(text.contains("line 199"), "{text}");
+        // The user name in the home folder stays out; the path keeps its tail.
+        assert!(!text.contains("ann"), "{text}");
+        assert!(text.contains("~/bin/tachyon-cli"), "{text}");
+        assert!(text.contains("~/models/qwen"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_cli_probe_is_killed_and_a_working_one_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tachyon-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Some(p)
+        };
+        let ok = script("ok", "echo noise; echo tachyon-cli 1.2.3");
+        assert_eq!(
+            last_line(&ok, "/usr/bin:/bin", "--version").as_deref(),
+            Some("tachyon-cli 1.2.3")
+        );
+        let fails = script("fails", "echo x; exit 3");
+        assert_eq!(last_line(&fails, "/usr/bin:/bin", "probe"), None);
+        let hung = script("hung", "exec sleep 60");
+        let t0 = Instant::now();
+        let short = Duration::from_millis(300);
+        assert_eq!(
+            last_line_within(&hung, "/usr/bin:/bin", "probe", short),
+            None
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(last_line(&None, "", "probe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

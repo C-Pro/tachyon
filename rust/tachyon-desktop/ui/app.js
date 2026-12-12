@@ -1492,13 +1492,17 @@ const logsPage = {
   show() {
     if (!this.pre) {
       this.el.innerHTML = `<div class="row"><span class="muted small">Output of the server this app started. The last 4000 lines are kept.</span><span class="spacer"></span>
-        <button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
+        <button class="btn ghost" data-act="diagnostics" title="App and engine versions, OS and chip, backend, the active profile without tokens, and the last 200 log lines. Read it before pasting a bug report.">${ICON.copy} Copy diagnostics</button><button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
         <pre class="log selectable mono" id="log"></pre>`;
       this.pre = $("#log", this.el);
-      this.el.addEventListener("click", (e) => {
+      this.el.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-act]");
-        if (b?.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
-        if (b?.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
+        if (!b) return;
+        if (b.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
+        if (b.dataset.act === "diagnostics") {
+          try { await copy(await invoke("diagnostics")); } catch (e) { toast("error", errText(e), 9000); }
+        }
+        if (b.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
       });
     }
     this.tick();
