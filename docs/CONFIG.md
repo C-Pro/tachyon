@@ -407,10 +407,9 @@ override:
 | `--force` | run past a refusal of the host guard (another model process, free memory below the plan or unreadable). The only override: the refusals it passed are recorded in the result's `guard` block, and a forced quality or soak run cannot pass its gate |
 | `--result-json PATH` | where a Rust probe writes its result JSON (`runs/<probe>.json` by default): the guard block, `valid`/`invalid` and the probe's own `results` |
 
-A Rust probe also reads three environment variables: `TACHYON_BENCH_FORCE=1`
-is `--force`; `TACHYON_BENCH_PLAN_MB` replaces the probe's own memory plan;
-the deprecated `TACHYON_BENCH_FORCE_MEMORY` (once `qwen4_dflash`'s own
-switch) sets the plan to 0, so only the free-memory check is skipped, the
-busy-host checks stay and the record shows `plan_mb: 0`.
+The environment equivalents a Rust probe also reads (the `--force` switch,
+a memory plan of your own, and `qwen4_dflash`'s former memory-only switch,
+kept as a deprecated alias that sets the plan to 0) are listed in the
+`tachyon_bench::guard` module documentation.
 
 `CONTRIBUTING.md`, "Performance claims", has the rules.

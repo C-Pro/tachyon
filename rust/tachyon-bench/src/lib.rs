@@ -426,7 +426,10 @@ pub fn footprint() -> (u64, u64) {
 /// `--result-json PATH` (or `TACHYON_BENCH_RESULT_JSON`) names the result
 /// file, `runs/<bin>.json` by default. `TACHYON_BENCH_GUARD` points at the
 /// script when the checkout is not the crate's parent; `TACHYON_BENCH_PLAN_MB`
-/// replaces a probe's memory plan. A probe reads its other arguments through
+/// replaces a probe's memory plan; `TACHYON_BENCH_FORCE=1` is `--force`. The
+/// deprecated `TACHYON_BENCH_FORCE_MEMORY` (once `qwen4_dflash`'s own switch)
+/// sets the plan to 0: only the free-memory check is skipped, the busy-host
+/// checks stay and the record shows `plan_mb: 0`. A probe reads its other arguments through
 /// [`guard::args`], which drops the guard's own flags.
 ///
 /// The preflight only looks (`bench-guard.sh check` takes no lock), so it does
