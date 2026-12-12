@@ -614,6 +614,38 @@ impl Kernels for Vulkan {
     }
 
     fn linears(&self, jobs: &mut [LinearJob<'_>]) -> Result<(), Error> {
+        // Repeated prompt routes can use the same bank offset for several
+        // rows. Keep staged weights grouped so they are only uploaded once.
+        if jobs.len() > 1
+            && jobs.iter().any(|j| j.rows > 1)
+            && jobs.iter().all(|j| {
+                self.expert_resident(j.w.id)
+                    && j.w.cols > 0
+                    && j.w.rows > 0
+                    && j.w.cols.checked_mul(j.rows) == Some(j.x.len())
+                    && j.w.rows.checked_mul(j.rows) == Some(j.y.len())
+            })
+        {
+            let mut batch = Vec::with_capacity(28);
+            for j in jobs {
+                for (x, y) in
+                    j.x.chunks_exact(j.w.cols)
+                        .zip(j.y.chunks_exact_mut(j.w.rows))
+                {
+                    batch.push(LinearJob {
+                        w: j.w,
+                        x,
+                        y,
+                        rows: 1,
+                    });
+                    if batch.len() == 28 {
+                        self.linears(&mut batch)?;
+                        batch.clear();
+                    }
+                }
+            }
+            return self.linears(&mut batch);
+        }
         // A decode step sends many independent matrices of the same shape.
         // Use the second dispatch axis for experts instead of prompt rows.
         let mut remaining = jobs;

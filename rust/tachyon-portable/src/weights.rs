@@ -797,6 +797,29 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(single, [288.; 3]);
+        // Cross the 28-slot boundary with repeated rows and a different
+        // output length for each expert.
+        let x: Vec<f32> = (1..=35).flat_map(|i| [i as f32; 32]).collect();
+        let mut a = [0.; 17];
+        let mut b = [0.; 18];
+        gpu.linears(&mut [
+            LinearJob {
+                w: &matrices[2],
+                x: &x[..17 * 32],
+                rows: 17,
+                y: &mut a,
+            },
+            LinearJob {
+                w: &matrices[4],
+                x: &x[17 * 32..],
+                rows: 18,
+                y: &mut b,
+            },
+        ])
+        .unwrap();
+        for (i, &v) in a.iter().chain(&b).enumerate() {
+            assert_eq!(v, 32. * (i + 1) as f32 * if i < 17 { 3. } else { 5. });
+        }
         // Include a mixed-bank call that must fall back to staging.
         for route in [
             [2, 5, 0, 3],
