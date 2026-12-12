@@ -31,9 +31,12 @@ Quality:
 | gate | rule |
 |---|---|
 | KLD | mean KL at each context is at or below `threshold_64k * context / 65536`; default `0.02` nats/token at 64k for q8 KV, `0.04` for the per-model q4 audit |
+| KLD prompt | the server-reported prompt length is within 5% of the context label, and candidate and reference reported the same count |
+| KLD support | at most `--kld-max-dropped-fraction` (default 0.25) of the compared positions lack a shared top-k support |
 | RULER | per-task accuracy drop from the baseline is at most `--max-drop-points` (default 2.0 points) at every context |
 | tasks | GSM8K and C-Eval score drop from the baseline is at most `--task-max-drop-points` (default 2.0 points) |
-| determinism | every token hash in the run is equal (greedy output is stable) |
+| baselines | every RULER and task row has a baseline; a missing one fails the gate and keeps `gate` false |
+| determinism | each canary request, repeated `--determinism-repeats` times (default 2) per context, gives one token hash |
 | finite metrics | no NaN or infinity anywhere |
 
 Soak:
@@ -50,7 +53,7 @@ Soak:
 
 Baselines are prior `tachyon-quality/1` reports for the same tasks, from
 `--baseline`. A task or RULER row without a baseline still records its score,
-but it cannot pass a comparison gate.
+but it fails its comparison and `gate` stays false.
 
 ## Dry run (no model)
 
@@ -67,34 +70,53 @@ their numbers as model quality.
 
 ## Real model
 
-Start the candidate server and the reference server. The reference for KLD is
-the fp16-KV implementation (MLX `mlx_lm` serves the same checkpoint over
-`/v1/completions`). Keep the candidate and reference on the same checkpoint and
-tokenizer:
+Run the reference and the candidate one after the other, never together: each
+holds a full copy of the checkpoint, and two parallel loads of a 32 GB model
+can exhaust the machine. The reference for KLD is the fp16-KV implementation
+(MLX `mlx_lm` serves the same checkpoint over `/v1/completions`). Keep the
+candidate and reference on the same checkpoint and tokenizer.
+
+1. Reference pass. Serve the reference, record what KLD needs (top-5 logprobs
+   per generated position, the prompt token count and a hash of the prompt) to
+   a file, then stop the server:
+
+```bash
+.venv/bin/mlx_lm.server --model "$TACHYON_QWEN4_DIR" --port 8000
+python3 harness/quality/runner.py --record-reference kld-ref.json \
+  --reference-url http://127.0.0.1:8000 --contexts 16384,32768,65536 \
+  --kld-samples 8 --seed 1234 --tokenizer "$TACHYON_QWEN4_DIR"
+# stop mlx_lm.server before the next step
+```
+
+2. Candidate pass. Serve the candidate alone and compare it with the file:
 
 ```bash
 MLX_MAX_MB_PER_BUFFER=2048 rust/target/release/tachyon-cli serve \
   --model "$TACHYON_QWEN4_DIR" --addr 127.0.0.1:9000 --backend mlx
-.venv/bin/mlx_lm.server --model "$TACHYON_QWEN4_DIR" --port 8000
-```
-
-Run the quality harness through the runner:
-
-```bash
 python3 harness/quality/run.py \
   --runner-cmd "python3 harness/quality/runner.py \
     --base-url http://127.0.0.1:9000 \
-    --reference-url http://127.0.0.1:8000 \
+    --reference-file kld-ref.json \
     --model-dir $TACHYON_QWEN4_DIR --backend mlx --limits-applied \
     --tokenizer $TACHYON_QWEN4_DIR --task-data bench/data" \
   --baseline quality-previous.json \
   --contexts 16384,32768,65536 --ruler-tasks smoke --ruler-n 20 \
-  --tasks gsm8k ceval --task-n 64 \
+  --tasks gsm8k ceval --task-n 64 --seed 1234 \
   --out quality.json
 ```
 
+Pass the same `--tokenizer` setting and `--seed` in both passes; the candidate
+pass refuses a reference keyed differently, recorded with another seed, built
+from a different prompt, or whose prompt token count differs from the one the
+candidate saw. `--kv-quant` must match the KV mode the served candidate runs
+with (`--served-kv-quant` on the runner, default `q8`); the runner cannot
+change it and refuses a different value.
+
 The runner hashes the checkpoint shards in `--model-dir`; pass
-`--model-sha256` when the launcher already holds the digest. It requires
+`--model-sha256` when the launcher already holds the digest. Nothing checks
+that the served model is that directory, so the report lists `env.model`,
+`env.model_sha256`, `env.limits_applied` and `config.kv_quant` under
+`env.self_attested`: they are the runner's word, not a measurement. It requires
 `--task-data DIR` with `gsm8k.jsonl` and `ceval.jsonl`; each line is
 `{"prompt": "...", "answer": "..."}`. GSM8K answers may end in
 `#### <number>`; C-Eval answers are `A`-`D`. Bring the dataset; the harness
@@ -117,32 +139,45 @@ use `--no-require-energy` and do not claim J/token.
 
 ## What the runner measures
 
-- **KLD** compares the candidate and reference top-k next-token distributions
-  at up to `--kld-samples` generated positions of one prompt per context.
-  Each position renormalizes the shared top-k support and returns
-  `KL(reference || candidate)`. A position whose generated tokens differ is
-  not comparable and stops the sample list. The served API exposes top-k
-  logprobs, not the full vocabulary; a full-vocab KLD needs an engine-side
-  logits dump, which is not part of this path.
+- **KLD** compares the candidate's top-k next-token distributions with the
+  reference file at up to `--kld-samples` generated positions of one prompt per
+  context. Each position renormalizes the top-5 support shared by both sides
+  and returns `KL(reference || candidate)`. This is an approximation of the
+  full-vocabulary KLD (the served API exposes top-k logprobs, not the full
+  vocabulary; a full-vocab KLD needs an engine-side logits dump, which is not
+  part of this path). A position with fewer than two shared tokens cannot be
+  scored; it is counted in `dropped`, not hidden, and the `KLD support` gate
+  bounds it. The first position where the greedy tokens differ is scored (both
+  sides saw the same prefix) and recorded as `diverged_at`; later positions are
+  not comparable and end the list. `n` counts consecutive positions of one
+  prompt, so they are correlated and `ci95` understates the uncertainty.
 - **RULER** builds deterministic NIAH-style prompts for the smoke and full
   task names (`niah_single_*`, `niah_multikey_*`, `niah_multivalue`,
   `niah_multiquery`, `vt`, `cwe`, `fwe`, `qa_*`) and scores exact answers.
-  Unknown names are refused instead of guessing a score. `--tokenizer DIR`
+  Each task name seeds its own prompt (a stable hash of the name), so the
+  `_1`/`_2`/`_3` variants are different examples. Unknown names are refused
+  instead of guessing a score. `--tokenizer DIR`
   builds the prompt from token ids near the requested length and lets KLD key
   both sides by token id; without it the prompt is approximate character
   length and a gate should not be claimed.
 - **tasks** run the selected JSONL rows with the requested number of shots,
-  temperature 0, and exact numeric or letter scoring.
+  temperature 0, and exact numeric or letter scoring. Generation stops at the
+  few-shot delimiter (`\nQuestion:`), and a GSM8K answer is the number after
+  the first `####`.
 - **soak** issues concurrent streaming completions and records TTFT, inter-token
   gaps, tokens, swap-outs and wired memory per bucket. `wall_watts` is null
   unless the endpoint reports it.
 
 ## Determinism
 
-`--seed` is in the report config and in every quality request; the runner
-derives per-stream sampling from `(seed, stream)`. Greedy (`temperature: 0`)
-output must produce one token hash per report, and the soak must produce one
-hash across all buckets. A differing hash is a failed gate, not a warning.
+`--seed` is in the report config and in every quality request. Determinism
+means the same request repeated gives the same token hash. For each context
+the harness asks the runner to repeat one canary request (the KLD prompt,
+greedy) `--determinism-repeats` times; the report keeps one hash group per
+canary under `determinism.groups` and the gate needs every group to hold a
+single hash. Hashes of different prompts, RULER trials or tasks are never
+compared with each other. The soak must produce one hash across all buckets
+(same prompt every time). A differing hash is a failed gate, not a warning.
 
 ## Opting in to a large model
 

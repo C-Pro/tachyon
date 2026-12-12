@@ -9,8 +9,12 @@ stderr.
 Quality messages:
 
 * ``kld`` compares the top-k next-token distributions of the candidate server
-  with a reference server at growing prefixes and returns the KL divergence
-  (reference || candidate) in nats/token. It needs ``--reference-url``.
+  with a reference recorded earlier and returns the KL divergence
+  (reference || candidate) in nats/token. It needs ``--reference-file``. The
+  reference is recorded by a separate pass (``--record-reference FILE`` with
+  ``--reference-url``) so only one 32 GB model is resident at a time.
+* ``determinism`` repeats one canary request and returns the token hash of
+  each repeat; the same request must give the same hash.
 * ``ruler`` builds deterministic NIAH-style retrieval prompts and scores exact
   answers.
 * ``task`` reads GSM8K/C-Eval JSONL from ``--task-data`` and scores answers.
@@ -23,10 +27,14 @@ No model path is hardcoded. The gate in the harness needs the checkpoint
 SHA-256, a real backend and a quiet host, so a fixture or a fake HTTP server
 cannot produce ``gate=true``.
 
-Example (the reference is the MLX implementation in ``.venv``):
+Example, reference pass first (the reference is the MLX implementation in
+``.venv``; stop its server before starting the candidate):
 
+    python3 harness/quality/runner.py --record-reference kld-ref.json \
+        --reference-url http://127.0.0.1:8000 --contexts 16384,32768 \
+        --kld-samples 8 --tokenizer "$TACHYON_QWEN4_DIR"
     python3 harness/quality/runner.py --base-url http://127.0.0.1:9000 \
-        --reference-url http://127.0.0.1:8000 --model-dir "$TACHYON_QWEN4_DIR" \
+        --reference-file kld-ref.json --model-dir "$TACHYON_QWEN4_DIR" \
         --backend mlx --tokenizer "$TACHYON_QWEN4_DIR"
 """
 
@@ -44,12 +52,17 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 TOP_K = 5
+REFERENCE_SCHEMA = "tachyon-kld-reference/1"
+# The few-shot prompts separate examples with this line; a model that keeps
+# going starts the next example here, so generation stops before it.
+FEWSHOT_STOP = ["\nQuestion:"]
 FILLER = (
     "The clerk recorded the shelf number and the time in the daily ledger.",
     "A routine inspection found the archive room dry and orderly.",
@@ -178,7 +191,7 @@ class Client:
         self.model = model
 
     def completion(self, prompt: str, max_tokens: int, seed: int,
-                   logprobs: bool) -> dict[str, Any]:
+                   logprobs: bool, stop: list[str] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
             "prompt": prompt,
@@ -187,6 +200,8 @@ class Client:
             "seed": seed,
             "stream": False,
         }
+        if stop:
+            payload["stop"] = list(stop)
         if logprobs:
             if self.dialect == "tachyon":
                 payload["logprobs"] = TOP_K
@@ -353,7 +368,10 @@ def _key(rng: random.Random) -> str:
 def build_ruler(task: str, target: int, seed: int, trial: int,
                 tokenizer) -> tuple[str, list[str]]:
     """Return (prompt, expected answer pieces) for one RULER-style example."""
-    rng = random.Random((seed * 1000003 + trial * 7919 + len(task)) & 0x7FFFFFFF)
+    # crc32, not len() or hash(): sibling tasks (niah_single_1/2/3) must not share
+    # a prompt, and the seed must not change between processes.
+    rng = random.Random((seed * 1000003 + trial * 7919
+                         + zlib.crc32(task.encode())) & 0x7FFFFFFF)
     key = _key(rng)
     value = _code(rng)
     if task.startswith("niah_single"):
@@ -425,10 +443,10 @@ def answer_matches(output: str, expected: list[str]) -> bool:
 
 
 def extract_number(text: str) -> str | None:
-    tail = text.rsplit("####", 1)[-1]
-    match = re.search(r"-?\d[\d,]*", tail)
-    if not match:
-        match = re.search(r"-?\d[\d,]*", text)
+    # The first "####" is the answer to the asked question; later ones belong
+    # to examples a model invents after it.
+    head, marker, tail = text.partition("####")
+    match = re.search(r"-?\d[\d,]*", tail if marker else text)
     return match.group(0).replace(",", "") if match else None
 
 
@@ -474,7 +492,8 @@ def score_task(name: str, rows: list[dict[str, Any]], shots: int, n: int,
     for index, row in enumerate(probes):
         prompt = prefix + f"Question: {row['prompt']}\nAnswer:"
         max_tokens = 256 if name == "gsm8k" else 8
-        reply = client.completion(prompt, max_tokens, seed + index, logprobs=False)
+        reply = client.completion(prompt, max_tokens, seed + index,
+                                  logprobs=False, stop=FEWSHOT_STOP)
         choices = reply.get("choices") or [{}]
         text = str(choices[0].get("text") or "")
         hashes.append(token_hash(text))
@@ -558,44 +577,154 @@ def percentile(values: list[float], p: float) -> float:
     return ordered[index]
 
 
+def _record_positions(response: dict[str, Any], tokenizer) -> list[dict[str, Any]]:
+    """Reference positions in a JSON-safe shape: token key and top-k pairs."""
+    out = []
+    for key, mapping in keyed_positions(positions(response), tokenizer):
+        out.append({"token": key, "top": [[k, v] for k, v in mapping.items()]})
+    return out
+
+
+def _prompt_sha(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode()).hexdigest()
+
+
+def record_reference(path: str, client: Client, contexts: list[int],
+                     samples: int, seed: int, tokenizer, log) -> None:
+    """Reference pass: write what KLD needs from the reference server to a file.
+
+    The candidate pass reads this file, so the two models never have to be
+    resident together.
+    """
+    record: dict[str, Any] = {
+        "schema": REFERENCE_SCHEMA,
+        "seed": seed,
+        "samples": samples,
+        "keyed_by": "token_id" if tokenizer is not None else "text",
+        "contexts": {},
+    }
+    for target in contexts:
+        prompt = build_context(target, seed, tokenizer)
+        reply = client.completion(prompt, samples, seed, logprobs=True)
+        record["contexts"][str(target)] = {
+            "prompt_sha256": _prompt_sha(prompt),
+            "prompt_tokens": int((reply.get("usage") or {}).get("prompt_tokens") or 0),
+            "positions": _record_positions(reply, tokenizer),
+        }
+        log(f"reference:{target}: {len(record['contexts'][str(target)]['positions'])} positions")
+    out = Path(path)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps(record))
+    os.replace(tmp, out)
+
+
+def load_reference(path: str) -> dict[str, Any]:
+    try:
+        record = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RunnerError(f"{path}: {exc}") from exc
+    if not isinstance(record, dict) or record.get("schema") != REFERENCE_SCHEMA:
+        raise RunnerError(f"{path}: not a {REFERENCE_SCHEMA} file")
+    return record
+
+
+def _reference_positions(entry: dict[str, Any]) -> list[tuple[Any, dict[Any, float]]]:
+    return [(item["token"], {k: float(v) for k, v in item["top"]})
+            for item in entry["positions"]]
+
+
 def handle_kld(message: dict[str, Any], client: Client,
-               reference: Client | None, tokenizer, log) -> dict[str, Any]:
+               reference: dict[str, Any] | None, tokenizer, log) -> dict[str, Any]:
     if reference is None:
-        raise RunnerError("kld needs --reference-url (the fp16-KV reference)")
+        raise RunnerError("kld needs --reference-file (record the reference "
+                          "first with --record-reference and --reference-url)")
     target = int(message["context_tokens"])
     samples = int(message.get("samples", 8))
     seed = int(message.get("seed", 0))
     stream = str(message.get("stream", f"kld:{target}"))
+    entry = (reference.get("contexts") or {}).get(str(target))
+    if entry is None:
+        raise RunnerError(f"{stream}: reference file has no context {target}")
+    if int(reference.get("seed", seed)) != seed:
+        raise RunnerError(f"{stream}: reference recorded with seed "
+                          f"{reference.get('seed')}, asked for {seed}")
+    keyed_by = "token_id" if tokenizer is not None else "text"
+    if reference.get("keyed_by") != keyed_by:
+        raise RunnerError(f"{stream}: reference is keyed by "
+                          f"{reference.get('keyed_by')}, this pass by {keyed_by}; "
+                          "use the same --tokenizer setting in both passes")
+    ref_positions = _reference_positions(entry)
+    if len(ref_positions) < samples:
+        raise RunnerError(f"{stream}: reference has {len(ref_positions)} "
+                          f"positions, {samples} asked for")
     prompt = build_context(target, seed, tokenizer)
+    if _prompt_sha(prompt) != entry["prompt_sha256"]:
+        raise RunnerError(f"{stream}: the prompt differs from the one the "
+                          "reference saw (tokenizer or seed changed)")
     cand = client.completion(prompt, samples, seed, logprobs=True)
-    ref = reference.completion(prompt, samples, seed, logprobs=True)
+    prompt_tokens = int((cand.get("usage") or {}).get("prompt_tokens") or 0)
+    ref_prompt_tokens = int(entry.get("prompt_tokens") or 0)
+    if prompt_tokens != ref_prompt_tokens:
+        raise RunnerError(f"{stream}: candidate saw {prompt_tokens} prompt "
+                          f"tokens, reference {ref_prompt_tokens}")
     # Byte-level and decoded token spellings differ between implementations;
     # a tokenizer makes both sides key on the same token id.
     cand_positions = keyed_positions(positions(cand), tokenizer)
-    ref_positions = keyed_positions(positions(ref), tokenizer)
     values: list[float] = []
+    dropped = 0
+    diverged_at: int | None = None
     for index, ((ref_token, ref_map), (cand_token, cand_map)) in enumerate(
-        zip(ref_positions, cand_positions)
+        zip(ref_positions[:samples], cand_positions)
     ):
-        if ref_token != cand_token:
-            log(f"{stream}: token mismatch at {index}; stop")
-            break
+        # Both servers saw the same prefix up to and including this position,
+        # so its distributions are comparable even when the sampled tokens
+        # differ: score it, then stop, because later prefixes differ.
         value = kld_top(ref_map, cand_map)
         if value is None:
-            log(f"{stream}: empty top-k support at {index}")
-            continue
-        values.append(value)
+            dropped += 1
+            log(f"{stream}: fewer than 2 shared top-k tokens at {index}")
+        else:
+            values.append(value)
+        if ref_token != cand_token:
+            diverged_at = index
+            log(f"{stream}: greedy tokens diverge at {index}; stop")
+            break
     if not values:
         raise RunnerError(f"{stream}: no comparable top-k distribution")
-    prompt_tokens = int((cand.get("usage") or {}).get("prompt_tokens") or 0)
     return {
         "type": "kld",
         "context_tokens": target,
         "prompt_tokens": prompt_tokens,
+        "requested": samples,
+        "dropped": dropped,
+        "diverged_at": diverged_at,
         "samples": [round(value, 9) for value in values],
         "token_hashes": [token_hash("".join(
             str(token) for token, _ in cand_positions))],
     }
+
+
+def handle_determinism(message: dict[str, Any], client: Client, tokenizer,
+                       log) -> dict[str, Any]:
+    """Repeat one request and return each repeat's token hash.
+
+    Greedy decoding of the same prompt must give the same hash every time;
+    hashes of different prompts say nothing about determinism.
+    """
+    target = int(message["context_tokens"])
+    repeats = int(message.get("repeats", 2))
+    seed = int(message.get("seed", 0))
+    if repeats < 2:
+        raise RunnerError("determinism needs at least 2 repeats")
+    prompt = build_context(target, seed, tokenizer)
+    hashes = []
+    for _ in range(repeats):
+        reply = client.completion(prompt, 16, seed, logprobs=False)
+        choices = reply.get("choices") or [{}]
+        hashes.append(token_hash(str(choices[0].get("text") or "")))
+    log(f"determinism:{target}: {len(set(hashes))} distinct in {repeats}")
+    return {"type": "determinism", "context_tokens": target,
+            "token_hashes": hashes}
 
 
 def handle_ruler(message: dict[str, Any], client: Client, tokenizer,
@@ -723,7 +852,25 @@ def run() -> int:
                         default=os.environ.get("TACHYON_QUALITY_URL",
                                                "http://127.0.0.1:9000"))
     parser.add_argument("--reference-url",
-                        default=os.environ.get("TACHYON_QUALITY_REFERENCE_URL"))
+                        default=os.environ.get("TACHYON_QUALITY_REFERENCE_URL"),
+                        help="reference server; only used by --record-reference")
+    parser.add_argument("--record-reference", metavar="FILE",
+                        help="reference pass: record top-k logprobs from "
+                             "--reference-url to FILE and exit")
+    parser.add_argument("--reference-file", metavar="FILE",
+                        help="candidate pass: reference recorded by "
+                             "--record-reference")
+    parser.add_argument("--contexts", default="16384,32768,65536",
+                        help="context lengths for --record-reference")
+    parser.add_argument("--kld-samples", type=int, default=8,
+                        help="positions for --record-reference")
+    parser.add_argument("--seed", type=int, default=1234,
+                        help="seed for --record-reference")
+    parser.add_argument("--served-kv-quant", choices=("q8", "q4", "none"),
+                        default="q8",
+                        help="KV quantization the served candidate runs with; "
+                             "the runner cannot change it, so a harness asking "
+                             "for another value is refused")
     parser.add_argument("--api-token",
                         default=os.environ.get("TACHYON_API_TOKEN"))
     parser.add_argument("--reference-token",
@@ -746,6 +893,21 @@ def run() -> int:
     args = parser.parse_args()
 
     tokenizer = load_tokenizer(args.tokenizer)
+    if args.record_reference:
+        if not args.reference_url:
+            log("runner: --record-reference needs --reference-url")
+            return 2
+        try:
+            contexts = [int(part) for part in args.contexts.split(",") if part.strip()]
+            ref_client = Client(args.reference_url, args.reference_token,
+                                args.reference_dialect, args.timeout_s,
+                                args.reference_model_id)
+            record_reference(args.record_reference, ref_client, contexts,
+                             args.kld_samples, args.seed, tokenizer, log)
+        except (RunnerError, ValueError) as exc:
+            log(f"runner: {exc}")
+            return 2
+        return 0
     try:
         models = _get(f"{args.base_url.rstrip('/')}/v1/models", args.api_token,
                       min(args.timeout_s, 30.0))
@@ -760,10 +922,11 @@ def run() -> int:
             model_id = first.get("id")
     client = Client(args.base_url, args.api_token, args.candidate_dialect,
                     args.timeout_s, model_id)
-    reference = (Client(args.reference_url, args.reference_token,
-                        args.reference_dialect, args.timeout_s,
-                        args.reference_model_id)
-                 if args.reference_url else None)
+    try:
+        reference = load_reference(args.reference_file) if args.reference_file else None
+    except RunnerError as exc:
+        log(f"runner: {exc}")
+        return 2
     limits_applied = bool(args.limits_applied
                           or os.environ.get("TACHYON_QUALITY_LIMITS_APPLIED") == "1")
     sha = args.model_sha256 or model_sha256(args.model_dir)
@@ -781,6 +944,13 @@ def run() -> int:
         message_id = message.get("id")
         try:
             if kind == "hello":
+                asked = (message.get("config") or {}).get("kv_quant")
+                if asked is not None and asked != args.served_kv_quant:
+                    # The runner talks to a server it did not start; it cannot
+                    # apply a KV mode, so refuse rather than label another one.
+                    raise RunnerError(
+                        f"harness asked for kv_quant={asked}, the served "
+                        f"candidate is declared {args.served_kv_quant}")
                 emit({
                     "type": "ready",
                     "id": message_id,
@@ -790,9 +960,13 @@ def run() -> int:
                     "model_sha256": sha,
                     "mlx_version": args.mlx_version or mlx_version(),
                     "limits_applied": limits_applied,
+                    "kv_quant": args.served_kv_quant,
                 })
             elif kind == "kld":
                 reply = handle_kld(message, client, reference, tokenizer, log)
+                emit({**reply, "id": message_id})
+            elif kind == "determinism":
+                reply = handle_determinism(message, client, tokenizer, log)
                 emit({**reply, "id": message_id})
             elif kind == "ruler":
                 reply = handle_ruler(message, client, tokenizer, log)

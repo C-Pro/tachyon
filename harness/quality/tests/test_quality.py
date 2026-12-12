@@ -100,6 +100,13 @@ def schema_errors(instance, schema, root=None, path="$"):
     return errors
 
 
+def _fixture_baseline(directory):
+    """A --baseline file holding the dry-run fixture's baseline block."""
+    path = Path(directory) / "baseline.json"
+    path.write_text(json.dumps(json.loads(DEFAULT_FIXTURE.read_text())["baseline"]))
+    return str(path)
+
+
 def _cli(*args, env=None, timeout=120):
     child_env = os.environ.copy()
     child_env.pop("TACHYON_RUN_QWEN4", None)
@@ -142,7 +149,9 @@ class QualityDryRun(unittest.TestCase):
             self.assertTrue(payload["assertions_ok"])
 
     def test_runner_protocol_with_fake_child(self):
-        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        "--baseline", _fixture_baseline(tmp))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(proc.stdout)
         self.assertEqual(quality.validate_report(report), [])
@@ -153,21 +162,58 @@ class QualityDryRun(unittest.TestCase):
         self.assertEqual(report["env"]["model"], "/tmp/fake")
         # A fixture backend cannot produce a real-model gate.
         self.assertFalse(report["gate"])
+        self.assertEqual(report["env"]["self_attested"][:2],
+                         ["env.model", "env.model_sha256"])
+        # The fake child hashes each prompt differently, as a real model does;
+        # only repeats of one request are compared, so this stays stable.
+        det = report["determinism"]
+        self.assertTrue(det["stable"])
+        self.assertEqual(sorted(det["groups"]),
+                         ["canary:16384", "canary:32768", "canary:65536"])
+        self.assertTrue(all(len(set(g)) == 1 and len(g) == 2
+                            for g in det["groups"].values()))
+        self.assertGreater(len(set(det["token_hashes"])), 1)
+        self.assertEqual([row["prompt_tokens"] for row in report["kld"]["contexts"]],
+                         [16384, 32768, 65536])
+
+    def test_runner_without_baseline_is_not_ok(self):
+        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        by_name = {item["name"]: item for item in report["assertions"]}
+        self.assertFalse(by_name["baselines_present"]["ok"])
+        self.assertFalse(by_name["ruler_no_regression"]["ok"])
+        self.assertFalse(by_name["task_no_regression"]["ok"])
+        self.assertFalse(report["gate"])
+
+    def test_runner_repeat_mismatch_fails_determinism(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        "--baseline", _fixture_baseline(tmp),
+                        env={"FAKE_RUNNER_NONDET": "1"})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        by_name = {item["name"]: item for item in report["assertions"]}
+        self.assertFalse(by_name["token_hash_stable"]["ok"])
+        self.assertEqual(len(report["determinism"]["mismatched"]), 3)
 
     def test_runner_messages_carry_seed_and_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "messages.jsonl"
             proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
+                        "--baseline", _fixture_baseline(tmp),
                         env={"FAKE_RUNNER_LOG": str(log)})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in log.read_text().splitlines()]
             requests = [m for m in messages if m.get("type") in
                         ("kld", "ruler", "task")]
-            self.assertEqual(len(requests), 8)
+            requests = [m for m in messages if m.get("type") in
+                        ("kld", "ruler", "task", "determinism")]
+            self.assertEqual(len(requests), 11)
             for message in requests:
                 self.assertEqual(message["seed"], 1234)
                 self.assertTrue(message["stream"].split(":")[0] in
-                                ("kld", "ruler", "task"))
+                                ("kld", "ruler", "task", "determinism"))
 
     def test_markdown_is_marked_simulated(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,6 +287,72 @@ class QualityScoring(unittest.TestCase):
         self.assertFalse(by_name["task_no_regression"]["ok"])
         self.assertFalse(report["tasks"]["gsm8k"]["ok"])
         self.assertGreater(report["tasks"]["gsm8k"]["drop_points"], 2.0)
+
+    def test_missing_baseline_never_passes(self):
+        row = quality.score_ruler_context(
+            16384, {"vt": 1.0}, {}, ["vt"], 2.0)
+        self.assertFalse(row["ok"])
+        self.assertIsNone(row["drop_points"])
+        task = quality.score_task("gsm8k", {"n": 4, "correct": 4}, None, 2.0)
+        self.assertFalse(task["ok"])
+
+    def test_gate_needs_every_baseline(self):
+        args = quality.parse_args(["--runner-cmd", "x"])
+        limits = quality.memory_limits(args)
+        info = {"backend": "mlx", "model": "m", "model_sha256": "a" * 64,
+                "mlx_version": "0", "runner_cmd": "x", "limits_applied": True}
+        ctx = args.contexts
+        data = {
+            "kld": {str(c): {"samples": [0.001], "requested": 1, "dropped": 0,
+                             "diverged_at": None, "prompt_tokens": c}
+                    for c in ctx},
+            "ruler": {str(c): {"n": 1, "scores": {t: 1.0 for t in args.ruler_tasks}}
+                      for c in ctx},
+            "tasks": {t: {"n": 4, "correct": 4, "score": 1.0} for t in args.tasks},
+            "determinism_groups": {"canary": [5, 5]},
+        }
+        full = {"ruler": {str(c): {t: 1.0 for t in args.ruler_tasks} for c in ctx},
+                "tasks": {t: {"score": 1.0} for t in args.tasks}}
+        real_swap = quality.swap_state
+        quality.swap_state = lambda: (0, 0)
+        try:
+            with_base = quality.build_report(args, "runner", False, data, full,
+                                             info, limits, ctx, args.ruler_tasks)
+            without = quality.build_report(args, "runner", False, data,
+                                           {"ruler": {}, "tasks": {}}, info,
+                                           limits, ctx, args.ruler_tasks)
+        finally:
+            quality.swap_state = real_swap
+        self.assertTrue(with_base["gate"], with_base["assertions"])
+        self.assertTrue(with_base["ok"])
+        self.assertFalse(without["gate"])
+        self.assertFalse(without["ok"])
+
+    def test_kld_prompt_length_and_support_are_checked(self):
+        args = quality.parse_args(["--runner-cmd", "x", "--contexts", "1000"])
+        limits = quality.memory_limits(args)
+        info = {"backend": "mlx", "model_sha256": "a" * 64, "limits_applied": True}
+        base = {"ruler": {"1000": {t: 1.0 for t in args.ruler_tasks}},
+                "tasks": {t: {"score": 1.0} for t in args.tasks}}
+
+        def build(prompt_tokens, dropped):
+            data = {
+                "kld": {"1000": {"samples": [0.0001] * 3, "requested": 4,
+                                 "dropped": dropped, "diverged_at": None,
+                                 "prompt_tokens": prompt_tokens}},
+                "ruler": {"1000": {"n": 1, "scores": {t: 1.0 for t in args.ruler_tasks}}},
+                "tasks": {t: {"n": 4, "correct": 4, "score": 1.0} for t in args.tasks},
+                "determinism_groups": {"canary": [5, 5]},
+            }
+            report = quality.build_report(args, "runner", False, data, base, info,
+                                          limits, (1000,), args.ruler_tasks)
+            return {a["name"]: a["ok"] for a in report["assertions"]}
+
+        self.assertTrue(build(1000, 0)["kld_prompt_tokens"])
+        self.assertFalse(build(700, 0)["kld_prompt_tokens"])
+        self.assertFalse(build(None, 0)["kld_prompt_tokens"])
+        self.assertTrue(build(1000, 1)["kld_support"])
+        self.assertFalse(build(1000, 3)["kld_support"])
 
     def test_threshold_boundary(self):
         at = quality.score_kld(65536, [0.02, 0.02], 0.02)
@@ -316,8 +428,10 @@ class QualitySafety(unittest.TestCase):
         refused = _cli("--runner-cmd", cmd)
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--allow-large-model", refused.stderr)
-        opted = _cli("--runner-cmd", cmd, "--allow-large-model",
-                     env={"TACHYON_RUN_QWEN4": "1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+                         "--baseline", _fixture_baseline(tmp),
+                         env={"TACHYON_RUN_QWEN4": "1"})
         self.assertEqual(opted.returncode, 0, opted.stderr)
         report = json.loads(opted.stdout)
         self.assertFalse(report["gate"])
