@@ -355,6 +355,70 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     message(name, name_cap, r.properties.deviceName);
     return true;
 }
+bool begin_commands(Runtime *r, char *error, size_t cap) {
+    if (vkResetCommandBuffer(r->command, 0) != VK_SUCCESS) {
+        message(error, cap, "Vulkan command reset failed");
+        return false;
+    }
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(r->command, &begin) != VK_SUCCESS) {
+        message(error, cap, "Vulkan command begin failed");
+        return false;
+    }
+    return true;
+}
+
+void record(Runtime *r, VkDescriptorSet set, Buffer &w, Buffer &x, Buffer &y, uint32_t ty,
+            const Params &constants, uint32_t groups, uint32_t batch) {
+    Buffer *buffers[] = {&w, &x, &y};
+    VkDescriptorBufferInfo infos[3]{};
+    VkWriteDescriptorSet writes[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        infos[i].buffer = buffers[i]->buffer;
+        infos[i].range = buffers[i]->size;
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(r->device, 3, writes, 0, nullptr);
+    vkCmdBindPipeline(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipelines[ty]);
+    vkCmdBindDescriptorSets(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline_layout, 0, 1,
+                            &set, 0, nullptr);
+    vkCmdPushConstants(r->command, r->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                       &constants);
+    vkCmdDispatch(r->command, groups, batch, 1);
+}
+
+bool submit_commands(Runtime *r, char *error, size_t cap) {
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(r->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &barrier, 0, nullptr, 0, nullptr);
+    if (vkEndCommandBuffer(r->command) != VK_SUCCESS ||
+        vkResetFences(r->device, 1, &r->fence) != VK_SUCCESS) {
+        message(error, cap, "Vulkan command preparation failed");
+        return false;
+    }
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &r->command;
+    if (vkQueueSubmit(r->queue, 1, &submit, r->fence) != VK_SUCCESS ||
+        vkWaitForFences(r->device, 1, &r->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        r->poisoned = true;
+        message(error, cap, "Vulkan dispatch failed");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" void *tv_create(const unsigned char *spirv, size_t len, const unsigned char *shuffle, size_t shuffle_len,
@@ -485,57 +549,11 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         const size_t input_bytes = sizes[1] / count;
         for (uint32_t i = 0; i < count; ++i)
             std::memcpy(static_cast<char *>(r->buffers[1].mapped) + i * input_bytes, jobs[i].x, input_bytes);
-        VkDescriptorBufferInfo infos[3]{};
-        VkWriteDescriptorSet writes[3]{};
-        for (uint32_t i = 0; i < 3; ++i) {
-            infos[i].buffer = i == 0 ? weight_buffer->buffer : r->buffers[i].buffer;
-            infos[i].range = i == 0 ? weight_buffer->size : sizes[i];
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = r->descriptor;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &infos[i];
-        }
-        vkUpdateDescriptorSets(r->device, 3, writes, 0, nullptr);
-        if (vkResetCommandBuffer(r->command, 0) != VK_SUCCESS) {
-            message(error, cap, "Vulkan command reset failed");
+        if (!begin_commands(r, error, cap))
             return 1;
-        }
-        VkCommandBufferBeginInfo begin{};
-        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(r->command, &begin) != VK_SUCCESS) {
-            message(error, cap, "Vulkan command begin failed");
+        record(r, r->descriptor, *weight_buffer, r->buffers[1], r->buffers[2], ty, constants, rows, batch);
+        if (!submit_commands(r, error, cap))
             return 1;
-        }
-        vkCmdBindPipeline(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipelines[ty]);
-        vkCmdBindDescriptorSets(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline_layout, 0, 1,
-                                &r->descriptor, 0, nullptr);
-        vkCmdPushConstants(r->command, r->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
-                           &constants);
-        vkCmdDispatch(r->command, rows, batch, 1);
-        VkMemoryBarrier barrier{};
-        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(r->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-                             1, &barrier, 0, nullptr, 0, nullptr);
-        if (vkEndCommandBuffer(r->command) != VK_SUCCESS ||
-            vkResetFences(r->device, 1, &r->fence) != VK_SUCCESS) {
-            message(error, cap, "Vulkan command preparation failed");
-            return 1;
-        }
-        VkSubmitInfo submit{};
-        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &r->command;
-        if (vkQueueSubmit(r->queue, 1, &submit, r->fence) != VK_SUCCESS ||
-            vkWaitForFences(r->device, 1, &r->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-            r->poisoned = true;
-            message(error, cap, "Vulkan dispatch failed");
-            return 1;
-        }
         const size_t output_bytes = sizes[2] / count;
         for (uint32_t i = 0; i < count; ++i)
             std::memcpy(jobs[i].y, static_cast<char *>(r->buffers[2].mapped) + i * output_bytes,
