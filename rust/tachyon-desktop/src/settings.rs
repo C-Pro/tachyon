@@ -1815,6 +1815,10 @@ mod tests {
                 "its vectors feed interventions, which the portable graph refuses",
             ),
             (
+                "TACHYON_MAX_CONTEXT",
+                "the crash bundle allow-list names it; portable serve never reads it",
+            ),
+            (
                 "--ablation",
                 "parsed, then refused unless the backend is mlx",
             ),
