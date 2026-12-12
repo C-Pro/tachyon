@@ -178,11 +178,25 @@ adb shell chmod 644 /sdcard/Android/data/me.getjump.tachyon/files/Download/Qwen3
 
 The file `adb` writes belongs to the shell user, so without `chmod` the app cannot read it. Checking and moving the file takes about 12 s on a recent phone.
 
+### Set up this phone
+
+The app's first start, and the first start on the phone's own model, open a checklist of what the app needs on the phone; the menu opens it again (**Set up this phone**). Each item says why and has one button that goes straight to the switch:
+
+| Item | Button |
+|---|---|
+| A model on this phone | the Models tab |
+| Notifications (an answer running in the background) | Android's question; once refused, the app's notification settings |
+| Run in the background (so the phone does not stop the app and Tachy) | Android's "ignore battery optimization?" question (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) |
+| Tachy over other apps | Tachy's own Accessibility page (`ACCESSIBILITY_DETAILS_SETTINGS`), else the list of services; on Android 13 and newer a link to App info for restricted settings |
+| Location (optional) | Android's question; once refused, App info |
+
+The list reads the state again whenever the app comes back to the front. The page asks the Android side through the command `phone_setup` (`state`, `ask`, `open`; `DevicePlugin.kt`).
+
 ### Tachy
 
 Tachy is the phone agent in a bubble over the other apps: a small round creature that blinks, looks about while it works and stares when it has a question. Tap it for a panel at the top of the screen with the last message, the answer, what it does now and a box to type in; drag it to either edge; **New** starts over, **Hide** puts it away until the Agent tab's **Show**. It can see the screen and use it, so "turn on Wi-Fi", "find the last photo in Telegram" or "what does this page say" work in any app.
 
-It is an accessibility service of the app (`TachyService.kt`), which one switch gives a window over every app, the text of the screen and taps: Settings, Accessibility, Tachy (the Agent tab's Tachy card opens that page). Android 13 and newer may grey the switch out for an app that was not installed from a store; then App info, the menu, **Allow restricted settings**, and the switch works.
+It is an accessibility service of the app (`TachyService.kt`), which one switch gives a window over every app, the text of the screen and taps: Settings, Accessibility, Tachy (**Set up this phone** opens Tachy's own switch). Android 13 and newer may grey the switch out for an app that was not installed from a store; then App info, the menu, **Allow restricted settings**, and the switch works.
 
 The model reads text, so the screen reaches it as text: the open app's name, then its buttons, fields, switches, lists and texts, each with a number (`[12] Button "Send"`, `[3] Field "" (hint: Search, in focus)`, `[7] Switch "Wi-Fi" (on)`). A row of a list that has no text of its own is named after the texts in it. Up to 150 elements and about 5,500 characters; passwords read as `(password)`. Its tools, on top of `calculate`, `run_js`, `fetch_url`, the phone's location, battery and speech:
 

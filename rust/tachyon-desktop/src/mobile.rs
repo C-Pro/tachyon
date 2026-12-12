@@ -418,7 +418,8 @@ pub fn run() {
             crate::local::phone_hub_files,
             crate::local::phone_local_chat,
             crate::phone_agent::phone_local_agent,
-            crate::pet::phone_pet
+            crate::pet::phone_pet,
+            crate::device::phone_setup
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

@@ -2,18 +2,22 @@ package me.getjump.tachyon
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.location.Location
 import android.location.LocationManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import androidx.core.app.NotificationManagerCompat
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.Permission
@@ -30,7 +34,8 @@ import java.util.concurrent.Executors
     Permission(
       strings = [Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION],
       alias = "location"
-    )
+    ),
+    Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")
   ]
 )
 class DevicePlugin(private val activity: Activity) : Plugin(activity) {
@@ -153,8 +158,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun petSettings(invoke: Invoke) {
-    activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-    invoke.resolve()
+    if (openFirst(settingsFor("tachy"))) invoke.resolve() else invoke.reject("The phone has no Accessibility settings page.")
   }
 
   @Command
@@ -188,6 +192,90 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.reject(e.message ?: "That did not work.")
       }
     }
+  }
+
+  // The setup page (`ui/mobile.js`): what the app may do on the phone, and the way to each switch.
+
+  private fun setupView(): JSObject {
+    val ctx = activity.applicationContext
+    val o = JSObject()
+    o.put("sdk", Build.VERSION.SDK_INT)
+    o.put("notifications", NotificationManagerCompat.from(ctx).areNotificationsEnabled())
+    o.put("location", getPermissionState("location") == PermissionState.GRANTED)
+    val me = ComponentName(ctx, TachyService::class.java)
+    val enabled = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+    o.put("tachy", enabled.split(':').any { ComponentName.unflattenFromString(it) == me })
+    o.put("tachyRunning", TachyService.instance != null)
+    val power = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+    o.put("background", power.isIgnoringBatteryOptimizations(ctx.packageName))
+    return o
+  }
+
+  @Command
+  fun setupState(invoke: Invoke) = invoke.resolve(setupView())
+
+  /** Android's own question for a permission; the answer is the new state. */
+  @Command
+  fun setupAsk(invoke: Invoke) {
+    val alias = invoke.getArgs().text("what")
+    if (alias != "notifications" && alias != "location") return invoke.reject("No permission called $alias.")
+    // Before Android 13 notifications need no permission, only the app's switch.
+    if (alias == "notifications" && Build.VERSION.SDK_INT < 33) {
+      openFirst(settingsFor("notifications"))
+      return invoke.resolve(setupView())
+    }
+    if (getPermissionState(alias) == PermissionState.GRANTED) return invoke.resolve(setupView())
+    requestPermissionForAlias(alias, invoke, "setupAsked")
+  }
+
+  @PermissionCallback
+  private fun setupAsked(invoke: Invoke) = invoke.resolve(setupView())
+
+  /** Opens the settings page with the switch, or the nearest one this phone has. */
+  @Command
+  fun setupOpen(invoke: Invoke) {
+    val what = invoke.getArgs().text("what")
+    val pages = settingsFor(what)
+    if (pages.isEmpty()) return invoke.reject("No settings page for $what.")
+    if (openFirst(pages)) invoke.resolve() else invoke.reject("The phone has no such settings page.")
+  }
+
+  private fun settingsFor(what: String): List<Intent> {
+    val pkg = activity.packageName
+    val app = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+    return when (what) {
+      // Tachy's own switch; the list of services where that page is missing.
+      "tachy" -> listOf(
+        Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+          .putExtra(Intent.EXTRA_COMPONENT_NAME, ComponentName(activity, TachyService::class.java).flattenToString()),
+        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+      )
+      "notifications" -> if (Build.VERSION.SDK_INT >= 26) {
+        listOf(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg), app)
+      } else {
+        listOf(app)
+      }
+      // Android's own "let it run in the background?" question.
+      "background" -> listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$pkg")),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        app
+      )
+      "app", "location" -> listOf(app)
+      else -> emptyList()
+    }
+  }
+
+  private fun openFirst(pages: List<Intent>): Boolean {
+    for (page in pages) {
+      try {
+        activity.startActivity(page)
+        return true
+      } catch (e: Exception) {
+        // Not on this phone, or not for this app: the next one.
+      }
+    }
+    return false
   }
 
   private fun say(t: TextToSpeech, text: String, invoke: Invoke) {

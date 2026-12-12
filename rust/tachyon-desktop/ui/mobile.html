@@ -109,6 +109,15 @@
       </form>
     </section>
 
+    <section id="view-setup" class="view" hidden>
+      <div class="card stack">
+        <div class="row"><h2>Set up this phone</h2><span class="spacer"></span><button type="button" class="link" id="setup-done">Done</button></div>
+        <p class="muted small">What the app and Tachy need on this phone. Each button goes straight to Android's question or to the settings page with the switch; come back here and the list updates.</p>
+        <div class="setup-count faint small" id="setup-count"></div>
+        <div class="setup-list" id="setup-list"></div>
+      </div>
+    </section>
+
     <section id="view-models" class="view" hidden>
       <div class="card stack">
         <div class="row"><h2>This phone</h2><span class="spacer"></span><button type="button" class="link" id="models-back" hidden>Back</button></div>
@@ -197,6 +206,7 @@
       </div>
       <h2 id="menu-server-title">Server</h2>
       <div class="muted small" id="menu-server"></div>
+      <button type="button" class="btn" id="menu-setup" hidden>Set up this phone</button>
       <button type="button" class="btn" id="switch" hidden>Run on this phone</button>
       <button type="button" class="btn danger" id="forget">Disconnect</button>
       <button class="btn" value="close">Close</button>

@@ -201,7 +201,7 @@
 
   /* ---- shell ---- */
 
-  const views = { connect: $("#view-connect"), chat: $("#view-chat"), agent: $("#view-agent"), models: $("#view-models"), status: $("#view-status") };
+  const views = { connect: $("#view-connect"), chat: $("#view-chat"), agent: $("#view-agent"), models: $("#view-models"), status: $("#view-status"), setup: $("#view-setup") };
   let toastTimer = 0;
   function toast(text) {
     const t = $("#toast");
@@ -237,6 +237,7 @@
     if (view === "chat") { scrollEnd(true); }
     if (view === "models") { paintModels(); localRefresh(); }
     if (view === "agent") { agentShow(); tachyState(); }
+    if (view === "setup") setupRefresh();
     schedule(0);
   }
 
@@ -559,8 +560,9 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     schedule(0);
-    // Back from the Accessibility settings: Tachy may be on now.
+    // Back from the phone's settings: a switch may be on now.
     if (S.view === "agent") tachyState();
+    if (S.view === "setup") setupRefresh();
   });
 
   /* ---- menu ---- */
@@ -574,6 +576,7 @@
     $("#keep").checked = S.prefs.keep;
     const isLocal = S.mode === "local";
     $("#menu-chat").hidden = isLocal && !!api.agent;
+    $("#menu-setup").hidden = !isLocal;
     $("#menu-server-title").textContent = isLocal ? "This phone" : "Server";
     $("#menu-server").textContent = isLocal
       ? localWhere()
@@ -745,7 +748,7 @@
           <div class="tachy-text"><b>Tachy</b><p class="muted small">${A.tachy
             ? "Floats over your apps: tap it and ask, or have it do something on the phone. It sees the screen and taps and types, asking first."
             : "A bubble over your apps that sees the screen and taps, types and scrolls for you. Turn on Tachy in the phone's Accessibility settings."}</p></div>
-          <button type="button" class="pill" data-tachy="${A.tachy ? "show" : "settings"}">${A.tachy ? "Show" : "Turn on"}</button>
+          <button type="button" class="pill" data-tachy="${A.tachy ? "show" : "setup"}">${A.tachy ? "Show" : "Turn on"}</button>
         </div>`}
       </div>`;
     }
@@ -897,7 +900,8 @@
     const b = e.target.closest("[data-say]");
     if (b) agentSend(b.dataset.say);
     const t = e.target.closest("[data-tachy]");
-    if (t) core.invoke("phone_pet", { action: t.dataset.tachy }).catch((err) => toast(errText(err)));
+    if (t && t.dataset.tachy === "setup") show("setup");
+    else if (t) core.invoke("phone_pet", { action: t.dataset.tachy }).catch((err) => toast(errText(err)));
   });
   /* Tachy, the bubble over other apps, is an accessibility service of the
      Android app; the card says whether it is on. Elsewhere there is no card. */
@@ -978,6 +982,7 @@
   function paintLocal() {
     paintLocalCard();
     if (S.view === "models") paintModels();
+    if (S.view === "setup") paintSetup();
   }
 
   function paintLocalCard() {
@@ -1012,6 +1017,88 @@
     if (err) localError(err);
   });
   $("#local-models").addEventListener("click", () => show("models"));
+
+  /* Setup: what the app may do on this phone, each with the way to its
+     switch. The state comes from the Android app; elsewhere there is none. */
+  const SU = { state: null, asked: {} };
+  const CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+
+  async function setupRefresh() {
+    try { SU.state = await core.invoke("phone_setup", { action: "state" }); } catch { SU.state = null; }
+    paintSetup();
+  }
+
+  function setupItems() {
+    const st = SU.state || {};
+    const m = L.state || {};
+    const asked = (k) => SU.asked[k] ? "Open settings" : "Allow";
+    return [
+      { id: "model", title: "A model on this phone", ok: !!m.ready,
+        text: m.ready ? `${m.model} is downloaded.` : "The agent, chats and Tachy answer with a model on the phone: download one first.",
+        act: "Models", go: () => show("models") },
+      { id: "notifications", title: "Notifications", ok: !!st.notifications,
+        text: "An answer's progress while the app is in the background; the notification also keeps the answer running there.",
+        act: asked("notifications"), go: () => setupAsk("notifications") },
+      { id: "background", title: "Run in the background", ok: !!st.background,
+        text: "Otherwise the phone may stop the app soon after you leave it, and Tachy goes quiet. Android asks whether the app may ignore battery optimization.",
+        act: "Allow", go: () => setupOpen("background") },
+      { id: "tachy", title: "Tachy over other apps", ok: !!st.tachy,
+        text: st.tachy
+          ? (st.tachyRunning ? "On: Tachy floats over your apps." : "On; Tachy appears in a moment.")
+          : "An Accessibility switch gives Tachy its bubble over other apps, the text of the screen and taps. The button opens Tachy's switch.",
+        act: "Open Tachy's switch", go: () => setupOpen("tachy"),
+        help: !st.tachy && st.sdk >= 33
+          ? "Switch greyed out, or Android says the setting is unavailable? Try the switch once, then in App info open the menu at the top right, tap Allow restricted settings, and come back to the switch."
+          : "",
+        helpAct: "App info", helpGo: () => setupOpen("app") },
+      { id: "location", title: "Location", optional: true, ok: !!st.location,
+        text: "For \"where am I\" and answers about places nearby. Android would also ask the first time the agent needs it.",
+        act: asked("location"), go: () => setupAsk("location") },
+    ];
+  }
+
+  function paintSetup() {
+    if (S.view !== "setup") return;
+    const items = setupItems();
+    const android = !!SU.state;
+    const need = items.filter((i) => !i.optional);
+    $("#setup-count").textContent = android
+      ? `${need.filter((i) => i.ok).length} of ${need.length} ready${items.some((i) => i.optional && !i.ok) ? ", location is up to you" : ""}`
+      : "Setup works in the Android app.";
+    $("#setup-list").innerHTML = items.map((i) => `<div class="setup-item${i.ok ? " ok" : ""}">
+        <span class="setup-mark">${i.ok ? CHECK : ""}</span>
+        <div class="setup-body">
+          <b>${esc(i.title)}${i.optional ? ' <span class="faint small">optional</span>' : ""}</b>
+          <p class="muted small">${esc(i.text)}</p>
+          ${i.ok || (!android && i.id !== "model") ? "" : `<button type="button" class="btn${i.optional ? "" : " primary"}" data-setup="${i.id}">${esc(i.act)}</button>`}
+          ${i.help ? `<p class="faint small">${esc(i.help)} <button type="button" class="link" data-setup-help="${i.id}">${esc(i.helpAct)}</button></p>` : ""}
+        </div>
+      </div>`).join("");
+  }
+
+  async function setupAsk(what) {
+    if (SU.asked[what]) { setupOpen(what); return; }
+    SU.asked[what] = true;
+    try { SU.state = await core.invoke("phone_setup", { action: "ask", what }); } catch (err) { toast(errText(err)); }
+    paintSetup();
+  }
+
+  function setupOpen(what) {
+    core.invoke("phone_setup", { action: "open", what }).catch((err) => toast(errText(err)));
+  }
+
+  $("#setup-list").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-setup], [data-setup-help]");
+    if (!b) return;
+    const item = setupItems().find((i) => i.id === (b.dataset.setup || b.dataset.setupHelp));
+    if (item) (b.dataset.setup ? item.go : item.helpGo)();
+  });
+  $("#setup-done").addEventListener("click", () => {
+    S.prefs.setupSeen = true;
+    savePrefs();
+    show(S.mode === "local" && api.agent ? "agent" : S.link ? "chat" : "connect");
+  });
+  $("#menu-setup").addEventListener("click", () => { $("#menu").close(); show("setup"); });
   $("#models-back").addEventListener("click", () => show("connect"));
   $("#local-backend").addEventListener("change", async () => {
     try { await core.invoke("phone_local_backend", { backend: $("#local-backend").value }); } catch (e) { modelsError(errText(e)); }
@@ -1286,7 +1373,9 @@
 
   function enter() {
     renderLog();
-    show(api.agent && (S.mode === "local" || S.prefs.view === "agent") ? "agent" : "chat");
+    // The first start on the phone's model goes through setup once.
+    if (S.mode === "local" && !S.prefs.setupSeen) show("setup");
+    else show(api.agent && (S.mode === "local" || S.prefs.view === "agent") ? "agent" : "chat");
     setHealth("checking");
     schedule(0);
   }
@@ -1322,7 +1411,12 @@
       if (st && st.ready && !st.problem) { enterLocal(); return; }
     }
     try { S.link = await api.link(); } catch { S.link = null; }
-    if (!S.link) { openConnect(); return; }
+    if (!S.link) {
+      openConnect();
+      // The app's first start: setup before anything else.
+      if (native && !S.prefs.setupSeen) show("setup");
+      return;
+    }
     if (!native) {
       try { await api.connect({ token: store.get(TOKEN) }); } catch (e) {
         if (/refused/.test(errText(e))) { await api.forget(); S.link = null; openConnect(errText(e)); return; }

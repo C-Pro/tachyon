@@ -38,3 +38,19 @@ pub fn call(command: &str, args: Value) -> Result<Value, String> {
         Err("Only the Android app can do that.".into())
     }
 }
+
+/// The setup page: `state` of what the app may do, `ask` for a permission
+/// (Android's own question), `open` the settings page with a switch.
+#[tauri::command]
+pub async fn phone_setup(action: String, what: Option<String>) -> Result<Value, String> {
+    let cmd = match action.as_str() {
+        "state" => "setupState",
+        "ask" => "setupAsk",
+        "open" => "setupOpen",
+        _ => return Err(format!("Setup has no {action}.")),
+    };
+    let args = serde_json::json!({ "what": what.unwrap_or_default() });
+    tokio::task::spawn_blocking(move || call(cmd, args))
+        .await
+        .map_err(|e| e.to_string())?
+}

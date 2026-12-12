@@ -174,6 +174,16 @@ body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
 .agent-hello { font: 600 22px/28px var(--font-sans); }
 .agent-suggest { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .agent-suggest .pill { max-width: 100%; color: var(--ink); font-weight: 500; }
+.setup-list { display: grid; gap: var(--space-2); }
+.setup-item { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
+.setup-mark { flex: none; display: grid; place-items: center; width: 22px; height: 22px; margin-top: 1px; border: 2px solid var(--border); border-radius: 50%; }
+.setup-item.ok .setup-mark { border-color: var(--signal-ok); background: var(--signal-ok); color: var(--bg); }
+.setup-mark svg { width: 14px; height: 14px; }
+.setup-body { flex: 1; min-width: 0; }
+.setup-body p { margin: 2px 0 0; }
+.setup-body .link { padding: 0; font: inherit; color: var(--accent-text); }
+.setup-body .btn { margin-top: var(--space-2); min-height: 36px; padding: 7px 14px; font-size: 14px; }
+.setup-body .btn + p { margin-top: var(--space-2); }
 .tachy-card { display: flex; align-items: center; gap: var(--space-3); margin-top: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
 .tachy-text { flex: 1; min-width: 0; }
 .tachy-text p { margin: 2px 0 0; }
