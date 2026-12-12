@@ -84,6 +84,7 @@
         }
         if (ev.error) st.items.push({ type: "note", level: "err", text: ev.error });
         else if (ev.stopReason && ev.stopReason !== "end_turn") st.items.push({ type: "note", level: "", text: STOPS[ev.stopReason] || `Stopped: ${ev.stopReason}` });
+        if (ev.at || ev.ms != null || ev.usage) st.items.push({ type: "meta", at: ev.at, ms: ev.ms, usage: ev.usage });
         break;
       case "exit":
         st.busy = false;
@@ -246,6 +247,7 @@
       else if (it.type === "thought") { if (it.text.trim()) parts.push(`<details class="think msg" data-key="i${i}"><summary>Thinking</summary><div class="md selectable">${render(it.text.trim())}</div></details>`); }
       else if (it.type === "tool") parts.push(`<div class="msg" data-key="i${i}">${toolHtml(st.tools[it.id], cwd)}</div>`);
       else if (it.type === "note") parts.push(`<div class="msg note ${it.level}" data-key="i${i}">${esc(it.text)}</div>`);
+      else if (it.type === "meta") { const m = metaText(it); if (m) parts.push(`<div class="msg meta" data-key="i${i}">${esc(m)}</div>`); }
     });
     if (st.offline) parts.push(`<div class="msg note err" data-key="offline">${esc(st.offline)} Trying again.</div>`);
     if (st.busy && st.status) parts.push(`<div class="msg note" data-key="status"><span class="spin"></span>${esc(st.status)}</div>`);
@@ -256,7 +258,17 @@
   }
 
   const kTokens = (n) => (n % 1024 === 0 ? `${n / 1024}K` : n >= 1000 ? `${Math.round(n / 1000)}K` : `${n}`);
+  const kCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K` : `${n}`);
+  const took = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`; };
+  /* The line under a turn: when it ended, how long it took, the tokens the
+     model read and wrote. */
+  function metaText(m) {
+    const at = m.at ? new Date(m.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    const u = m.usage || {};
+    const tok = [u.inputTokens != null ? `in ${kCount(u.inputTokens)}` : "", u.outputTokens != null ? `out ${kCount(u.outputTokens)}` : ""];
+    return [at, m.ms != null ? took(m.ms) : "", ...tok].filter(Boolean).join(" · ");
+  }
   const usageText = (u) => (u?.size ? `${Math.round((100 * u.used) / u.size)}% of ${kTokens(u.size)} context` : "");
 
-  window.agentCore = { session, apply, follow, html, planHtml, lineDiff, usageText };
+  window.agentCore = { session, apply, follow, html, planHtml, lineDiff, usageText, kTokens };
 })();

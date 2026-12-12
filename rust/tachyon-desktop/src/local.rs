@@ -301,7 +301,18 @@ struct Prefs {
     /// The id of the model chats run on; empty is [`DEFAULT`].
     #[serde(default)]
     model: String,
+    /// Tokens a chat may fill; one of [`CONTEXTS`], else [`CONTEXT`].
+    #[serde(default)]
+    context: u32,
 }
+
+/// The context a chat gets unless the user picks another.
+pub const CONTEXT: usize = 8192;
+
+/// The contexts the user can pick. The cache grows with the context: on
+/// llama.cpp it is allocated when the model loads, on tachyon's runtime as
+/// the chat fills it.
+pub const CONTEXTS: [usize; 5] = [4096, 8192, 16384, 32768, 65536];
 
 /// Prompts that add at least this many tokens go to the GPU in `auto`.
 #[cfg(feature = "ondevice")]
@@ -371,6 +382,9 @@ pub struct View {
     memory: Option<u64>,
     storage_free: Option<u64>,
     backend: String,
+    /// The context chats get and the ones to pick from.
+    context: usize,
+    contexts: &'static [usize],
     devices: Vec<DeviceView>,
     loaded: Option<String>,
     load_ms: Option<u64>,
@@ -630,6 +644,12 @@ impl Inner {
         if b.is_empty() { "auto".into() } else { b }
     }
 
+    /// The context chats get, in tokens.
+    pub fn context(&self) -> usize {
+        let c = self.prefs.lock().unwrap().context as usize;
+        if CONTEXTS.contains(&c) { c } else { CONTEXT }
+    }
+
     /// Stops the local generation of chat `id`, if that is what runs.
     pub fn stop_all(&self) {
         if let Some((_, stop, cancel)) = self.running.lock().unwrap().as_ref() {
@@ -720,14 +740,14 @@ fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// Whether a model of `bytes` fits a phone with `memory` bytes of RAM. An
-/// estimate: the weights, the context's cache and the runtime's buffers
-/// (about 15% and 300 MB at the app's context of 8192 tokens), against the
-/// share of the RAM Android leaves an app in the foreground before it starts
-/// to close others.
-fn fit(bytes: u64, memory: Option<u64>) -> &'static str {
+/// Whether a model of `bytes` fits a phone with `memory` bytes of RAM at a
+/// context of `context` tokens. An estimate: the weights, the context's cache
+/// and the runtime's buffers (about 15% and 300 MB at 8192 tokens, the cache
+/// part growing with the context), against the share of the RAM Android
+/// leaves an app in the foreground before it starts to close others.
+fn fit(bytes: u64, memory: Option<u64>, context: usize) -> &'static str {
     let Some(memory) = memory else { return "" };
-    let need = bytes as f64 * 1.15 + 300e6;
+    let need = bytes as f64 * 1.15 + 300e6 * context as f64 / CONTEXT as f64;
     let memory = memory as f64;
     if need <= memory * 0.40 {
         "fits"
@@ -753,7 +773,7 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
             ModelView {
                 builtin: KNOWN.iter().any(|k| m.repo == k.repo && m.path == k.path),
                 ready: have == m.bytes,
-                fit: fit(m.bytes, memory),
+                fit: fit(m.bytes, memory, local.context()),
                 have,
                 id: m.id,
                 name: m.name,
@@ -808,6 +828,8 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
         memory,
         storage_free: free_space(&local.store),
         backend: local.backend(),
+        context: local.context(),
+        contexts: &CONTEXTS,
         devices,
         loaded,
         load_ms,
@@ -827,6 +849,29 @@ pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Re
     local.save_prefs(prefs)?;
     #[cfg(feature = "ondevice")]
     local.unload();
+    Ok(())
+}
+
+/// Chats get `context` tokens from the next message on. llama.cpp sizes
+/// its cache when it loads, so a loaded GGUF model loads again then;
+/// tachyon's runtime only checks the length.
+#[tauri::command]
+pub async fn phone_local_context(local: State<'_, Local>, context: u32) -> Res<()> {
+    if !CONTEXTS.contains(&(context as usize)) {
+        return Err(format!("The context must be one of {CONTEXTS:?} tokens."));
+    }
+    if local.running.lock().unwrap().is_some() {
+        return Err("Stop the answer first.".into());
+    }
+    let prefs = Prefs {
+        context,
+        ..local.prefs.lock().unwrap().clone()
+    };
+    local.save_prefs(prefs)?;
+    #[cfg(feature = "ondevice")]
+    if local.engine.lock().unwrap().is_some() {
+        local.unload();
+    }
     Ok(())
 }
 
@@ -1196,7 +1241,7 @@ pub async fn phone_hub_files(local: State<'_, Local>, repo: String) -> Res<gguf_
     let mut r = gguf_hub::repo(&local.http, repo.trim()).await?;
     let memory = crate::work::phone_memory().map(|(_, total)| total);
     for f in &mut r.files {
-        f.fit = fit(f.bytes, memory);
+        f.fit = fit(f.bytes, memory, local.context());
     }
     Ok(r)
 }
@@ -1275,11 +1320,12 @@ fn thinks(chat_template: &str) -> bool {
 }
 
 #[cfg(feature = "ondevice")]
-fn options(device: &str) -> tachyon_ggml::Options {
+fn options(device: &str, context: usize) -> tachyon_ggml::Options {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(6)) as u32;
     tachyon_ggml::Options {
         device: Some(device.to_string()),
         threads,
+        context: context as u32,
         ..tachyon_ggml::Options::default()
     }
 }
@@ -1316,6 +1362,7 @@ fn load(
     send: &dyn Fn(Event),
 ) -> Res<Loaded> {
     use tachyon_ggml::{Engine, Prefill};
+    let context = local.context();
     let gpu = gpu();
     #[cfg(feature = "npu")]
     let npu = tachyon_ggml::npu_arch().map(|_| tachyon_ggml::NPU_DEVICE.to_string());
@@ -1341,7 +1388,7 @@ fn load(
         };
         #[cfg(not(feature = "npu"))]
         let ready: Res<()> = Ok(());
-        ready.and_then(|()| Engine::load(path, &options(&wanted)))
+        ready.and_then(|()| Engine::load(path, &options(&wanted, context)))
     };
     let loaded = match engine {
         Ok(engine) => Loaded {
@@ -1356,7 +1403,7 @@ fn load(
                 text: format!("The {on} failed ({e}); loading on the CPU..."),
             });
             let t0 = Instant::now();
-            let engine = Engine::load(path, &options("CPU"))?;
+            let engine = Engine::load(path, &options("CPU", context))?;
             Loaded {
                 engine,
                 model: model.id.clone(),
@@ -1376,7 +1423,7 @@ fn load(
         let epoch = local.epoch.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            match Prefill::load(&path, &options(&gpu)) {
+            match Prefill::load(&path, &options(&gpu, context)) {
                 Ok(p) => {
                     let mut slot = local.engine.lock().unwrap();
                     if local.epoch.load(Ordering::SeqCst) == epoch
@@ -1554,6 +1601,12 @@ impl Run {
     pub fn generated(&self) -> usize {
         self.generated
     }
+
+    /// The prompt's tokens, those of them the cache already held, and the
+    /// context they fill.
+    pub fn prompt(&self) -> (usize, usize, usize) {
+        (self.prompt_tokens, self.reused, self.context)
+    }
 }
 
 #[tauri::command]
@@ -1641,10 +1694,19 @@ mod tests {
             .save_prefs(Prefs {
                 backend: "CPU".into(),
                 model: added.id.clone(),
+                context: 32768,
             })
             .unwrap();
         let again = Local::new(dir.join("store"), None, &dir);
         assert_eq!(again.active(), added);
+        assert_eq!(again.context(), 32768);
+        // A size the app does not offer, from an older or edited file.
+        std::fs::write(
+            dir.join("local.json"),
+            br#"{"backend":"CPU","context":12345}"#,
+        )
+        .unwrap();
+        assert_eq!(Local::new(dir.join("store"), None, &dir).context(), CONTEXT);
         assert_eq!(again.backend(), "CPU");
         let listed = KNOWN
             .iter()
@@ -1731,10 +1793,12 @@ mod tests {
         assert_eq!(name_of("model.q8_0.gguf", "Q8_0"), "model");
         assert_eq!(name_of("plain.gguf", ""), "plain");
         let gb = 1_000_000_000;
-        assert_eq!(fit(gb, None), "");
-        assert_eq!(fit(gb, Some(12 * gb)), "fits");
-        assert_eq!(fit(2 * gb + gb / 2, Some(6 * gb)), "tight");
-        assert_eq!(fit(4 * gb, Some(6 * gb)), "too_big");
+        assert_eq!(fit(gb, None, CONTEXT), "");
+        assert_eq!(fit(gb, Some(12 * gb), CONTEXT), "fits");
+        assert_eq!(fit(2 * gb + gb / 2, Some(6 * gb), CONTEXT), "tight");
+        assert_eq!(fit(4 * gb, Some(6 * gb), CONTEXT), "too_big");
+        // A long context's cache can tip a model over.
+        assert_eq!(fit(2 * gb, Some(6 * gb), 65536), "too_big");
     }
 
     #[test]

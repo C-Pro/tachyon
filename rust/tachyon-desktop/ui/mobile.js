@@ -230,6 +230,9 @@
     $("#subtitle").textContent = linked ? S.link.name : "";
     document.querySelector(".tab[data-view='models']").hidden = S.mode !== "local";
     document.querySelector(".tab[data-view='agent']").hidden = !api.agent;
+    // On the phone's own model the agent is the chat: one with no tool call.
+    document.querySelector(".tab[data-view='chat']").hidden = S.mode === "local" && !!api.agent;
+    if (S.mode !== "local" && (view === "chat" || view === "agent")) { S.prefs.view = view; savePrefs(); }
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
     if (view === "models") { paintModels(); localRefresh(); }
@@ -565,6 +568,7 @@
     $("#max-tokens").value = S.prefs.maxTokens;
     $("#keep").checked = S.prefs.keep;
     const isLocal = S.mode === "local";
+    $("#menu-chat").hidden = isLocal && !!api.agent;
     $("#menu-server-title").textContent = isLocal ? "This phone" : "Server";
     $("#menu-server").textContent = isLocal
       ? localWhere()
@@ -672,45 +676,43 @@
     A.frame = requestAnimationFrame(() => { A.frame = 0; if (S.view === "agent") agentPaint(); });
   }
 
+  const optSelects = (s) => (s && !s.st.ended ? s.st.options : []).filter((o) => o.type === "select" && (o.options || []).length > 1);
+  const valueName = (o) => ((o.options || []).find((v) => v.value === o.currentValue) || {}).name || o.currentValue || "";
+
+  /* The composer's model button: the model, then the thinking level. */
+  function pillText(s) {
+    const opts = optSelects(s);
+    const model = opts.find((o) => o.category === "model");
+    const think = opts.find((o) => o.category === "thought_level");
+    const raw = (s.st.agent && s.st.agent.name) || s.name || "";
+    const name = model ? valueName(model) : (raw.match(/\(([^)]+)\)\s*$/) || [null, raw])[1];
+    return [name, think ? `${think.name} ${valueName(think).toLowerCase()}` : ""].filter(Boolean).join(" · ");
+  }
+
   function agentPaint() {
     const s = agentCurrent();
-    const pick = $("#agent-pick");
-    const opts = A.list.map((x) => `<option value="${esc(x.id)}"${x.id === A.active ? " selected" : ""}>${x.st.ended ? "Ended: " : x.st.busy ? "Working: " : ""}${esc(x.title)}</option>`);
-    pick.innerHTML = `<option value=""${s ? "" : " selected"}>New session</option>${opts.join("")}`;
-    const end = $("#agent-end");
-    end.hidden = !s || s.key == null;
-    end.textContent = s && s.st.ended ? "Remove" : "End";
-    const sel = (s && !s.st.ended ? s.st.options : []).filter((o) => o.type === "select" && (o.options || []).length > 1);
-    const box = $("#agent-opts");
-    box.hidden = !sel.length && !(s && s.st.usage);
-    box.innerHTML = sel.map((o) => `<label><span class="label">${esc(o.name)}</span><select data-opt="${esc(o.id)}">${o.options.map((v) => `<option value="${esc(v.value)}"${v.value === o.currentValue ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("")
-      + (s && s.st.usage ? `<span class="faint small">${esc(AC.usageText(s.st.usage))}</span>` : "");
-    const busy = !!(s && s.st.busy && s.key != null);
-    $("#agent-composer").classList.toggle("busy", busy);
-    agentInput.placeholder = s && !s.st.ended ? "Ask the agent" : "Ask the agent to start a session";
+    const phone = S.mode === "local";
+    $("#agent-title-text").textContent = s ? s.title : "New session";
+    $("#agent-title-sub").textContent = s
+      ? [s.st.ended ? "Ended" : s.st.busy ? "Working" : (s.st.agent && s.st.agent.name) || s.name, phone ? "" : s.cwd].filter(Boolean).join(" · ")
+      : phone ? "Phone agent" : S.link ? `On ${S.link.name}` : "";
+    const pill = $("#agent-model");
+    pill.hidden = !s || !!s.st.ended;
+    if (!pill.hidden) pill.textContent = pillText(s);
+    const u = s && s.st.usage;
+    const ctx = $("#agent-ctx");
+    ctx.hidden = !(u && u.size);
+    if (u && u.size) {
+      const pc = Math.min(100, Math.round((100 * u.used) / u.size));
+      $("#agent-ctx-fill").style.width = `${pc}%`;
+      $("#agent-ctx-text").textContent = `${pc}% of ${AC.kTokens(u.size)}`;
+      ctx.classList.toggle("full", pc >= 85);
+    }
+    $("#agent-composer").classList.toggle("busy", !!(s && s.st.busy && s.key != null));
+    if (sheet.open) paintSheet();
     const atEnd = agentLog.scrollTop + agentLog.clientHeight >= agentLog.scrollHeight - 80;
     if (!s) {
-      const k = A.kinds || { agents: [], missing: [] };
-      if (S.mode === "local") {
-        agentLog.innerHTML = `<div class="card stack agent-start">
-        <h2>Phone agent</h2>
-        <p class="muted small">It runs on this phone with the model from the Models page; nothing leaves the phone unless a tool sends it. Tools: files in its own folder, web pages, the MCP servers below, and the phone's location, battery and speech. It asks before a web page, an MCP tool, the location or a deletion.</p>
-        ${A.error ? `<div class="error" role="alert">${esc(A.error)}</div>` : ""}
-        <label><span class="label">MCP servers, one per line: the address, then a token if it needs one</span><textarea id="agent-mcp" rows="2" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/mcp">${esc(S.prefs.agentMcp || "")}</textarea></label>
-        ${(k.missing || []).map((m) => `<p class="faint small">${esc(m)}</p>`).join("")}
-        ${k.cwd ? `<p class="faint small">Folder: <span class="mono">${esc(k.cwd)}</span></p>` : ""}
-      </div>`;
-        return;
-      }
-      const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
-      agentLog.innerHTML = `<div class="card stack agent-start">
-        <h2>Coding agent</h2>
-        <p class="muted small">It runs on ${esc(S.link ? S.link.name : "the computer")}, in a folder there: reads and edits files, runs commands, with the model the computer serves. It asks here before a shell command; edits show up as diffs.</p>
-        ${A.error ? `<div class="error" role="alert">${esc(A.error)}</div>` : ""}
-        ${k.agents.length ? `<label><span class="label">Agent</span><select id="agent-kind">${k.agents.map((a) => `<option value="${esc(a.id)}"${a.id === choice ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
-        <label><span class="label">Folder on the computer</span><input id="agent-cwd" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${esc(k.cwd || "home folder")}" value="${esc(S.prefs.agentCwd || "")}"></label>` : ""}
-        ${(k.missing || []).map((m) => `<p class="faint small">${esc(m)}</p>`).join("")}
-      </div>`;
+      agentLog.innerHTML = emptyHtml();
       return;
     }
     // A repaint replaces the log: keep what the reader opened and where they were.
@@ -721,19 +723,65 @@
     agentLog.scrollTop = atEnd ? agentLog.scrollHeight : top;
   }
 
+  function emptyHtml() {
+    const k = A.kinds || { agents: [], missing: [] };
+    const err = A.error ? `<div class="error" role="alert">${esc(A.error)}</div>` : "";
+    const notes = (k.missing || []).map((m) => `<p class="faint small">${esc(m)}</p>`).join("");
+    if (S.mode === "local") {
+      const n = (S.prefs.agentMcp || "").split("\n").filter((l) => l.trim()).length;
+      const tries = ["What can you do?", "Where am I, and how is the battery?", "Read a web page and sum it up", "Make a shopping list in a file"];
+      return `<div class="agent-empty">
+        <div class="agent-hello">What should I do?</div>
+        <p class="muted small">Runs on this phone with ${esc((L.state && L.state.model) || "the model from the Models tab")}: files in its own folder, web pages, a calculator and JavaScript, the phone's location, battery and speech${n ? `, and ${n} MCP server${n > 1 ? "s" : ""}` : ""}. It asks before a web page, an MCP tool, the location or a deletion.</p>
+        ${err}${notes}
+        <div class="agent-suggest">${tries.map((t) => `<button type="button" class="pill" data-say="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+      </div>`;
+    }
+    const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
+    return `<div class="agent-empty">
+        <div class="agent-hello">What should the agent do?</div>
+        <p class="muted small">It runs on ${esc(S.link ? S.link.name : "the computer")}, in a folder there: reads and edits files and runs commands with the model the computer serves. It asks here before a shell command; edits show up as diffs.</p>
+        ${err}
+        ${k.agents.length ? `<label><span class="label">Agent</span><select id="agent-kind">${k.agents.map((a) => `<option value="${esc(a.id)}"${a.id === choice ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
+        <label><span class="label">Folder on the computer</span><input id="agent-cwd" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${esc(k.cwd || "home folder")}" value="${esc(S.prefs.agentCwd || "")}"></label>` : ""}
+        ${notes}
+      </div>`;
+  }
+
+  /* The sheet behind the session title: the sessions, this one's options,
+     the phone agent's MCP servers, End. */
+  const sheet = $("#agent-sheet");
+  function paintSheet() {
+    const s = agentCurrent();
+    const row = (id, title, sub) => `<button type="button" class="item session${id === (s ? s.id : "") ? " on" : ""}" data-sid="${esc(id)}"><span class="session-text"><b>${esc(title)}</b>${sub ? `<span class="faint">${esc(sub)}</span>` : ""}</span></button>`;
+    $("#agent-sessions").innerHTML = row("", "New session", "")
+      + A.list.map((x) => row(x.id, x.title, [x.st.ended ? "Ended" : x.st.busy ? "Working" : "Open", (x.st.agent && x.st.agent.name) || x.name].join(" · "))).join("");
+    $("#agent-sheet-opts").innerHTML = optSelects(s).map((o) => `<label><span class="label">${esc(o.name)}</span><select data-opt="${esc(o.id)}">${o.options.map((v) => `<option value="${esc(v.value)}"${v.value === o.currentValue ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("");
+    $("#agent-mcp-row").hidden = S.mode !== "local";
+    const end = $("#agent-end");
+    end.hidden = !s || s.key == null;
+    end.textContent = s && s.st.ended ? "Remove this session" : "End this session";
+  }
+
+  async function setOption(s, opt, value) {
+    try {
+      const opts = await api.agent("POST", "/agent/option", { key: s.key, option: opt, value });
+      if (Array.isArray(opts)) s.st.options = opts;
+    } catch (err) { toast(errText(err)); }
+    agentPaint();
+  }
+
   async function agentOpen() {
     const k = A.kinds;
     if (!k || !k.agents.length) throw new Error(A.error || "No agent to run on the computer.");
     const phone = S.mode === "local";
     const agent = phone ? k.agents[0].id : ($("#agent-kind") && $("#agent-kind").value) || S.prefs.agent || k.agents[0].id;
     const cwd = phone ? "" : $("#agent-cwd") ? $("#agent-cwd").value.trim() : S.prefs.agentCwd || "";
-    if (phone) {
-      if ($("#agent-mcp")) S.prefs.agentMcp = $("#agent-mcp").value.trim();
-    } else {
+    if (!phone) {
       S.prefs.agent = agent;
       S.prefs.agentCwd = cwd;
+      savePrefs();
     }
-    savePrefs();
     const extra = phone ? { mcp: (S.prefs.agentMcp || "").split("\n").map((l) => l.trim()).filter(Boolean), now: new Date().toString() } : {};
     const name = (k.agents.find((a) => a.id === agent) || {}).name || agent;
     const s = agentAdd({ name, cwd: cwd || k.cwd || "~", title: "New session" });
@@ -789,7 +837,37 @@
   });
   function agentGrow() { agentInput.style.height = "auto"; agentInput.style.height = `${Math.min(agentInput.scrollHeight, window.innerHeight * 0.4)}px`; }
   agentInput.addEventListener("input", agentGrow);
-  $("#agent-pick").addEventListener("change", () => { A.active = $("#agent-pick").value; agentPaint(); });
+  $("#agent-title").addEventListener("click", () => {
+    $("#agent-mcp").value = S.prefs.agentMcp || "";
+    paintSheet();
+    sheet.showModal();
+  });
+  $("#agent-new").addEventListener("click", () => { A.active = ""; agentPaint(); agentInput.focus(); });
+  $("#agent-sessions").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sid]");
+    if (!b) return;
+    A.active = b.dataset.sid;
+    sheet.close();
+    agentPaint();
+  });
+  $("#agent-sheet-opts").addEventListener("change", (e) => {
+    const s = agentCurrent();
+    const opt = e.target.dataset && e.target.dataset.opt;
+    if (s && opt) setOption(s, opt, e.target.value);
+  });
+  $("#agent-mcp").addEventListener("input", () => { S.prefs.agentMcp = $("#agent-mcp").value.trim(); savePrefs(); });
+  // One choice of two (the phone agent's thinking) flips in place; more open the sheet.
+  $("#agent-model").addEventListener("click", () => {
+    const s = agentCurrent();
+    const opts = optSelects(s);
+    if (opts.length === 1 && opts[0].options.length === 2) {
+      setOption(s, opts[0].id, opts[0].options.find((v) => v.value !== opts[0].currentValue).value);
+      return;
+    }
+    $("#agent-mcp").value = S.prefs.agentMcp || "";
+    paintSheet();
+    sheet.showModal();
+  });
   $("#agent-end").addEventListener("click", async () => {
     const s = agentCurrent();
     if (!s || s.key == null) return;
@@ -800,17 +878,12 @@
       A.list = A.list.filter((x) => x !== s);
       A.active = A.list.length ? A.list[0].id : "";
     }
+    sheet.close();
     agentPaint();
   });
-  $("#agent-opts").addEventListener("change", async (e) => {
-    const s = agentCurrent();
-    const opt = e.target.dataset && e.target.dataset.opt;
-    if (!s || !opt) return;
-    try {
-      const opts = await api.agent("POST", "/agent/option", { key: s.key, option: opt, value: e.target.value });
-      if (Array.isArray(opts)) s.st.options = opts;
-    } catch (err) { toast(errText(err)); }
-    agentPaint();
+  agentLog.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-say]");
+    if (b) agentSend(b.dataset.say);
   });
   agentLog.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act='acp-answer']");
@@ -922,6 +995,10 @@
     try { await core.invoke("phone_local_backend", { backend: $("#local-backend").value }); } catch (e) { modelsError(errText(e)); }
     await localRefresh();
   });
+  $("#local-context").addEventListener("change", async () => {
+    try { await core.invoke("phone_local_context", { context: Number($("#local-context").value) }); } catch (e) { modelsError(errText(e)); }
+    await localRefresh();
+  });
 
   /* ---- models on this phone ---- */
 
@@ -1005,6 +1082,11 @@
     sel.value = opts.includes(st.backend) ? st.backend : "auto";
     // The device choice is llama.cpp's; tachyon's runtime runs on the CPU.
     $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2 || st.runtime === "tachyon";
+    const ctx = $("#local-context");
+    const sizes = st.contexts || [];
+    ctx.innerHTML = sizes.map((n) => `<option value="${n}">${n / 1024}K tokens</option>`).join("");
+    ctx.value = String(st.context);
+    $("#local-context-row").hidden = $("#local-context-hint").hidden = !!st.problem || !sizes.length;
     $("#models-hint").textContent = st.problem
       || "Chats on this phone run on the active model. The fit is an estimate against the phone's memory; a model that does not fit makes Android close other apps, or this one.";
     $("#models-list").innerHTML = st.models.map(modelRow).join("");
@@ -1182,7 +1264,7 @@
 
   function enter() {
     renderLog();
-    show("chat");
+    show(api.agent && (S.mode === "local" || S.prefs.view === "agent") ? "agent" : "chat");
     setHealth("checking");
     schedule(0);
   }

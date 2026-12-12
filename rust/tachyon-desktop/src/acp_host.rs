@@ -446,14 +446,19 @@ impl Host {
             "session/prompt",
             json!({ "sessionId": s.sid(), "prompt": [{ "type": "text", "text": text }] }),
         );
+        let t0 = std::time::Instant::now();
         std::thread::spawn(move || {
-            let ev = match rx.recv() {
+            let mut ev = match rx.recv() {
                 Ok(Ok(r)) => {
                     json!({ "kind": "turn", "stopReason": r.get("stopReason"), "usage": r.get("usage") })
                 }
                 Ok(Err(e)) => json!({ "kind": "turn", "error": e }),
                 Err(_) => json!({ "kind": "turn", "error": STOPPED }),
             };
+            // When and how long, for the line under the answer; a reader that
+            // comes later cannot time it itself.
+            ev["ms"] = (t0.elapsed().as_millis() as u64).into();
+            ev["at"] = crate::journal::now_secs().into();
             s.busy.store(false, Ordering::SeqCst);
             s.emit(ev);
         });

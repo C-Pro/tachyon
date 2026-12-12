@@ -14,10 +14,6 @@ use tachyon_portable::PortableGraph;
 use super::{Local, LocalChat, Model, Portable, Res, Run, TACHYON, text_of};
 use crate::chat::Event;
 
-/// The context a chat may fill, as on llama.cpp: the KV cache of the full
-/// attention layers grows with it (about 200 MB at 8192 on Qwen3.5 0.8B).
-const CONTEXT: usize = 8192;
-
 /// The kernel set for the phone's CPU: int8 dot products where the CPU has
 /// them, which every current phone does.
 fn kernels() -> &'static str {
@@ -162,9 +158,13 @@ pub(super) fn answer_tachyon(
     }
     let thinking = matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
     let ids = p.tokenizer.encode(&chatml(&messages, thinking, true));
-    if ids.len() + 1 >= CONTEXT {
+    // The cache of the full attention layers grows as the chat fills the
+    // context (about 200 MB at 8192 tokens on Qwen3.5 0.8B), so the limit is
+    // the user's choice of memory against length.
+    let context = local.context();
+    if ids.len() + 1 >= context {
         return Err(format!(
-            "The conversation has {} tokens and the context holds {CONTEXT}; start a new chat.",
+            "The conversation has {} tokens and the context holds {context}; start a new chat, or pick a longer context on the Models tab.",
             ids.len()
         ));
     }
@@ -176,7 +176,7 @@ pub(super) fn answer_tachyon(
         .max_tokens
         .filter(|m| *m > 0)
         .map_or(if thinking { 4096 } else { 1024 }, |m| m as usize)
-        .min(CONTEXT - ids.len());
+        .min(context - ids.len());
     progress.place("CPU, tachyon runtime");
     p.graph.set_cancel(Some(cancel.clone()));
     let t0 = Instant::now();
@@ -237,7 +237,7 @@ pub(super) fn answer_tachyon(
             .then(|| (ids.len() - reused) as f64 / prefill_s),
         decode_tps: (steps > 0 && decode_s > 0.0).then(|| steps as f64 / decode_s),
         ttft_ms: (!out.is_empty()).then_some(ttft.as_millis() as u64),
-        context: CONTEXT,
+        context,
         cached: p.graph.cached_tokens(),
     })
 }

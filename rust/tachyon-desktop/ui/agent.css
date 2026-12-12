@@ -4,6 +4,7 @@
    plan sits flush against. */
 .msg.note { color: var(--ink-faint); font: var(--text-small); display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .msg.note.err { color: var(--signal-err); }
+.msg.meta { color: var(--ink-faint); font: var(--text-mono); font-size: 11px; font-variant-numeric: tabular-nums; padding-bottom: var(--space-2); }
 .msg.note pre { flex-basis: 100%; }
 .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); animation: spin 0.8s linear infinite; flex: none; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }

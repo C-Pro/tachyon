@@ -33,9 +33,32 @@ const CLOSED: &str = "That agent session is closed.";
 const MAX_STEPS: usize = 16;
 /// Characters of a tool's result the model reads.
 const FOR_MODEL: usize = 6000;
+/// A message or tool result longer than this goes into a JavaScript
+/// variable, and the model reads its start and the variable's name (the
+/// recursive language model's way): a small context holds the work on a long
+/// text instead of the text.
+const LONG: usize = 3000;
+/// How much of such a text the model reads.
+const PREVIEW: usize = 1500;
+/// JavaScript time one run_js call may take, the model's answers to llm()
+/// not counted.
+const JS_TIME: Duration = Duration::from_secs(20);
+/// The most of a file or page a tool reads into a variable.
+const MAX_TEXT: usize = 2 << 20;
 /// Characters of a tool's result the transcript shows.
 const FOR_PAGE: usize = 4000;
 const EVENTS_WAIT: Duration = Duration::from_secs(25);
+
+/// What one answer took: tokens of the prompt (and how many of them the
+/// model had to read, the rest coming from its cache), tokens generated, and
+/// the context they fill; zero where the model does not say.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub prompt: usize,
+    pub read: usize,
+    pub generated: usize,
+    pub context: usize,
+}
 
 /// One answer of the model: streams `Status` and `Delta` events to the sink.
 pub trait Model: Send + Sync {
@@ -45,7 +68,7 @@ pub trait Model: Send + Sync {
         messages: Vec<Value>,
         thinking: bool,
         send: Sink,
-    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>>;
+    ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>>;
     fn stop(&self, id: u64);
     /// Why the agent cannot answer yet, such as no model on the phone.
     fn missing(&self) -> Option<String>;
@@ -64,7 +87,7 @@ impl Model for PhoneModel {
         messages: Vec<Value>,
         thinking: bool,
         send: Sink,
-    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
         let local = self.0.clone();
         Box::pin(async move {
             let req = crate::local::LocalChat {
@@ -74,9 +97,14 @@ impl Model for PhoneModel {
                 max_tokens: Some(if thinking { 4096 } else { 2048 }),
                 reasoning: Some(if thinking { "medium" } else { "none" }.into()),
             };
-            crate::local::generate(&local, req, move |e| send(e))
-                .await
-                .map(|_| ())
+            let run = crate::local::generate(&local, req, move |e| send(e)).await?;
+            let (prompt, reused, context) = run.prompt();
+            Ok(Usage {
+                prompt,
+                read: prompt.saturating_sub(reused),
+                generated: run.generated(),
+                context,
+            })
         })
     }
     fn stop(&self, id: u64) {
@@ -118,7 +146,13 @@ struct Session {
     meta: Mutex<Value>,
     busy: AtomicBool,
     closed: AtomicBool,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    /// The session's JavaScript: values stay between run_js calls.
+    repl: crate::repl::Repl,
+    /// Long texts waiting to become JavaScript variables at the next run_js,
+    /// and how many have been named.
+    vars: Mutex<Vec<(String, String)>>,
+    named: AtomicU32,
     /// The model answer running, for Stop.
     answering: AtomicU64,
     thinking: AtomicBool,
@@ -233,11 +267,19 @@ fn builtins() -> Vec<ToolDef> {
         ),
         builtin(
             "speak",
-            "Say a short text out loud through the phone's speaker. Only when the user asks to hear something out loud; otherwise answer in text.",
+            "Say a short text out loud through the phone's speaker, only when the user's message asks to hear something. Never use it to give your answer: the user reads answers on the screen.",
             "other",
             false,
             json!({ "text": s("What to say") }),
             &["text"],
+        ),
+        builtin(
+            "run_js",
+            "Run JavaScript in this session's sandbox and get what it prints and the value of its last expression. Values stay between calls: use var or plain assignment (let and const cannot be declared twice). Long texts from the user and from tools are in variables such as prompt and $1: work on them here instead of reading them whole. Functions: print(...); readFile(path), writeFile(path, text), listFiles(path) in your workspace; llm(prompt) asks the model with a fresh context and returns its answer, for parts of a long text, whose answers you then combine; finish(text) ends your turn with text as your answer. No network and no phone access.",
+            "execute",
+            false,
+            json!({ "code": s("The JavaScript to run") }),
+            &["code"],
         ),
         builtin(
             "calculate",
@@ -288,7 +330,7 @@ fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str) -> String {
     s.push_str("\n</tools>");
     s.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
     s.push_str(&format!(
-        "\n\nYou are an assistant that runs on the user's phone, on a model on the phone itself. Use the functions when the task needs them: they work on files in your workspace, fetch web pages, use the MCP servers the user connected, and ask the phone where it is, about its battery, or to speak. Paths are relative to your workspace ({}). Keep answers short and in the user's language.{}",
+        "\n\nYou are an assistant that runs on the user's phone, on a model on the phone itself. Use the functions when the task needs them: they work on files in your workspace, fetch web pages, run JavaScript, use the MCP servers the user connected, and ask the phone where it is, about its battery, or to speak. A long text is not shown to you whole: you get its start and a JavaScript variable that holds it, and work on it with run_js. Paths are relative to your workspace ({}). Keep answers short and in the user's language.{}",
         dir.display(),
         if now.is_empty() { String::new() } else { format!(" The time on the phone: {now}.") }
     ));
@@ -712,6 +754,7 @@ impl Session {
         json!([{
             "id": "thinking",
             "name": "Thinking",
+            "category": "thought_level",
             "type": "select",
             "currentValue": if self.thinking.load(Ordering::SeqCst) { "on" } else { "off" },
             "options": [ { "value": "off", "name": "Off" }, { "value": "on", "name": "On" } ],
@@ -763,16 +806,26 @@ fn title_of(def: &ToolDef, args: &Value) -> String {
             "Calculate {}",
             short(args["expression"].as_str().unwrap_or(""), 60)
         ),
+        "run_js" => {
+            let code = args["code"].as_str().unwrap_or("");
+            let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            format!("JavaScript: {}", short(first, 60))
+        }
         n => n.replacen('_', ": ", 1),
     }
 }
 
 /// What a finished call gives the model and the transcript.
+#[derive(Default)]
 struct Outcome {
     text: String,
     ok: bool,
     /// A diff for the transcript in place of the text.
     diff: Option<Value>,
+    /// What the transcript shows, when not the text: run_js's code and output.
+    page: Option<String>,
+    /// finish(text) in run_js: the turn ends with this answer.
+    finish: Option<String>,
 }
 
 impl Outcome {
@@ -780,20 +833,19 @@ impl Outcome {
         Self {
             text: text.into(),
             ok: true,
-            diff: None,
+            ..Self::default()
         }
     }
     fn err(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            ok: false,
-            diff: None,
+            ..Self::default()
         }
     }
 }
 
 impl Inner {
-    async fn run_tool(&self, s: &Session, def: &ToolDef, args: &Value) -> Outcome {
+    async fn run_tool(&self, s: &Arc<Session>, def: &ToolDef, args: &Value) -> Outcome {
         let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
         let file = |k: &str| inside(&s.dir, &arg(k));
         let r: Res<Outcome> = async {
@@ -821,23 +873,14 @@ impl Inner {
                     Ok(Outcome::ok(if names.is_empty() { "(empty)".into() } else { names.join("\n") }))
                 }
                 (None, "read_file") => {
-                    let text = std::fs::read_to_string(file("path")?).map_err(|e| format!("cannot read {}: {e}", arg("path")))?;
+                    let path = file("path")?;
+                    if std::fs::metadata(&path).map_err(|e| format!("cannot read {}: {e}", arg("path")))?.len() > MAX_TEXT as u64 {
+                        return Err(format!("{} is over 2 MB; read parts of it with readFile in run_js.", arg("path")));
+                    }
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", arg("path")))?;
                     let first = args["first_line"].as_u64().unwrap_or(1).max(1) as usize;
                     let rest: Vec<&str> = text.lines().skip(first - 1).collect();
-                    let mut out = String::new();
-                    let mut shown = 0;
-                    for l in &rest {
-                        if out.len() + l.len() > FOR_MODEL {
-                            break;
-                        }
-                        out.push_str(l);
-                        out.push('\n');
-                        shown += 1;
-                    }
-                    if shown < rest.len() {
-                        out.push_str(&format!("... (lines {} to {} not shown; read on with first_line={})", first + shown, first + rest.len() - 1, first + shown));
-                    }
-                    Ok(Outcome::ok(out))
+                    Ok(Outcome::ok(if rest.is_empty() { "(nothing from that line on)".into() } else { rest.join("\n") }))
                 }
                 (None, "write_file") => {
                     let path = file("path")?;
@@ -848,9 +891,8 @@ impl Inner {
                     let content = arg("content");
                     std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", arg("path")))?;
                     Ok(Outcome {
-                        text: format!("Wrote {} ({} bytes).", arg("path"), content.len()),
-                        ok: true,
                         diff: Some(json!({ "type": "diff", "path": path, "oldText": old, "newText": content })),
+                        ..Outcome::ok(format!("Wrote {} ({} bytes).", arg("path"), content.len()))
                     })
                 }
                 (None, "edit_file") => {
@@ -865,9 +907,8 @@ impl Inner {
                     let edited = text.replacen(old.as_str(), &new, 1);
                     std::fs::write(&path, &edited).map_err(|e| format!("cannot write {}: {e}", arg("path")))?;
                     Ok(Outcome {
-                        text: format!("Edited {}.", arg("path")),
-                        ok: true,
                         diff: Some(json!({ "type": "diff", "path": path, "oldText": text, "newText": edited })),
+                        ..Outcome::ok(format!("Edited {}.", arg("path")))
                     })
                 }
                 (None, "delete_file") => {
@@ -876,6 +917,7 @@ impl Inner {
                 }
                 (None, "fetch_url") => self.fetch(&arg("url")).await.map(Outcome::ok),
                 (None, "calculate") => calc(&arg("expression")).map(|v| Outcome::ok(number(v))),
+                (None, "run_js") => Ok(self.run_js(s, &arg("code")).await),
                 (None, "phone_location" | "phone_status" | "speak") => {
                     let device = self.device.clone();
                     let cmd = match def.name.as_str() {
@@ -928,19 +970,125 @@ impl Inner {
         Ok(format!(
             "HTTP {}\n\n{}",
             status.as_u16(),
-            clip(&text, FOR_MODEL)
+            clip(&text, MAX_TEXT)
         ))
+    }
+
+    /// run_js: the session's JavaScript, with the long texts named since the
+    /// last call, and llm() answered by the same model with a fresh context.
+    async fn run_js(&self, s: &Arc<Session>, code: &str) -> Outcome {
+        let model = self.model.clone();
+        let rt = tokio::runtime::Handle::current();
+        let ss = s.clone();
+        let llm: crate::repl::LlmFn = Arc::new(move |prompt: String| {
+            if ss.cancel.load(Ordering::SeqCst) {
+                return Err("Stopped.".into());
+            }
+            let id =
+                (1u64 << 62) | ((ss.key as u64) << 24) | ss.calls.fetch_add(1, Ordering::SeqCst);
+            ss.answering.store(id, Ordering::SeqCst);
+            ss.emit(json!({ "kind": "status", "text": "The model reads a part (llm)" }));
+            let out = Arc::new(Mutex::new(String::new()));
+            let o = out.clone();
+            let sink: Sink = Arc::new(move |e: Event| {
+                if let Event::Delta { content, .. } = e {
+                    o.lock().unwrap().push_str(&content);
+                }
+            });
+            // The JavaScript thread is not one of the runtime's, so it may wait here.
+            let r = rt.block_on(model.answer(
+                id,
+                vec![json!({ "role": "user", "content": prompt })],
+                false,
+                sink,
+            ));
+            ss.emit(json!({ "kind": "status", "text": "" }));
+            r.map(|_| out.lock().unwrap().trim().to_string())
+        });
+        let vars = std::mem::take(&mut *s.vars.lock().unwrap());
+        let out = s
+            .repl
+            .run(crate::repl::Job {
+                code: code.to_string(),
+                vars,
+                dir: s.dir.clone(),
+                cancel: s.cancel.clone(),
+                llm,
+                limit: JS_TIME,
+            })
+            .await;
+        let mut text = String::new();
+        if !out.printed.is_empty() {
+            text.push_str(&out.printed);
+        }
+        if let Some(v) = &out.value {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("=> {v}"));
+        }
+        if let Some(e) = &out.error {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(e);
+        }
+        if text.is_empty() {
+            text = if out.finished.is_some() {
+                "Finished.".into()
+            } else {
+                "(no output)".into()
+            };
+        }
+        let calls = if out.llm_calls > 0 {
+            format!("\n\n({} llm calls)", out.llm_calls)
+        } else {
+            String::new()
+        };
+        Outcome {
+            page: Some(format!("{}\n----\n{text}{calls}", code.trim_end())),
+            ok: out.error.is_none(),
+            finish: out.finished,
+            ..Outcome::ok(text)
+        }
+    }
+
+    /// The text the model reads for a long message or result: its start and
+    /// the name of the variable that holds it all.
+    fn name_long(s: &Session, text: String, also: Option<&str>) -> String {
+        if text.chars().count() <= LONG {
+            return text;
+        }
+        let n = s.named.fetch_add(1, Ordering::SeqCst) + 1;
+        let name = format!("${n}");
+        let len = text.chars().count();
+        let start: String = text.chars().take(PREVIEW).collect();
+        let mut vars = s.vars.lock().unwrap();
+        if let Some(a) = also {
+            vars.retain(|(k, _)| k != a);
+            vars.push((a.to_string(), text.clone()));
+        }
+        vars.push((name.clone(), text));
+        let names = also.map_or(name.clone(), |a| format!("{a} (and {name})"));
+        format!(
+            "{start}\n\n[{len} characters in all; this is the start. The whole text is in the JavaScript variable {names}: in run_js, look into it ({name}.length, {name}.slice(1500, 4500), {name}.split(\"\\n\"), {name}.match(/.../g)) or give parts of it to llm(question + part) and combine the answers.]"
+        )
     }
 
     /// One user message: model answers and tool calls until the model
     /// answers without a call.
     async fn turn(self: Arc<Self>, s: Arc<Session>, text: String) {
+        let text = Self::name_long(&s, text, Some("prompt"));
         s.history
             .lock()
             .unwrap()
             .push(json!({ "role": "user", "content": text }));
         let mut stop = "end_turn";
         let mut error = None;
+        let t0 = std::time::Instant::now();
+        let (mut read, mut generated) = (0, 0);
+        // The calls of the last step that failed: (name, arguments).
+        let mut failed: Vec<(String, String)> = Vec::new();
         for step in 0..=MAX_STEPS {
             if step == MAX_STEPS {
                 stop = "max_turn_requests";
@@ -994,9 +1142,17 @@ impl Inner {
                 s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": rest } }));
             }
             s.emit(json!({ "kind": "status", "text": "" }));
-            if let Err(e) = r {
-                error = Some(e);
-                break;
+            let u = match r {
+                Ok(u) => u,
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            };
+            read += u.read;
+            generated += u.generated;
+            if u.context > 0 {
+                s.update(json!({ "sessionUpdate": "usage_update", "used": u.prompt + u.generated, "size": u.context }));
             }
             s.history
                 .lock()
@@ -1011,6 +1167,8 @@ impl Inner {
                 break;
             }
             let mut results = Vec::new();
+            let mut finish = None;
+            let mut failed_now = Vec::new();
             for call in calls {
                 let n = s.calls.fetch_add(1, Ordering::SeqCst);
                 let id = format!("t{}-{n}", s.key);
@@ -1050,15 +1208,30 @@ impl Inner {
                 let content = match &out.diff {
                     Some(d) if out.ok => json!([d]),
                     _ => {
-                        json!([{ "type": "content", "content": { "type": "text", "text": clip(&out.text, FOR_PAGE) } }])
+                        let page = out.page.as_deref().unwrap_or(&out.text);
+                        json!([{ "type": "content", "content": { "type": "text", "text": clip(page, FOR_PAGE) } }])
                     }
                 };
                 s.update(
                     json!({ "sessionUpdate": "tool_call_update", "toolCallId": id,
                     "status": if out.ok { "completed" } else { "failed" }, "content": content }),
                 );
-                results.push(clip(&out.text, FOR_MODEL));
+                if out.finish.is_some() {
+                    finish = out.finish;
+                }
+                let mut text = clip(&Self::name_long(&s, out.text, None), FOR_MODEL);
+                if !out.ok {
+                    let key = (call.name.clone(), call.args.to_string());
+                    // A small model repeats a failing call word for word until
+                    // the turn runs out; say so where it reads.
+                    if failed.contains(&key) {
+                        text.push_str("\n\nThis is the same call that failed just before, with the same error. Change the call, try another way, or tell the user what went wrong.");
+                    }
+                    failed_now.push(key);
+                }
+                results.push(text);
             }
+            failed = failed_now;
             if s.cancel.load(Ordering::SeqCst) {
                 stop = "cancelled";
                 break;
@@ -1072,10 +1245,22 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .push(json!({ "role": "user", "content": back }));
+            if let Some(answer) = finish {
+                s.update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": answer } }));
+                s.history
+                    .lock()
+                    .unwrap()
+                    .push(json!({ "role": "assistant", "content": answer }));
+                break;
+            }
         }
         s.busy.store(false, Ordering::SeqCst);
         s.cancel.store(false, Ordering::SeqCst);
-        let mut ev = json!({ "kind": "turn", "stopReason": stop });
+        let mut ev = json!({
+            "kind": "turn", "stopReason": stop,
+            "usage": { "inputTokens": read, "outputTokens": generated },
+            "ms": t0.elapsed().as_millis() as u64, "at": now_secs(),
+        });
         if let Some(e) = error {
             ev["error"] = e.into();
         }
@@ -1194,7 +1379,10 @@ impl Agents {
             })),
             busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+            repl: crate::repl::Repl::new(),
+            vars: Mutex::new(Vec::new()),
+            named: AtomicU32::new(0),
             answering: AtomicU64::new(0),
             thinking: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
@@ -1487,7 +1675,7 @@ mod tests {
             messages: Vec<Value>,
             _t: bool,
             send: Sink,
-        ) -> Pin<Box<dyn Future<Output = Res<()>> + Send>> {
+        ) -> Pin<Box<dyn Future<Output = Res<Usage>> + Send>> {
             self.1.lock().unwrap().push(messages);
             let next = self.0.lock().unwrap().remove(0);
             Box::pin(async move {
@@ -1497,7 +1685,7 @@ mod tests {
                         reasoning: String::new(),
                     });
                 }
-                Ok(())
+                Ok(Usage::default())
             })
         }
         fn stop(&self, _id: u64) {}
@@ -1519,6 +1707,79 @@ mod tests {
                 k => k.to_string(),
             })
             .collect()
+    }
+
+    /// The recursive way through a long message: the model reads its start,
+    /// works on the variable in JavaScript, asks itself about a part with
+    /// llm() and ends the turn with finish().
+    #[test]
+    fn a_long_message_is_a_variable_the_model_works_on_in_javascript() {
+        let dir = scratch("rlm");
+        let model = Arc::new(Scripted(
+            Mutex::new(vec![
+                "<tool_call>\n<function=run_js>\n<parameter=code>\nvar head = llm(\"sum up: \" + prompt.slice(0, 10));\nfinish(\"length \" + prompt.length + \", \" + head)\n</parameter>\n</function>\n</tool_call>",
+                "all x",
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let agents = Agents::new(model.clone(), Arc::new(|_, _| Ok(json!({}))), dir);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = agents
+                .http("POST", "/agent/open", &json!({}))
+                .await
+                .unwrap()["key"]
+                .as_u64()
+                .unwrap();
+            let long = "x".repeat(5000);
+            agents
+                .http(
+                    "POST",
+                    "/agent/prompt",
+                    &json!({ "key": key, "text": long }),
+                )
+                .await
+                .unwrap();
+            let mut after = 0;
+            let mut text = String::new();
+            loop {
+                let r = agents
+                    .http(
+                        "GET",
+                        &format!("/agent/events?key={key}&after={after}"),
+                        &json!({}),
+                    )
+                    .await
+                    .unwrap();
+                after = r["next"].as_u64().unwrap();
+                for e in r["events"].as_array().unwrap() {
+                    if e["update"]["sessionUpdate"] == "agent_message_chunk" {
+                        text.push_str(e["update"]["content"]["text"].as_str().unwrap());
+                    }
+                }
+                if kinds(&r).last().is_some_and(|k| k == "turn") {
+                    break;
+                }
+            }
+            assert_eq!(text, "length 5000, all x");
+        });
+        let calls = model.1.lock().unwrap();
+        // The model read the start and the name, not the 5000 characters.
+        let first = calls[0].last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            first.len() < 2200 && first.contains("prompt (and $1)"),
+            "{first}"
+        );
+        // llm() is a fresh context: the part and nothing else.
+        assert_eq!(
+            calls[1],
+            vec![json!({ "role": "user", "content": "sum up: xxxxxxxxxx" })]
+        );
+        assert_eq!(calls.len(), 2);
     }
 
     #[test]

@@ -86,17 +86,26 @@
 
     <section id="view-agent" class="view chat agent" hidden>
       <div class="agent-bar">
-        <select id="agent-pick" aria-label="Session"></select>
-        <button type="button" class="btn small" id="agent-end" hidden>End</button>
-      </div>
-      <div id="agent-opts" class="agent-opts" hidden></div>
-      <div id="agent-log" class="log" aria-live="polite"></div>
-      <form id="agent-composer" class="composer">
-        <textarea id="agent-input" rows="1" placeholder="Ask the agent" autocapitalize="sentences" enterkeyhint="enter"></textarea>
-        <button type="submit" class="send" aria-label="Send">
-          <svg class="i-send" viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-6z"/></svg>
-          <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
+        <button type="button" class="agent-title" id="agent-title" aria-haspopup="dialog">
+          <span class="agent-title-text"><b id="agent-title-text">New session</b><span id="agent-title-sub" class="faint"></span></span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
         </button>
+        <button type="button" class="icon line" id="agent-new" aria-label="New session"><svg viewBox="0 0 20 20"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+      </div>
+      <div id="agent-log" class="log" aria-live="polite"></div>
+      <form id="agent-composer" class="agent-composer">
+        <div class="agent-box">
+          <textarea id="agent-input" rows="1" placeholder="Message the agent" autocapitalize="sentences" enterkeyhint="enter"></textarea>
+          <div class="agent-tools">
+            <button type="button" class="pill" id="agent-model" hidden></button>
+            <span class="spacer"></span>
+            <button type="submit" class="send" aria-label="Send">
+              <svg class="i-send" viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-6z"/></svg>
+              <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="agent-ctx" id="agent-ctx" hidden><span class="agent-ctx-bar"><i id="agent-ctx-fill"></i></span><span id="agent-ctx-text"></span></div>
       </form>
     </section>
 
@@ -108,6 +117,10 @@
         <label id="local-backend-row" hidden><span class="label">Compute</span>
           <select id="local-backend"></select>
         </label>
+        <label id="local-context-row" hidden><span class="label">Context</span>
+          <select id="local-context"></select>
+        </label>
+        <p class="muted small" id="local-context-hint" hidden>How long a chat or an agent session can get. A longer context takes more memory; a model loaded with llama.cpp loads again.</p>
       </div>
       <div class="card stack">
         <h2>Models</h2>
@@ -160,6 +173,7 @@
 
   <dialog id="menu">
     <form method="dialog" class="stack">
+      <div class="stack" id="menu-chat">
       <h2>Chat</h2>
       <label><span class="label">Thinking</span>
         <select id="effort">
@@ -180,11 +194,24 @@
       </div>
       <label class="check"><input type="checkbox" id="keep"> Keep this chat on the phone</label>
       <button class="btn" id="clear" value="clear">New chat</button>
+      </div>
       <h2 id="menu-server-title">Server</h2>
       <div class="muted small" id="menu-server"></div>
       <button type="button" class="btn" id="switch" hidden>Run on this phone</button>
       <button type="button" class="btn danger" id="forget">Disconnect</button>
       <button class="btn" value="close">Close</button>
+    </form>
+  </dialog>
+
+  <dialog id="agent-sheet">
+    <form method="dialog" class="stack">
+      <div class="row"><h2>Sessions</h2><span class="spacer"></span><button class="link" value="close">Close</button></div>
+      <div id="agent-sessions" class="list"></div>
+      <div id="agent-sheet-opts" class="stack"></div>
+      <label id="agent-mcp-row" hidden><span class="label">MCP servers for new sessions, one per line: the address, then a token if it needs one</span>
+        <textarea id="agent-mcp" rows="3" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/mcp"></textarea>
+      </label>
+      <button type="button" class="btn danger" id="agent-end" hidden>End this session</button>
     </form>
   </dialog>
 

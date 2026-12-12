@@ -47,6 +47,7 @@ flate2 = "1"
 tar = "0.4"
 minisign-verify = "0.2"
 base64 = "0.22"
+rquickjs = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -57,6 +58,11 @@ tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
+
+# rquickjs ships no prebuilt bindings for Android: bindgen makes them at build
+# time from the NDK's headers (README, "Build the Android app").
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

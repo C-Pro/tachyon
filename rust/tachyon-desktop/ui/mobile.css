@@ -147,11 +147,35 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 /* Flex, not the chat's grid: the options row comes and goes. */
 .view.chat.agent { display: flex; flex-direction: column; }
 .view.chat.agent .log { flex: 1; min-height: 0; }
-.agent-bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface); }
-.agent-bar select { flex: 1; min-width: 0; padding: 8px 10px; }
-.agent-opts { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
-.agent-opts label { flex: 1 1 120px; min-width: 0; }
-.agent-opts select { padding: 6px 8px; font-size: 14px; }
+.agent-bar { display: flex; align-items: center; gap: var(--space-1); padding: 4px var(--space-2) 4px var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface); }
+.agent-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--ink); padding: 6px 4px; text-align: left; border-radius: var(--radius-md); }
+.agent-title:active { background: var(--surface-hover); }
+.agent-title-text { display: grid; min-width: 0; }
+.agent-title-text b { font: 600 15px/20px var(--font-sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-title-text span { font: var(--text-small); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-title svg, .icon.line svg { width: 18px; height: 18px; fill: none; stroke: var(--ink-muted); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+/* The composer is one card: the text, then the model and the send button. */
+.agent-composer { padding: var(--space-2) var(--space-3); background: var(--bg); }
+body:not(.no-tabs) .agent-composer { padding-bottom: var(--space-2); }
+.agent-box { display: grid; gap: 4px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); }
+.agent-box:focus-within { border-color: var(--focus); }
+.agent-box textarea { border: 0; background: none; padding: 6px 8px 2px 0; border-radius: 0; resize: none; max-height: 40dvh; outline: none; }
+.agent-tools { display: flex; align-items: center; gap: var(--space-2); }
+.pill { min-width: 0; max-width: 75%; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-raised); color: var(--ink-muted); font: 600 13px/18px var(--font-sans); padding: 7px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pill:active { background: var(--surface-hover); }
+.agent-box .send { width: 40px; height: 40px; }
+.agent-composer .send .i-stop, .agent-composer.busy .send .i-send { display: none; }
+.agent-composer.busy .send .i-stop { display: block; }
+.agent-ctx { display: flex; align-items: center; gap: var(--space-2); padding: 6px 12px 0; color: var(--ink-faint); font: var(--text-small); font-variant-numeric: tabular-nums; }
+.agent-ctx-bar { flex: 1; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.agent-ctx-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+.agent-ctx.full .agent-ctx-bar i { background: var(--signal-warn); }
+.agent-empty { display: grid; gap: var(--space-3); padding: 18dvh var(--space-2) 0; }
+.agent-hello { font: 600 22px/28px var(--font-sans); }
+.agent-suggest { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.agent-suggest .pill { max-width: 100%; color: var(--ink); font-weight: 500; }
+.session.on { border-color: var(--accent); }
+.session .faint { font: var(--text-small); }
 #agent-log { --agent-pad: var(--space-4); gap: var(--space-2); }
 #agent-log .msg { max-width: 100%; padding: 0; border: 0; border-radius: 0; background: none; }
 #agent-log .msg.user { justify-self: end; max-width: 92%; }

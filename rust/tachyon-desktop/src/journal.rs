@@ -87,6 +87,13 @@ impl Journal {
     }
 }
 
+/// Seconds since the Unix epoch, for event times.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

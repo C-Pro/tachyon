@@ -296,13 +296,18 @@ Events, by `kind`: `opened` (first: `info.agent` and `info.session` with its
 `configOptions`), `prompt` (`text`), `update` (an ACP `session/update` as
 `update`, less tool calls' `rawOutput`), `permission` (`id`, `toolCall`,
 `options`), `answered` (`id`, `option`), `turn` (`stopReason` and `usage`,
-or `error`) and `exit` (`code`, `stderr`: the agent stopped). A session ends
+or `error`; `ms`, how long the turn took, and `at`, Unix seconds when it
+ended) and `exit` (`code`, `stderr`: the agent stopped). A session ends
 with the app, and with `close`.
 
 The Android app's own agent, on the phone's model, answers the same calls and
 writes the same events inside the app (no HTTP), and two more: `status`
 (`text`: what it does now, such as loading the model; empty when done) and
-`note` (`level`, `text`: such as an MCP server that did not answer). Its
+`note` (`level`, `text`: such as an MCP server that did not answer). After
+each model call it sends a `usage_update` (`used`: tokens the call held,
+`size`: the context), and its `turn` `usage` counts `inputTokens` (prompt
+tokens read, those from the cache left out) and `outputTokens` over the
+turn. Its `run_js` tool calls have kind `execute`. Its
 `open` also takes `mcp` (MCP server lines, `URL [token]`) and `now` (the
 phone's local time, for the system prompt). See the desktop app's README,
 "Phone agent".

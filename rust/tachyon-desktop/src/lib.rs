@@ -51,6 +51,8 @@ mod mobile;
 mod phone_agent;
 #[cfg(desktop)]
 mod quick;
+#[cfg_attr(desktop, allow(dead_code))]
+mod repl;
 #[cfg(desktop)]
 mod server;
 #[cfg(desktop)]

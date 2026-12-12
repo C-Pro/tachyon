@@ -402,6 +402,7 @@ pub fn run() {
             phone_stop,
             crate::local::phone_local_state,
             crate::local::phone_local_backend,
+            crate::local::phone_local_context,
             crate::local::phone_local_download,
             crate::local::phone_local_cancel,
             crate::local::phone_local_delete,
