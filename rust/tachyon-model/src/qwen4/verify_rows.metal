@@ -20,6 +20,40 @@ struct TqVQmv {
 
 // `tq_qmv_rows<K>` of fused.metal for the first `nrows` of K input vectors
 // (the rest read row `nrows - 1` and store nothing).
+// MLX's 4-bit `qdot` of one weight row's block against K input vectors: the
+// codes are loaded and unpacked once, and each vector's value is computed as
+// `qdot` computes it (the same products, summed in the same order), so a
+// vector's bits are those of `qdot`. `add[r]` is `qdot`'s value for vector r.
+template <int K, int values_per_thread>
+METAL_FUNC void tq_qdot4_many(
+    const device uint8_t* w,
+    thread float (&x_thread)[K][values_per_thread],
+    float scale,
+    float bias,
+    thread float (&sum)[K],
+    thread float (&add)[K]) {
+  const device uint16_t* ws = (const device uint16_t*)w;
+  float accum[K];
+  for (int r = 0; r < K; r++) {
+    accum[r] = 0;
+  }
+  for (int i = 0; i < (values_per_thread / 4); i++) {
+    const uint16_t q = ws[i];
+    const float q0 = float(q & 0x000f);
+    const float q1 = float(q & 0x00f0);
+    const float q2 = float(q & 0x0f00);
+    const float q3 = float(q & 0xf000);
+    for (int r = 0; r < K; r++) {
+      accum[r] +=
+          (x_thread[r][4 * i] * q0 + x_thread[r][4 * i + 1] * q1 +
+           x_thread[r][4 * i + 2] * q2 + x_thread[r][4 * i + 3] * q3);
+    }
+  }
+  for (int r = 0; r < K; r++) {
+    add[r] = scale * accum[r] + sum[r] * bias;
+  }
+}
+
 template <int K>
 METAL_FUNC void tq_vqmv_chunk(
     const device uint32_t* w,
@@ -74,9 +108,10 @@ METAL_FUNC void tq_vqmv_chunk(
       const device uint8_t* wl = ws + src * in_vec_size_w;
       float s = scales[src * in_vec_size_g];
       float b = biases[src * in_vec_size_g];
+      float add[K];
+      tq_qdot4_many<K, values_per_thread>(wl, x_thread, s, b, sum, add);
       for (int r = 0; r < K; r++) {
-        result[r][row] +=
-            qdot<float, values_per_thread, bits>(wl, x_thread[r], s, b, sum[r]);
+        result[r][row] += add[r];
       }
     }
     ws += block_size * bytes_per_pack / pack_factor;
@@ -155,9 +190,10 @@ METAL_FUNC void tq_vrows4(
       const device uint8_t* wl = ws + row * in_vec_size_w;
       float s = scales[row * in_vec_size_g];
       float b = biases[row * in_vec_size_g];
+      float add[K];
+      tq_qdot4_many<K, values_per_thread>(wl, x_thread, s, b, sum, add);
       for (int r = 0; r < K; r++) {
-        result[r * 4 + row] +=
-            qdot<float, values_per_thread, bits>(wl, x_thread[r], s, b, sum[r]);
+        result[r * 4 + row] += add[r];
       }
     }
     ws += block_size * bytes_per_pack / pack_factor;
@@ -290,12 +326,12 @@ struct TqVMix {
   const int pos1 = pos0 + (npos > 1 ? 1 : 0);
 
   const int k = int(simd_gid) * block_size;
-  thread float xa[values_per_thread];
-  thread float xb[values_per_thread];
-  float sa = load_vector<bfloat16_t, float, values_per_thread, 4>(
-      x + size_t(pos0) * in_vec_size + k + simd_lid * values_per_thread, xa);
-  float sb = load_vector<bfloat16_t, float, values_per_thread, 4>(
-      x + size_t(pos1) * in_vec_size + k + simd_lid * values_per_thread, xb);
+  thread float xab[2][values_per_thread];
+  float sab[2];
+  sab[0] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+      x + size_t(pos0) * in_vec_size + k + simd_lid * values_per_thread, xab[0]);
+  sab[1] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+      x + size_t(pos1) * in_vec_size + k + simd_lid * values_per_thread, xab[1]);
   for (int row = 0; row < R; row++) {
     const int src = out_row + min(row, last_row);
     const device uint8_t* wl =
@@ -303,10 +339,10 @@ struct TqVMix {
     const int group = src * row_g + k / 64 + simd_lid / 4;
     float s = scales[group];
     float b = biases[group];
-    parts[(simd_gid * SIMD_SIZE + simd_lid) * R + row] =
-        qdot<float, values_per_thread, 4>(wl, xa, s, b, sa);
-    parts[half_parts + (simd_gid * SIMD_SIZE + simd_lid) * R + row] =
-        qdot<float, values_per_thread, 4>(wl, xb, s, b, sb);
+    float add[2];
+    tq_qdot4_many<2, values_per_thread>(wl, xab, s, b, sab, add);
+    parts[(simd_gid * SIMD_SIZE + simd_lid) * R + row] = add[0];
+    parts[half_parts + (simd_gid * SIMD_SIZE + simd_lid) * R + row] = add[1];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -356,28 +392,35 @@ struct TqVMix {
   const int row_w = p.lowrank / 2;
   const int row_g = p.lowrank / 64;
 
+  const int npos = min(4, p.positions - int(tid.x) * 4);
+  thread float x_thread[4][values_per_thread];
+  float sum[4];
   for (int j = 0; j < 4; j++) {
-    const int pos = int(tid.x) * 4 + j;
-    if (pos >= p.positions) {
-      break;
-    }
-    const device bfloat16_t* lowp = low + pos * p.lowrank;
-    const device bfloat16_t* normp = normed + pos * p.streams * p.hidden;
-    thread float x_thread[values_per_thread];
-    float sum = load_vector<bfloat16_t, float, values_per_thread, 4>(
-        lowp + simd_lid * values_per_thread, x_thread);
-    thread float result[R];
-    for (int r = 0; r < R; r++) {
-      const int src = (r % 4) * p.hidden + min(col0 + r / 4, p.hidden - 1);
-      const device uint8_t* wl =
-          (const device uint8_t*)w + src * row_w + simd_lid * 4;
-      const int group = src * row_g + simd_lid / 8;
-      float s = scales[group];
-      float b = biases[group];
+    const int pos = int(tid.x) * 4 + min(j, npos - 1);
+    sum[j] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+        low + pos * p.lowrank + simd_lid * values_per_thread, x_thread[j]);
+  }
+  thread float results[4][R];
+  for (int r = 0; r < R; r++) {
+    const int src = (r % 4) * p.hidden + min(col0 + r / 4, p.hidden - 1);
+    const device uint8_t* wl =
+        (const device uint8_t*)w + src * row_w + simd_lid * 4;
+    const int group = src * row_g + simd_lid / 8;
+    float s = scales[group];
+    float b = biases[group];
+    float add[4];
+    tq_qdot4_many<4, values_per_thread>(wl, x_thread, s, b, sum, add);
+    for (int j = 0; j < 4; j++) {
       float acc = 0;
-      acc += qdot<float, values_per_thread, 4>(wl, x_thread, s, b, sum);
-      result[r] = simd_sum(acc);
+      acc += add[j];
+      results[j][r] = simd_sum(acc);
     }
+  }
+
+  for (int j = 0; j < npos; j++) {
+    const int pos = int(tid.x) * 4 + j;
+    const device bfloat16_t* normp = normed + pos * p.streams * p.hidden;
+    thread float* result = results[j];
 
     const int lane = min(int(simd_lid), R - 1);
     const int col = min(col0 + lane / 4, p.hidden - 1);
