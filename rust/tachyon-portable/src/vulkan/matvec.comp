@@ -1,5 +1,10 @@
 #version 450
 
+#ifdef MATVEC_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Input { float x[]; };
@@ -105,7 +110,11 @@ vec4 block_values(uint b, uint lane) {
 void main() {
     uint row = gl_WorkGroupID.x;
     uint batch = gl_WorkGroupID.y;
+#ifdef MATVEC_SHUFFLE
+    uint lane = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
     uint lane = gl_LocalInvocationID.x;
+#endif
     uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
     float sum = 0.0;
     uint base = batch * p.cols;
@@ -133,9 +142,18 @@ void main() {
     }
     partial[lane] = sum;
     barrier();
+#ifdef MATVEC_SHUFFLE
+    if (gl_SubgroupSize == 32 && lane < 32) sum += partial[lane + 32];
+    for (uint stride = gl_SubgroupSize / 2; stride > 0; stride >>= 1) {
+        float other = subgroupShuffleXor(sum, stride);
+        if (gl_SubgroupInvocationID < stride) sum += other;
+    }
+    if (lane == 0) y[batch * p.rows + row] = sum;
+#else
     for (uint stride = 32; stride > 0; stride >>= 1) {
         if (lane < stride) partial[lane] += partial[lane + stride];
         barrier();
     }
     if (lane == 0) y[batch * p.rows + row] = partial[0];
+#endif
 }

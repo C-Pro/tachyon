@@ -177,7 +177,8 @@ struct Runtime {
     }
 };
 
-bool init(Runtime &r, const unsigned char *spirv, size_t len, char *name, size_t name_cap) {
+bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned char *shuffle, size_t shuffle_len,
+          char *name, size_t name_cap) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.apiVersion = VK_API_VERSION_1_2;
@@ -231,6 +232,37 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, char *name, size_t
     di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
+    const char *control = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(r.physical, nullptr, &n, nullptr) != VK_SUCCESS)
+        return false;
+    std::vector<VkExtensionProperties> extensions(n);
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT full{};
+    full.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    if (vkEnumerateDeviceExtensionProperties(r.physical, nullptr, &n, extensions.data()) == VK_SUCCESS &&
+        std::any_of(extensions.begin(), extensions.end(),
+                    [&](const auto &e) { return !std::strcmp(e.extensionName, control); })) {
+        VkPhysicalDeviceSubgroupProperties sub{};
+        sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &sub;
+        vkGetPhysicalDeviceProperties2(r.physical, &props);
+        VkPhysicalDeviceFeatures2 features{};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &full;
+        vkGetPhysicalDeviceFeatures2(r.physical, &features);
+        constexpr auto ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        if (full.computeFullSubgroups && (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+            (sub.supportedOperations & ops) == ops && (sub.subgroupSize == 32 || sub.subgroupSize == 64)) {
+            full.subgroupSizeControl = VK_FALSE;
+            di.enabledExtensionCount = 1;
+            di.ppEnabledExtensionNames = &control;
+            di.pNext = &full;
+            spirv = shuffle;
+            len = shuffle_len;
+        }
+    }
     if (vkCreateDevice(r.physical, &di, nullptr, &r.device) != VK_SUCCESS)
         return false;
     vkGetDeviceQueue(r.device, family, 0, &r.queue);
@@ -268,6 +300,8 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, char *name, size_t
     VkPipelineShaderStageCreateInfo stage{};
     stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    if (spirv == shuffle)
+        stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
     stage.module = shader;
     stage.pName = "main";
     VkComputePipelineCreateInfo pi{};
@@ -323,16 +357,17 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, char *name, size_t
 }
 } // namespace
 
-extern "C" void *tv_create(const unsigned char *spirv, size_t len, char *name, size_t name_cap, char *error,
+extern "C" void *tv_create(const unsigned char *spirv, size_t len, const unsigned char *shuffle, size_t shuffle_len,
+          char *name, size_t name_cap, char *error,
                            size_t cap) {
-    if (!spirv || !len || len % 4) {
+    if (!spirv || !len || len % 4 || !shuffle || !shuffle_len || shuffle_len % 4) {
         message(error, cap, "Invalid SPIR-V");
         return nullptr;
     }
     Runtime *r = nullptr;
     try {
         r = new Runtime;
-        if (init(*r, spirv, len, name, name_cap))
+        if (init(*r, spirv, len, shuffle, shuffle_len, name, name_cap))
             return r;
     } catch (...) {
     }

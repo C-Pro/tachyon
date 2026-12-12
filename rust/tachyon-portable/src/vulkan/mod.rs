@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn tv_create(
         code: *const u8,
         len: usize,
+        shuffle: *const u8,
+        shuffle_len: usize,
         name: *mut c_char,
         name_cap: usize,
         err: *mut c_char,
@@ -82,6 +84,7 @@ fn message(bytes: &[u8]) -> String {
 impl Vulkan {
     pub(crate) fn new() -> Result<Self, Error> {
         let code = include_bytes!(concat!(env!("OUT_DIR"), "/matvec.spv"));
+        let shuffle = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_shuffle.spv"));
         let mut name = [0u8; 256];
         let mut err = [0u8; 512];
         // SAFETY: all buffers are live for this call and their lengths are supplied.
@@ -89,6 +92,8 @@ impl Vulkan {
             tv_create(
                 code.as_ptr(),
                 code.len(),
+                shuffle.as_ptr(),
+                shuffle.len(),
                 name.as_mut_ptr().cast(),
                 name.len(),
                 err.as_mut_ptr().cast(),
