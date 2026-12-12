@@ -365,11 +365,13 @@ struct Ctx {
 };
 
 // `ZayaRMSNorm`: f32 statistics, the f32 product rounded to bf16, then the
-// bf16 weight. With TACHYON_TORCH_FUSED_NORM=1 one fused op that multiplies
-// the weight before the rounding.
+// bf16 weight. With TACHYON_TORCH_FUSED_NORM=1 one fused op normalizes and
+// rounds, and the weight follows it, as in the reference: given the weight,
+// the fused op multiplies before rounding and moves a quarter of the values
+// by a bf16 step.
 Tensor rms(const MI& m, const Tensor& x, const Tensor& w) {
   if (m.fused_norm) {
-    return at::rms_norm(x, {x.size(-1)}, w, m.eps);
+    return w * at::rms_norm(x, {x.size(-1)}, std::nullopt, m.eps);
   }
   auto xf = x.to(at::kFloat);
   auto var = xf.pow(2).mean(-1, true);
