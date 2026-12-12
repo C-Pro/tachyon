@@ -96,9 +96,16 @@ pub trait DecodeGraph {
         false
     }
 
-    /// Move the request just prefilled aside (its cache, sequence, device
-    /// sampler and any step submitted ahead), leaving the graph free for the
-    /// next prefill. Returns the parked request's id.
+    /// Whether a request prefilled now decodes with speculative rounds, which
+    /// a batch does not run: a parked request decodes one token a step.
+    fn drafts(&self) -> bool {
+        false
+    }
+
+    /// Move the request just prefilled, or one decoding alone, aside (its
+    /// cache, sequence, device sampler and any step submitted ahead), leaving
+    /// the graph free for the next prefill. Returns the parked request's id.
+    /// A drafting request stops drafting: it goes on one token a step.
     fn park(&mut self) -> Result<u64, Error> {
         Err(Error::InvalidConfig(
             "batching is not supported by this graph".into(),

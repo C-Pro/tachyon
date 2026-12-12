@@ -71,17 +71,6 @@ fn ids_of(v: &Value) -> Vec<u32> {
 }
 
 impl ZayaConfig {
-    /// Whether `config.json` in `dir` names a ZAYA model.
-    pub fn is_zaya_dir(dir: &Path) -> bool {
-        let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
-            return false;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            return false;
-        };
-        v.get("model_type").and_then(Value::as_str) == Some("zaya")
-    }
-
     pub fn from_dir(dir: &Path) -> Result<Self, Error> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
@@ -103,6 +92,8 @@ impl ZayaConfig {
     pub fn from_json_str(text: &str) -> Result<Self, Error> {
         let v: Value = serde_json::from_str(text)
             .map_err(|e| Error::InvalidConfig(format!("zaya config: {e}")))?;
+        tachyon_core::architecture::require(&v, &[tachyon_core::architecture::Architecture::Zaya])
+            .map_err(Error::InvalidConfig)?;
         if v.get("model_type").and_then(Value::as_str) != Some("zaya") {
             return Err(Error::InvalidConfig(
                 "zaya config: model_type is not zaya".into(),

@@ -19,7 +19,7 @@ use std::time::Instant;
 use tachyon_core::DType;
 use tachyon_core::Error;
 use tachyon_mlx::MlxArray;
-use tachyon_model::qwen4::{Ablation, Cache, Model, Mtp, MtpCache, Verified};
+use tachyon_model::qwen4::{Ablation, Cache, DflashCache, Model, Mtp, MtpCache, Verified};
 use tachyon_model::tokenizer::Tokenizer;
 
 use crate::dflash_rounds::{DflashRounds, Drafter};
@@ -318,6 +318,12 @@ struct PrefixSnapshot<C = Cache> {
     /// computed: a prompt continues only from a snapshot of its own mode.
     ablated: bool,
     cache: C,
+    /// The DFlash draft's context when the snapshot was taken during a
+    /// DFlash prefill: a request that continues from the snapshot drafts
+    /// with the window before it, as the request that stored it did, instead
+    /// of from an empty context. Acceptance only, never output. Sharing the
+    /// arrays, it holds at most the draft's window (2048 positions).
+    draft: Option<DflashCache>,
 }
 
 impl<C> PrefixSnapshot<C> {
@@ -381,6 +387,9 @@ pub struct ModelGraph {
     /// What the last prefill found in the store.
     report: Option<PrefixReport>,
     prefix_enabled: bool,
+    /// `TACHYON_PREFIX_LIVE`: a prompt that extends the whole sequence the
+    /// graph still holds goes on from the live cache ([`Self::live_prefix`]).
+    prefix_live: bool,
     prefix_slots: usize,
     /// Prefill chunk size (`TACHYON_PREFILL_CHUNK`). The prompt's
     /// [`ChunkPlan`] chunks each segment between split points by it;
@@ -462,6 +471,8 @@ impl ModelGraph {
             tombs: Default::default(),
             report: None,
             prefix_enabled,
+            prefix_live: prefix_enabled
+                && std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1"),
             prefix_slots,
             prefill_chunk,
             prefix_every,
@@ -1053,6 +1064,7 @@ impl ModelGraph {
         splits: &[usize],
         kind: SnapKind,
         usage: PrefixUse,
+        draft: Option<DflashCache>,
     ) {
         if !self.prefix_enabled || tokens.is_empty() || usage == PrefixUse::ReadOnly {
             return;
@@ -1060,6 +1072,7 @@ impl ModelGraph {
         let Ok(cache) = self.cache.try_clone() else {
             return;
         };
+        let draft = draft.filter(|d| d.len == tokens.len());
         store_for_request(
             &mut self.prefix,
             &mut self.tombs,
@@ -1070,11 +1083,48 @@ impl ModelGraph {
                 tip: kind == SnapKind::Tip,
                 ablated: self.ablation_on,
                 cache,
+                draft,
             },
             self.prefix_budget,
             self.prefix_slots,
             usage,
         );
+    }
+
+    /// `TACHYON_PREFIX_LIVE`: when `tokens` extends the whole sequence the
+    /// graph still holds (the previous request's prompt and every token it
+    /// fed back), settle that request's speculative state and keep the live
+    /// cache as the prefix, with the draft's context if `capture`: an agent's
+    /// next turn then prefills only what follows the reply, not the reply
+    /// again. Returns the reused length and the draft context.
+    ///
+    /// Not exact against a cold run: the reply's rows keep the bits of the
+    /// steps that decoded them, not a prefill's. Off without the switch, with
+    /// the abliteration sidecar on and under probe edits.
+    fn live_prefix(
+        &mut self,
+        tokens: &[u32],
+        capture: bool,
+    ) -> Result<Option<(usize, Option<DflashCache>)>, Error> {
+        let held = self.tokens.len();
+        if !self.prefix_live
+            || held == 0
+            || tokens.len() <= held
+            || self.ablation_on
+            || !tachyon_model::probe::edits().is_empty()
+            || !tokens.starts_with(&self.tokens)
+        {
+            return Ok(None);
+        }
+        self.settle();
+        if self.cache.len != held {
+            return Ok(None);
+        }
+        let draft = match dflash_of(&mut self.rounds, capture) {
+            Some(d) => d.live_context(held)?,
+            None => None,
+        };
+        Ok(Some((held, draft)))
     }
 
     /// Make snapshot `i` the most recently used.
@@ -1146,6 +1196,7 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
+        let live = self.live_prefix(tokens, capture)?;
         self.ahead = None;
         let usage = std::mem::take(&mut self.prefix_use);
         if let Some(spec) = &mut self.spec {
@@ -1175,12 +1226,20 @@ impl ModelGraph {
         let mut prefix_len = 0usize;
         let mut done = false;
         let mut source = "none";
+        let mut hit_draft: Option<DflashCache> = None;
         let mut hit_kind = HitKind::None;
         let (store_snapshots, store_tokens) = (
             self.prefix.len(),
             self.prefix.iter().map(|s| s.tokens.len()).sum::<usize>(),
         );
-        if self.prefix_enabled && split > 0 {
+        if let Some((len, draft)) = live {
+            prefix_len = len;
+            self.prefix_hit = len;
+            hit_kind = HitKind::Live;
+            hit_draft = draft;
+            done = true;
+            source = "live";
+        } else if self.prefix_enabled && split > 0 {
             if let Some(i) = self.prefix.iter().position(|s| {
                 s.anchor
                     && s.ablated == self.ablation_on
@@ -1194,6 +1253,7 @@ impl ModelGraph {
                 self.touch_prefix(i);
                 let snap = self.prefix.last().expect("touched");
                 self.cache = snap.cache.try_clone()?;
+                hit_draft = snap.draft.clone();
                 prefix_len = snap.tokens.len();
                 hit_kind = snap.kind().hit_kind();
                 self.prefix_hit = prefix_len;
@@ -1208,7 +1268,9 @@ impl ModelGraph {
                 } else {
                     SnapKind::at(&plan, len)
                 };
-                self.remember_prefix(&tokens[..len], plan.splits_below(len), kind, usage);
+                // The disk keeps no draft context.
+                hit_draft = None;
+                self.remember_prefix(&tokens[..len], plan.splits_below(len), kind, usage, None);
                 hit_kind = HitKind::Disk;
                 done = true;
                 source = "disk";
@@ -1249,7 +1311,7 @@ impl ModelGraph {
             self.prefix_hit = 0;
         }
         if let Some(d) = dflash_of(&mut self.rounds, capture) {
-            d.start_prefill(tokens, if done { prefix_len } else { 0 });
+            d.start_prefill_from(tokens, if done { prefix_len } else { 0 }, hit_draft);
         }
         // Reserve full-attention KV for the whole prompt plus decode headroom
         // once: prefill chunks then write in place instead of growing (and
@@ -1346,7 +1408,8 @@ impl ModelGraph {
                 let snapshot = if plan.snapshot_after(&chunk, self.prefix_every) {
                     let s0 = t0.map(|_| Instant::now());
                     let kind = SnapKind::at(&plan, at);
-                    self.remember_prefix(&tokens[..at], plan.splits_below(at), kind, usage);
+                    let draft = dflash_of(&mut self.rounds, capture).map(|d| d.context().clone());
+                    self.remember_prefix(&tokens[..at], plan.splits_below(at), kind, usage, draft);
                     s0.map(|s0| (at, self.snapshot_bytes(at), ms_since(s0)))
                 } else {
                     None
@@ -1700,9 +1763,12 @@ impl DecodeGraph for ModelGraph {
 
     fn batch_supported(&self) -> bool {
         self.spec.is_none()
-            && self.rounds.is_none()
             && self.model.batch_supported()
             && (!self.lookahead || self.model.batch_device_supported())
+    }
+
+    fn drafts(&self) -> bool {
+        self.rounds.is_some()
     }
 
     fn park(&mut self) -> Result<u64, Error> {
@@ -1713,6 +1779,16 @@ impl DecodeGraph for ModelGraph {
         }
         if self.tokens.is_empty() {
             return Err(Error::InvalidConfig("park before prefill".into()));
+        }
+        if let Some(r) = &mut self.rounds {
+            // Drafting stops: the cache drops the last round's positions the
+            // caller has not passed back, and a sampled request's sampler
+            // goes to the device, as when the caller leaves the drafted path.
+            let sampler = r.inner.take_sampler();
+            self.settle();
+            if let Some(s) = sampler {
+                self.sampler = Some(s.into_device()?);
+            }
         }
         let id = self.next_parked;
         self.next_parked += 1;
@@ -2557,6 +2633,7 @@ mod tests {
             tip: true,
             ablated,
             cache: (),
+            draft: None,
         }
     }
 
@@ -2747,6 +2824,7 @@ mod tests {
                         tip: kind == SnapKind::Tip,
                         ablated: false,
                         cache: (),
+                        draft: None,
                     };
                     if self.legacy {
                         store_snapshot_with(
