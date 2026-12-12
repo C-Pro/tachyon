@@ -938,11 +938,7 @@ impl TorchGraph {
                 anchor,
                 &mut out,
             ))?;
-            Ok(DflashBlock {
-                candidates: out.cands,
-                scores: out.scores,
-                drafts: Vec::new(),
-            })
+            Ok(self.block_of(&mut out))
         }
         #[cfg(not(tachyon_torch))]
         {

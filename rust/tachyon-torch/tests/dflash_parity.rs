@@ -133,3 +133,68 @@ fn torch_target_and_draft_follow_mlx() {
         "{same} of {total} proposed tokens match the MLX draft"
     );
 }
+
+// Real-size reference: the MLX draft's block on the actual checkpoint, written
+// on a Mac and checked against the torch draft on a GPU box (both opt-in, they
+// load the 35B model):
+//   TACHYON_RUN_QWEN4=1 TACHYON_QWEN4_DIR=<ckpt> TACHYON_DFLASH_DIR=<draft> \
+//     TACHYON_DFLASH_REF=<dir> cargo test -p tachyon-torch --features mlx --test dflash_parity \
+//     -- --ignored --test-threads=1 real_reference_write
+//   the box then runs `--test dflash_real` (same variables, TACHYON_TORCH_DEVICE=cuda)
+
+fn real_env() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if std::env::var("TACHYON_RUN_QWEN4").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let get = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    Some((
+        get("TACHYON_QWEN4_DIR")?,
+        get("TACHYON_DFLASH_DIR")?,
+        get("TACHYON_DFLASH_REF")?,
+    ))
+}
+
+/// Token ids of the box benchmarks' chat prompts (`;` separated lists).
+fn chat_prompts() -> Vec<Vec<u32>> {
+    let text = std::env::var("TACHYON_PROMPT_IDS").expect("TACHYON_PROMPT_IDS");
+    text.split(';')
+        .map(|l| l.split(',').map(|t| t.trim().parse().unwrap()).collect())
+        .collect()
+}
+
+#[test]
+#[ignore = "loads the 35B checkpoint"]
+fn real_reference_write() {
+    let Some((ckpt, draft_dir, out)) = real_env() else {
+        eprintln!("SKIP: set TACHYON_RUN_QWEN4=1 and the directories");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let model = Model::load_dir(&ckpt).expect("mlx model");
+    let draft = Dflash::load(&draft_dir, &model.cfg).expect("mlx draft");
+    let capture = draft.cfg.capture_layers();
+    let mut meta = Vec::new();
+    for (i, tokens) in chat_prompts().iter().enumerate() {
+        let mut cache = model.new_cache();
+        let (logits, aux) =
+            capture_aux(&capture, || model.forward_cached_last(&mut cache, tokens)).unwrap();
+        let first = argmax_rows(&logits).unwrap()[0];
+        let mut dcache = draft.new_cache();
+        draft.append_context(&mut dcache, &aux).unwrap();
+        let want = draft.propose(&model, &dcache, first).unwrap();
+        let rows: Vec<f32> = aux.to_vec_f32().unwrap();
+        let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out.join(format!("aux{i}.f32")), bytes).unwrap();
+        let cands: Vec<u32> = want.candidates.iter().flatten().copied().collect();
+        eprintln!(
+            "prompt {i}: {} tokens, first {first}, drafts {:?}",
+            tokens.len(),
+            want.tokens
+        );
+        meta.push(serde_json::json!({
+            "rows": tokens.len(), "first": first, "drafts": want.tokens,
+            "candidates": cands, "scores": want.scores,
+        }));
+    }
+    std::fs::write(out.join("ref.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+}

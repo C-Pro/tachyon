@@ -144,6 +144,14 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   decode as the MTP head applies; opt-in like it. The draft's maths follow the
   MLX implementation (`TACHYON_DFLASH`); `tests/dflash_parity.rs` checks both
   agree on the same context rows.
+  On an RTX 5090 (graph on, greedy chat, 160 tokens) a round costs about
+  `14.2 + 1.8 * K` ms for K verified proposals (a plain step is 12 ms; the
+  per-row part is the expert gather of `moe_rows`), so the whole block (K=7)
+  is slower than a short one: `TACHYON_TORCH_SPEC=3` is the best setting
+  measured, 132 tok/s against 83.5 plain (1.59x; 1.80x of plain with
+  `TACHYON_TORCH_FUSED_NORM=1`, 151 tok/s), K=7 gives 1.23x. The prefill cost
+  of the draft is 10..40 ms per request. The numbers are in the lab's
+  `gpu-opt/RESULTS.md` (part 4).
 
 ## Adding an accelerator
 

@@ -362,6 +362,27 @@ fn spec_run(
     if dflash {
         graph.set_spec_drafts(0)?;
     }
+    // Where the speculative stream leaves the plain one: how far the two
+    // tokens are apart in the logits of the shared prefix (an eager prefill),
+    // so a rounding-level tie can be told from a wrong round.
+    let diverge = if same < out.len().min(generated.len())
+        && std::env::var("TACHYON_SPEC_AUDIT").is_ok_and(|v| v == "1")
+    {
+        let mut ctx = prompt.to_vec();
+        ctx.extend(&out[..same]);
+        let logits = graph.prefill(&ctx)?;
+        let top = logits.iter().copied().fold(f32::MIN, f32::max);
+        let (plain_tok, spec_tok) = (generated[same] as usize, out[same] as usize);
+        serde_json::json!({
+            "at": same,
+            "plain_token": plain_tok,
+            "spec_token": spec_tok,
+            "plain_minus_spec_logit": logits[plain_tok] - logits[spec_tok],
+            "top_minus_spec_logit": top - logits[spec_tok],
+        })
+    } else {
+        serde_json::Value::Null
+    };
     let steady: Vec<f64> = rounds_ms.iter().skip(2).copied().collect();
     let mut sorted = rounds_ms.clone();
     sorted.sort_by(f64::total_cmp);
@@ -373,6 +394,7 @@ fn spec_run(
         "round_ms_steady": steady.iter().sum::<f64>() / steady.len().max(1) as f64,
         "accepted_per_round": accepted as f64 / rounds_ms.len().max(1) as f64,
         "same_prefix_as_plain": same,
+        "first_divergence": diverge,
         "tokens": out.len(),
     }))
 }
