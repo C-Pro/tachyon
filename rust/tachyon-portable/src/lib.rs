@@ -136,8 +136,11 @@ impl PortableGraph {
         mut dev: D,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
-        let cfg = Qwen4Config::from_dir(dir)?;
         let checkpoint = Checkpoint::open(dir)?;
+        let cfg = match checkpoint.qwen4_config()? {
+            Some(cfg) => cfg,
+            None => Qwen4Config::from_dir(dir)?,
+        };
         let model = Model::load(&checkpoint, cfg, &mut dev)?;
         let chunk = std::env::var("TACHYON_PORTABLE_CHUNK")
             .ok()
@@ -162,6 +165,10 @@ impl PortableGraph {
 
     pub fn config(&self) -> &Qwen4Config {
         self.run.config()
+    }
+
+    pub fn gguf_tokenizer(&self) -> Result<Option<tachyon_model::tokenizer::Tokenizer>, Error> {
+        self.checkpoint.gguf_tokenizer()
     }
 
     /// The backend name, as `--backend` takes it.

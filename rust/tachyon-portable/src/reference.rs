@@ -56,6 +56,14 @@ pub fn dequant_row(w: &Linear, r: usize, out: &mut [f32]) {
                 *o = load_f32(f.dtype, raw, r * k + j);
             }
         }
+        Weights::Gguf(g) => {
+            let bs = g.ty.block_size() as usize;
+            let bb = g.ty.block_bytes() as usize;
+            let row_bytes = (k / bs) * bb;
+            let raw = &g.bytes.as_slice()[r * row_bytes..(r + 1) * row_bytes];
+            tachyon_formats::dequantize_row_into(g.ty, raw, out)
+                .expect("GGUF weight dimensions were validated at load");
+        }
     }
 }
 
@@ -238,6 +246,7 @@ pub fn gdn(g: Gdn<'_>) {
         out,
         tokens,
         k_heads,
+        cyclic_heads,
         v_heads,
         k_dim,
         v_dim,
@@ -253,7 +262,7 @@ pub fn gdn(g: Gdn<'_>) {
         let vt = &v[t * v_heads * v_dim..(t + 1) * v_heads * v_dim];
         let ot = &mut out[t * v_heads * v_dim..(t + 1) * v_heads * v_dim];
         let run = |(h, (s, o)): (usize, (&mut [f32], &mut [f32]))| {
-            let kh = h / rep;
+            let kh = if cyclic_heads { h % k_heads } else { h / rep };
             let kv = &kt[kh * k_dim..(kh + 1) * k_dim];
             let qv = &qt[kh * k_dim..(kh + 1) * k_dim];
             let gt = decay[t * v_heads + h];
@@ -691,4 +700,35 @@ pub fn moe_routed(
         }
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+mod gdn_tests {
+    use super::*;
+
+    #[test]
+    fn value_head_order_survives_recurrent_updates() {
+        for (cyclic_heads, expected) in [
+            (true, [1., 2., 1., 2., 1., 2., 1., 2.]),
+            (false, [1., 1., 2., 2., 1., 1., 2., 2.]),
+        ] {
+            let mut out = [0.; 8];
+            gdn(Gdn {
+                state: &mut [0.; 4],
+                q: &[1., 2., 1., 2.],
+                k: &[1.; 4],
+                v: &[1.; 8],
+                decay: &[1.; 8],
+                beta: &[1., 1., 1., 1., 0., 0., 0., 0.],
+                out: &mut out,
+                tokens: 2,
+                k_heads: 2,
+                cyclic_heads,
+                v_heads: 4,
+                k_dim: 1,
+                v_dim: 1,
+            });
+            assert_eq!(out, expected);
+        }
+    }
 }

@@ -23,7 +23,7 @@ use crate::weights::{Access, advise};
 /// tables): it never reaches a device or kernel set.
 const HOST_ONLY: usize = usize::MAX;
 use crate::reference::dequant_row;
-use crate::weights::{Checkpoint, Tensor};
+use crate::weights::{Checkpoint, GgufTensor, Tensor};
 
 /// A device weight with its shape.
 struct Lin<W> {
@@ -145,6 +145,122 @@ struct Loader<'a, D: Device> {
 }
 
 impl<D: Device> Loader<'_, D> {
+    fn gguf_linear_from(&mut self, t: &GgufTensor) -> Result<Linear, Error> {
+        let (rows, cols, weights) = t.into_weights()?;
+        Ok(self.describe(rows, cols, weights))
+    }
+
+    fn gguf_host(&mut self, name: &str) -> Result<Linear, Error> {
+        let t = self.ck.get_gguf(name)?;
+        self.gguf_linear_from(&t)
+    }
+
+    fn gguf_prepare(&mut self, mut l: Linear, name: &str) -> Result<Lin<D::Weight>, Error> {
+        if self.resident {
+            l = l
+                .resident()
+                .map_err(|e| Error::Io(format!("{name}: copy into memory: {e}")))?;
+        }
+        self.prepare(l)
+    }
+
+    fn gguf_linear(&mut self, name: &str) -> Result<Lin<D::Weight>, Error> {
+        let l = self.gguf_host(name)?;
+        self.gguf_prepare(l, name)
+    }
+
+    fn gguf_experts(&mut self, name: &str, n: usize) -> Result<Vec<Linear>, Error> {
+        let t = self.ck.get_gguf(name)?;
+        if t.dims.get(2).copied() != Some(n) {
+            return Err(Error::InvalidConfig(format!(
+                "{}: dims {:?} for {n} experts",
+                t.name, t.dims
+            )));
+        }
+        (0..n)
+            .map(|e| self.gguf_linear_from(&t.select_expert(e)?))
+            .collect()
+    }
+
+    fn gguf_vector(&mut self, name: &str) -> Result<D::Buf, Error> {
+        let v = self.ck.get_gguf(name)?.to_f32()?;
+        self.dev.upload(&v)
+    }
+
+    fn gguf_conv(&mut self, name: &str, channels: usize, taps: usize) -> Result<D::Buf, Error> {
+        let t = self.ck.get_gguf(name)?;
+        if t.numel() != channels * taps || t.dims.as_slice() != [taps, channels] {
+            return Err(Error::InvalidConfig(format!(
+                "{name}: dims {:?}, expected [{taps}, {channels}]",
+                t.dims
+            )));
+        }
+        self.dev.upload(&t.to_f32()?)
+    }
+
+    fn gguf_gated(
+        &mut self,
+        norm_name: &str,
+        down_name: &str,
+        up_name: &str,
+        combine: bool,
+        c: &Qwen4Config,
+    ) -> Result<GatedRes<D>, Error> {
+        let g = GatedRes {
+            norm: self.gguf_vector(norm_name)?,
+            down: self.gguf_linear(down_name)?,
+            up: self.gguf_linear(up_name)?,
+            combine,
+        };
+        let want = c.lowrank + if combine { c.hc } else { 0 };
+        if g.down.rows != want || g.up.cols != c.lowrank || g.up.rows != c.hc * c.hidden {
+            return Err(Error::InvalidConfig(format!(
+                "{down_name}: mix weights [{}, {}] and [{}, {}] do not match lowrank {} hc {} hidden {}",
+                g.down.rows, g.down.cols, g.up.rows, g.up.cols, c.lowrank, c.hc, c.hidden
+            )));
+        }
+        Ok(g)
+    }
+
+    fn gguf_moe(&mut self, layer: usize, c: &Qwen4Config) -> Result<Moe<D>, Error> {
+        let p = format!("blk.{layer}");
+        let router = self
+            .ck
+            .get_gguf(&format!("{p}.ffn_gate_inp.weight"))?
+            .to_f32()?;
+        if router.len() != c.n_experts * c.hidden {
+            return Err(Error::InvalidConfig(format!(
+                "{p}.ffn_gate_inp.weight: {} values for {} experts x {}",
+                router.len(),
+                c.n_experts,
+                c.hidden
+            )));
+        }
+        let mut bank = ExpertBank {
+            layer,
+            router,
+            gate: self.gguf_experts(&format!("{p}.ffn_gate_exps.weight"), c.n_experts)?,
+            up: self.gguf_experts(&format!("{p}.ffn_up_exps.weight"), c.n_experts)?,
+            down: self.gguf_experts(&format!("{p}.ffn_down_exps.weight"), c.n_experts)?,
+            top_k: c.top_k,
+        };
+        for w in bank
+            .gate
+            .iter_mut()
+            .chain(&mut bank.up)
+            .chain(&mut bank.down)
+        {
+            w.id = self.next_id();
+        }
+        Ok(Moe {
+            experts: self.dev.experts(bank)?,
+            sh_gate: self.gguf_linear(&format!("{p}.ffn_gate_shexp.weight"))?,
+            sh_up: self.gguf_linear(&format!("{p}.ffn_up_shexp.weight"))?,
+            sh_down: self.gguf_linear(&format!("{p}.ffn_down_shexp.weight"))?,
+            sh_g: self.gguf_linear(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+        })
+    }
+
     fn quantized(&mut self, w: &Tensor, s: &Tensor, b: &Tensor) -> Result<Linear, Error> {
         let bad = |what: String| Error::InvalidConfig(format!("{}: {what}", w.name));
         if w.shape.len() != 2
@@ -366,11 +482,14 @@ impl<D: Device> Model<D> {
             )));
         }
         let (first, last) = (span.start == 0, span.end == c.n_layers);
-        if c.quant.mode != "affine" {
+        if c.quant.mode != "affine" && c.quant.mode != "gguf" {
             return Err(Error::InvalidConfig(format!(
-                "the portable backend reads affine-quantized checkpoints, got {:?}",
+                "the portable backend reads affine-quantized or GGUF checkpoints, got {:?}",
                 c.quant.mode
             )));
+        }
+        if ck.is_gguf() {
+            return Self::load_span_gguf(ck, cfg, dev, span);
         }
         if !c.n_heads.is_multiple_of(c.n_kv_heads)
             || !c
@@ -460,6 +579,159 @@ impl<D: Device> Model<D> {
                 moe,
                 attn_hc: ld.gated(&format!("{p}.attn_hyper_connection"), true, c)?,
                 mlp_hc: ld.gated(&format!("{p}.mlp_hyper_connection"), true, c)?,
+                ple,
+            });
+        }
+
+        let half = c.rope_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| (c.rope_theta as f64).powf(-2.0 * i as f64 / c.rope_dim as f64) as f32)
+            .collect();
+        let inv_freq = ld.dev.upload(&inv_freq)?;
+        let linears = ld.next_id;
+        let resident = ld.resident;
+        Ok(Self {
+            cfg,
+            embed,
+            lm_head,
+            mixer,
+            layers,
+            span,
+            inv_freq,
+            linears,
+            resident,
+        })
+    }
+
+    fn load_span_gguf(
+        ck: &Checkpoint,
+        cfg: Qwen4Config,
+        dev: &mut D,
+        span: Range<usize>,
+    ) -> Result<Self, Error> {
+        let c = &cfg;
+        if !c.n_heads.is_multiple_of(c.n_kv_heads)
+            || !c
+                .linear
+                .num_value_heads
+                .is_multiple_of(c.linear.num_key_heads)
+        {
+            return Err(Error::InvalidConfig("head counts do not divide".into()));
+        }
+        let (first, last) = (span.start == 0, span.end == c.n_layers);
+        let mut ld = Loader {
+            ck,
+            dev,
+            group: c.quant.group_size,
+            next_id: 0,
+            resident: prefetch::resident(),
+        };
+
+        let own_head = ck.has("output.weight");
+        let embed = if first || (last && !own_head) {
+            Some(ld.gguf_host("token_embd.weight")?)
+        } else {
+            None
+        };
+        let lm_head = match (&embed, last) {
+            (_, false) => None,
+            _ if own_head => Some(ld.gguf_linear("output.weight")?),
+            (Some(e), true) if c.tie_word_embeddings => Some(ld.prepare(e.clone())?),
+            _ => {
+                return Err(Error::InvalidConfig(
+                    "gguf checkpoint has no output.weight".into(),
+                ));
+            }
+        };
+        let embed = if first { embed } else { None };
+        if own_head
+            && prefetch::enabled()
+            && let Some(e) = &embed
+        {
+            advise(&e.ranges(), Access::Random);
+        }
+        let mixer = if last {
+            Some(ld.gguf_gated(
+                "output_hc_norm.weight",
+                "output_hc_down.weight",
+                "output_hc_up.weight",
+                false,
+                c,
+            )?)
+        } else {
+            None
+        };
+
+        let lin = &c.linear;
+        let qkv_dim =
+            2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
+        let z_dim = lin.num_value_heads * lin.value_head_dim;
+        let nv = lin.num_value_heads;
+        let mut layers = Vec::with_capacity(span.len());
+        for i in span.clone() {
+            let p = format!("blk.{i}");
+            let mixer = match c.layer_types[i] {
+                LayerType::FullAttention => Mixer::Attn(Attn {
+                    q: ld.gguf_linear(&format!("{p}.attn_q.weight"))?,
+                    k: ld.gguf_linear(&format!("{p}.attn_k.weight"))?,
+                    v: ld.gguf_linear(&format!("{p}.attn_v.weight"))?,
+                    o: ld.gguf_linear(&format!("{p}.attn_output.weight"))?,
+                    q_norm: ld.gguf_vector(&format!("{p}.attn_q_norm.weight"))?,
+                    k_norm: ld.gguf_vector(&format!("{p}.attn_k_norm.weight"))?,
+                }),
+                LayerType::LinearAttention => {
+                    let qkv_z = ck.get_gguf(&format!("{p}.attn_qkv_gate.weight"))?;
+                    let qkv = ld.gguf_linear_from(&qkv_z.row_slice(0, qkv_dim)?)?;
+                    let z = ld.gguf_linear_from(&qkv_z.row_slice(qkv_dim, z_dim)?)?;
+                    let ba = ck.get_gguf(&format!("{p}.ssm_beta_alpha.weight"))?;
+                    let b = ld.gguf_linear_from(&ba.row_slice(0, nv)?)?;
+                    let a = ld.gguf_linear_from(&ba.row_slice(nv, nv)?)?;
+
+                    // GGUF stores precomputed `-exp(A_log)`; recover `A_log = ln(-ssm_a)`.
+                    let ssm_a = ck.get_gguf(&format!("{p}.ssm_a"))?.to_f32()?;
+                    let a_log: Vec<f32> =
+                        ssm_a.into_iter().map(|v| (-v.min(-1e-30)).ln()).collect();
+                    let a_log = ld.dev.upload(&a_log)?;
+
+                    Mixer::DeltaNet(DeltaNet {
+                        qkv: ld.gguf_prepare(qkv, &format!("{p}.attn_qkv"))?,
+                        z: ld.gguf_prepare(z, &format!("{p}.attn_gate"))?,
+                        b: ld.gguf_prepare(b, &format!("{p}.ssm_beta"))?,
+                        a: ld.gguf_prepare(a, &format!("{p}.ssm_alpha"))?,
+                        out: ld.gguf_linear(&format!("{p}.ssm_out.weight"))?,
+                        conv: ld.gguf_conv(
+                            &format!("{p}.ssm_conv1d.weight"),
+                            qkv_dim,
+                            lin.conv_kernel_dim,
+                        )?,
+                        a_log,
+                        dt_bias: ld.gguf_vector(&format!("{p}.ssm_dt.bias"))?,
+                        norm: ld.gguf_vector(&format!("{p}.ssm_norm.weight"))?,
+                    })
+                }
+            };
+            let moe = ld.gguf_moe(i, c)?;
+            let ple = match c.ple.iter().find(|s| s.layer == i) {
+                Some(site) => Some(load_ple_gguf(&mut ld, &p, site, c)?),
+                None => None,
+            };
+            layers.push(Layer {
+                mixer,
+                moe,
+                attn_hc: ld.gguf_gated(
+                    &format!("{p}.hc_attn_norm.weight"),
+                    &format!("{p}.hc_attn_down_inject.weight"),
+                    &format!("{p}.hc_attn_up.weight"),
+                    true,
+                    c,
+                )?,
+                mlp_hc: ld.gguf_gated(
+                    &format!("{p}.hc_ffn_norm.weight"),
+                    &format!("{p}.hc_ffn_down_inject.weight"),
+                    &format!("{p}.hc_ffn_up.weight"),
+                    true,
+                    c,
+                )?,
                 ple,
             });
         }
@@ -742,6 +1014,7 @@ impl<D: Device> Model<D> {
         let shape = GdnShape {
             tokens: rows,
             k_heads: nk,
+            cyclic_heads: c.quant.mode == "gguf",
             v_heads: nv,
             k_dim: dk,
             v_dim: dv,
@@ -802,8 +1075,8 @@ impl<D: Device> Model<D> {
                 };
             }
             let mut mixed = toks[0].wrapping_mul(ng.multipliers[0]);
-            for s in 1..n {
-                mixed ^= toks[s].wrapping_mul(ng.multipliers[s]);
+            for (s, token) in toks.iter().enumerate().take(n).skip(1) {
+                mixed ^= token.wrapping_mul(ng.multipliers[s]);
                 for j in 0..hpn {
                     let head = (s - 1) * hpn + j;
                     let row = mixed.rem_euclid(ng.vocab_sizes[head] as i64) as usize;
@@ -881,5 +1154,54 @@ fn load_ple<D: Device>(
         norm_query: ld.vector(&format!("{base}.norm_query.weight"))?,
         norm_conv: ld.vector(&format!("{base}.norm_conv.weight"))?,
         conv: ld.conv(&format!("{base}.conv1d.weight"), width, site.conv_kernel)?,
+    })
+}
+
+fn load_ple_gguf<D: Device>(
+    ld: &mut Loader<'_, D>,
+    p: &str,
+    site: &PleConfig,
+    c: &Qwen4Config,
+) -> Result<Ple<D>, Error> {
+    let ng = &site.ngram;
+    let heads = (ng.size - 1) * ng.heads_per_ngram;
+    if ng.size < 2
+        || ng.multipliers.len() != ng.size
+        || ng.vocab_sizes.len() != heads
+        || ng.offsets.len() != heads
+        || site.state_len != (site.conv_kernel - 1) * ng.size
+    {
+        return Err(Error::InvalidConfig(format!(
+            "inconsistent GGUF n-gram config on layer {}",
+            site.layer
+        )));
+    }
+    let merged = ld.ck.get_gguf("per_layer_token_embd.weight")?;
+    let mut tables = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let slice = merged.row_slice(ng.offsets[h], ng.vocab_sizes[h])?;
+        let t = ld.gguf_linear_from(&slice)?;
+        if t.rows != ng.vocab_sizes[h] || t.cols != ng.head_dim {
+            return Err(Error::InvalidConfig(format!(
+                "per_layer_token_embd head {h}: [{}, {}], expected [{}, {}]",
+                t.rows, t.cols, ng.vocab_sizes[h], ng.head_dim
+            )));
+        }
+        tables.push(t);
+    }
+    if prefetch::enabled() {
+        let ranges: Vec<_> = tables.iter().flat_map(Linear::ranges).collect();
+        advise(&ranges, Access::Random);
+    }
+    let width = c.hc * c.hidden;
+    Ok(Ple {
+        cfg: site.clone(),
+        tables,
+        key: ld.gguf_linear(&format!("{p}.ple_key.weight"))?,
+        value: ld.gguf_linear(&format!("{p}.ple_value.weight"))?,
+        norm_key: ld.gguf_vector(&format!("{p}.ple_norm_key.weight"))?,
+        norm_query: ld.gguf_vector(&format!("{p}.ple_norm_query.weight"))?,
+        norm_conv: ld.gguf_vector(&format!("{p}.ple_norm_conv.weight"))?,
+        conv: ld.gguf_conv(&format!("{p}.ple_conv1d.weight"), width, site.conv_kernel)?,
     })
 }

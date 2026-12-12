@@ -7,9 +7,18 @@
 //! Shapes are row-major and written as `[a, b]`; "row" means one token.
 
 use tachyon_core::Error;
+use tachyon_formats::GgmlType;
 
 use crate::reference;
 use crate::weights::{Bytes, Floats};
+
+/// Pre-quantized GGUF weights: row-major `[rows, cols]` blocks with
+/// `cols % ty.block_size() == 0`.
+#[derive(Clone)]
+pub struct GgufWeights {
+    pub ty: GgmlType,
+    pub bytes: Bytes,
+}
 
 /// Affine-quantized weights as the checkpoint stores them: `w = q * scale +
 /// bias` per `group` consecutive inputs. Value `j` of an output row sits at
@@ -31,6 +40,7 @@ pub enum Weights {
     Quantized(QuantWeights),
     /// `[rows, cols]`.
     Dense(Floats),
+    Gguf(GgufWeights),
 }
 
 /// A linear layer `y = x W^T` with `W: [rows, cols]`, borrowed from the
@@ -57,6 +67,7 @@ impl Linear {
                 q.biases.bytes.clone(),
             ],
             Weights::Dense(f) => vec![f.bytes.clone()],
+            Weights::Gguf(g) => vec![g.bytes.clone()],
         }
     }
 
@@ -72,6 +83,10 @@ impl Linear {
                 biases: q.biases.resident()?,
             }),
             Weights::Dense(f) => Weights::Dense(f.resident()?),
+            Weights::Gguf(g) => Weights::Gguf(GgufWeights {
+                ty: g.ty,
+                bytes: g.bytes.resident()?,
+            }),
         };
         Ok(Linear {
             weights,
@@ -106,7 +121,7 @@ pub struct Attention<'a> {
 }
 
 /// The gated delta rule over `tokens` steps. Per value head `h` with key head
-/// `h / (v_heads / k_heads)`, the state `S: [v_dim, k_dim]` evolves as
+/// `h % k_heads` (cyclic) or `h / (v_heads / k_heads)` (grouped), the state `S: [v_dim, k_dim]` evolves as
 /// `S <- decay * S`, `S <- S + beta * (v - S k) k^T`, and emits `y = S q`.
 pub struct Gdn<'a> {
     /// `[v_heads, v_dim, k_dim]`, updated in place.
@@ -123,6 +138,8 @@ pub struct Gdn<'a> {
     pub out: &'a mut [f32],
     pub tokens: usize,
     pub k_heads: usize,
+    /// GGUF cycles through all key heads before reusing one.
+    pub cyclic_heads: bool,
     pub v_heads: usize,
     pub k_dim: usize,
     pub v_dim: usize,

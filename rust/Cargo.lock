@@ -2247,6 +2247,7 @@ dependencies = [
  "serde_json",
  "tachyon-core",
  "tachyon-engine",
+ "tachyon-formats",
  "tachyon-mesh",
  "tachyon-model",
 ]

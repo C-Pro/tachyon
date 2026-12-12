@@ -2,13 +2,19 @@
 //! byte ranges of the mapping: nothing is copied at load, and the pages a
 //! step does not touch are never read.
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
 use tachyon_core::{DType, Error};
+use tachyon_formats::{GgmlType, GgufFile, dequantize_tensor};
 use tachyon_model::load::{Store, load_dir};
+use tachyon_model::qwen4::config::Qwen4Config;
+use tachyon_model::tokenizer::Tokenizer;
+
+use crate::kernels::{GgufWeights, Weights};
 
 /// A byte range inside one mapped shard. Not aligned: read it with
 /// `from_le_bytes`.
@@ -286,14 +292,246 @@ impl Tensor {
     }
 }
 
-/// Every shard of a checkpoint directory, mapped read-only.
-pub struct Checkpoint {
-    store: Store,
+/// One mapped GGUF tensor: GGML dims `[ne0, ...]` where `ne0` is contiguous.
+#[derive(Clone)]
+pub struct GgufTensor {
+    pub name: String,
+    pub ty: GgmlType,
+    pub dims: Vec<usize>,
+    pub bytes: Bytes,
+}
+
+impl GgufTensor {
+    pub fn numel(&self) -> usize {
+        self.dims.iter().product()
+    }
+
+    pub fn to_f32(&self) -> Result<Vec<f32>, Error> {
+        let dims: Vec<u64> = self.dims.iter().map(|&d| d as u64).collect();
+        dequantize_tensor(self.ty, &dims, self.bytes.as_slice())
+            .map_err(|e| Error::InvalidConfig(format!("{}: {e}", self.name)))
+    }
+
+    /// Reshape/view 1D `[ne0]` as 2D `[ne0, 1]`, or validate 2D `[ne0, ne1]`.
+    pub fn matrix_dims(&self) -> Result<(usize, usize), Error> {
+        match self.dims.as_slice() {
+            &[cols] => Ok((1, cols)),
+            &[cols, rows] => Ok((rows, cols)),
+            other => Err(Error::InvalidConfig(format!(
+                "{}: expected 1D or 2D tensor, got dims {other:?}",
+                self.name
+            ))),
+        }
+    }
+
+    pub fn row_slice(&self, row_start: usize, row_count: usize) -> Result<GgufTensor, Error> {
+        let (rows, cols) = self.matrix_dims()?;
+        if row_start + row_count > rows {
+            return Err(Error::InvalidConfig(format!(
+                "{}: row slice {row_start}..{} out of {rows}",
+                self.name,
+                row_start + row_count
+            )));
+        }
+        let bs = self.ty.block_size() as usize;
+        let bb = self.ty.block_bytes() as usize;
+        if !cols.is_multiple_of(bs) {
+            return Err(Error::InvalidConfig(format!(
+                "{}: cols {cols} not divisible by {:?} block size {bs}",
+                self.name, self.ty
+            )));
+        }
+        let row_bytes = (cols / bs) * bb;
+        Ok(GgufTensor {
+            name: format!("{}[{row_start}..{}]", self.name, row_start + row_count),
+            ty: self.ty,
+            dims: vec![cols, row_count],
+            bytes: self
+                .bytes
+                .slice(row_start * row_bytes, row_count * row_bytes),
+        })
+    }
+
+    /// Select the `i`-th matrix `[ne0, ne1]` along axis 2 of `[ne0, ne1, ne2]`.
+    pub fn select_expert(&self, i: usize) -> Result<GgufTensor, Error> {
+        let &[cols, rows, count] = self.dims.as_slice() else {
+            return Err(Error::InvalidConfig(format!(
+                "{}: expected 3D expert tensor, got {:?}",
+                self.name, self.dims
+            )));
+        };
+        if i >= count {
+            return Err(Error::InvalidConfig(format!(
+                "{}: expert index {i} past {count}",
+                self.name
+            )));
+        }
+        let bs = self.ty.block_size() as usize;
+        let bb = self.ty.block_bytes() as usize;
+        if !cols.is_multiple_of(bs) {
+            return Err(Error::InvalidConfig(format!(
+                "{}: cols {cols} not divisible by {:?} block size {bs}",
+                self.name, self.ty
+            )));
+        }
+        let len = rows * (cols / bs) * bb;
+        Ok(GgufTensor {
+            name: format!("{}[{i}]", self.name),
+            ty: self.ty,
+            dims: vec![cols, rows],
+            bytes: self.bytes.slice(i * len, len),
+        })
+    }
+
+    /// Convert 1D/2D tensor into `[rows, cols]` `Weights`.
+    pub fn into_weights(&self) -> Result<(usize, usize, Weights), Error> {
+        let (rows, cols) = self.matrix_dims()?;
+        let weights = match self.ty {
+            GgmlType::F32 => Weights::Dense(Floats::new(DType::F32, self.bytes.clone())?),
+            GgmlType::F16 => Weights::Dense(Floats::new(DType::F16, self.bytes.clone())?),
+            GgmlType::Bf16 => Weights::Dense(Floats::new(DType::BF16, self.bytes.clone())?),
+            ty => {
+                let bs = ty.block_size() as usize;
+                let bb = ty.block_bytes() as usize;
+                if !cols.is_multiple_of(bs) {
+                    return Err(Error::InvalidConfig(format!(
+                        "{}: cols {cols} not divisible by {ty:?} block size {bs}",
+                        self.name
+                    )));
+                }
+                let expect = rows * (cols / bs) * bb;
+                if expect != self.bytes.len() {
+                    return Err(Error::InvalidConfig(format!(
+                        "{}: expected {expect} bytes, got {}",
+                        self.name,
+                        self.bytes.len()
+                    )));
+                }
+                Weights::Gguf(GgufWeights {
+                    ty,
+                    bytes: self.bytes.clone(),
+                })
+            }
+        };
+        Ok((rows, cols, weights))
+    }
+}
+
+struct GgufLoc {
+    shard: usize,
+    ty: GgmlType,
+    dims: Vec<usize>,
+    start: usize,
+    len: usize,
+}
+
+struct GgufCheckpoint {
     maps: Vec<Arc<Mmap>>,
+    tensors: HashMap<String, GgufLoc>,
+}
+
+enum CheckpointKind {
+    Safetensors { store: Store, maps: Vec<Arc<Mmap>> },
+    Gguf(GgufCheckpoint),
+}
+
+/// Every shard of a checkpoint directory or GGUF file, mapped read-only.
+pub struct Checkpoint {
+    kind: CheckpointKind,
+}
+
+fn discover_gguf_shards(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    if path.is_file() {
+        if let (Some(parent), Some(stem)) =
+            (path.parent(), path.file_stem().and_then(|s| s.to_str()))
+            && let Some((prefix, _)) = stem.rsplit_once("-of-")
+            && let Some((base, _)) = prefix.rsplit_once('-')
+        {
+            let mut shards: Vec<PathBuf> = std::fs::read_dir(parent)
+                .map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|e| e.to_str()) == Some("gguf")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s.starts_with(base) && s.contains("-of-"))
+                })
+                .collect();
+            shards.sort();
+            if !shards.is_empty() {
+                return Ok(shards);
+            }
+        }
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut shards: Vec<PathBuf> = std::fs::read_dir(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
+        .collect();
+    shards.sort();
+    Ok(shards)
+}
+
+pub fn has_gguf(path: &Path) -> bool {
+    if path.is_file() {
+        return path.extension().and_then(|e| e.to_str()) == Some("gguf");
+    }
+    if path.join("config.json").is_file() {
+        return false;
+    }
+    std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .any(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
 }
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> Result<Self, Error> {
+        if has_gguf(dir) {
+            let paths = discover_gguf_shards(dir)?;
+            if paths.is_empty() {
+                return Err(Error::Io(format!(
+                    "{}: no .gguf shards found",
+                    dir.display()
+                )));
+            }
+            let mut maps = Vec::with_capacity(paths.len());
+            let mut tensors = HashMap::new();
+            for (shard_idx, shard_path) in paths.iter().enumerate() {
+                let file = File::open(shard_path)
+                    .map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
+                // SAFETY: read-only checkpoint shard.
+                let map = unsafe { Mmap::map(&file) }
+                    .map_err(|e| Error::Io(format!("{}: {e}", shard_path.display())))?;
+                let gguf = GgufFile::parse(&map)
+                    .map_err(|e| Error::InvalidConfig(format!("{}: {e}", shard_path.display())))?;
+                let data_off = gguf.data_offset();
+                for info in gguf.tensors() {
+                    let start = data_off + info.offset() as usize;
+                    let len = info.n_bytes() as usize;
+                    let dims: Vec<usize> = info.dims().iter().map(|&d| d as usize).collect();
+                    tensors.insert(
+                        info.name().to_owned(),
+                        GgufLoc {
+                            shard: shard_idx,
+                            ty: info.ggml_type(),
+                            dims,
+                            start,
+                            len,
+                        },
+                    );
+                }
+                maps.push(Arc::new(map));
+            }
+            return Ok(Self {
+                kind: CheckpointKind::Gguf(GgufCheckpoint { maps, tensors }),
+            });
+        }
+
         let store = load_dir(dir).map_err(|e| Error::Io(e.to_string()))?;
         let mut maps = Vec::with_capacity(store.shards.len());
         for shard in &store.shards {
@@ -305,24 +543,76 @@ impl Checkpoint {
                 .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
             maps.push(Arc::new(map));
         }
-        Ok(Self { store, maps })
+        Ok(Self {
+            kind: CheckpointKind::Safetensors { store, maps },
+        })
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        matches!(self.kind, CheckpointKind::Gguf(_))
+    }
+
+    pub fn qwen4_config(&self) -> Result<Option<Qwen4Config>, Error> {
+        let CheckpointKind::Gguf(g) = &self.kind else {
+            return Ok(None);
+        };
+        let gguf = GgufFile::parse(&g.maps[0])
+            .map_err(|e| Error::InvalidConfig(format!("gguf header: {e}")))?;
+        Ok(Some(Qwen4Config::from_gguf(&gguf)?))
+    }
+
+    pub fn gguf_tokenizer(&self) -> Result<Option<Tokenizer>, Error> {
+        let CheckpointKind::Gguf(g) = &self.kind else {
+            return Ok(None);
+        };
+        let gguf = GgufFile::parse(&g.maps[0])
+            .map_err(|e| Error::InvalidConfig(format!("gguf header: {e}")))?;
+        Ok(Some(Tokenizer::from_gguf(&gguf)?))
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.store.locate(name).is_some()
+        match &self.kind {
+            CheckpointKind::Safetensors { store, .. } => store.locate(name).is_some(),
+            CheckpointKind::Gguf(g) => g.tensors.contains_key(name),
+        }
+    }
+
+    pub fn get_gguf(&self, name: &str) -> Result<GgufTensor, Error> {
+        let CheckpointKind::Gguf(g) = &self.kind else {
+            return Err(Error::InvalidConfig("not a GGUF checkpoint".into()));
+        };
+        let loc = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::InvalidConfig(format!("gguf checkpoint has no tensor {name}")))?;
+        let map = &g.maps[loc.shard];
+        Ok(GgufTensor {
+            name: name.to_string(),
+            ty: loc.ty,
+            dims: loc.dims.clone(),
+            bytes: Bytes {
+                map: map.clone(),
+                start: loc.start,
+                len: loc.len,
+            },
+        })
     }
 
     pub fn get(&self, name: &str) -> Result<Tensor, Error> {
-        let idx = *self
-            .store
+        let CheckpointKind::Safetensors { store, maps } = &self.kind else {
+            return Err(Error::InvalidConfig(
+                "get() called on a GGUF checkpoint; use get_gguf()".into(),
+            ));
+        };
+        let idx = *store
             .raw
             .get(name)
             .ok_or_else(|| Error::InvalidConfig(format!("checkpoint has no tensor {name}")))?;
-        let info = self.store.shards[idx]
+        let info = store.shards[idx]
             .tensors
             .get(name)
             .ok_or_else(|| Error::InvalidConfig(format!("checkpoint has no tensor {name}")))?;
-        let map = &self.maps[idx];
+        let map = &maps[idx];
         let (start, len) = (info.offset as usize, info.len as usize);
         if start + len > map.len() {
             return Err(Error::InvalidConfig(format!(
@@ -349,7 +639,10 @@ impl Checkpoint {
     }
 
     pub fn mapped_bytes(&self) -> u64 {
-        self.maps.iter().map(|m| m.len() as u64).sum()
+        match &self.kind {
+            CheckpointKind::Safetensors { maps, .. } => maps.iter().map(|m| m.len() as u64).sum(),
+            CheckpointKind::Gguf(g) => g.maps.iter().map(|m| m.len() as u64).sum(),
+        }
     }
 }
 
@@ -406,5 +699,71 @@ mod tests {
         advise(&all, Access::Random);
         advise(&all, Access::WillNeed);
         assert!(a.iter().all(|&x| x == 7));
+    }
+
+    #[test]
+    fn gguf_checkpoint_config_and_tokenizer_match_golden() {
+        let dir = tachyon_model::default_checkpoint_dir();
+        if !has_gguf(&dir) {
+            return;
+        }
+        let ck = Checkpoint::open(&dir).expect("open gguf checkpoint");
+        assert!(ck.is_gguf());
+        assert!(ck.has("blk.0.ffn_gate_exps.weight"));
+        assert!(ck.has("per_layer_token_embd.weight"));
+
+        let cfg = ck.qwen4_config().expect("config").expect("some config");
+        assert_eq!(cfg.n_layers, 40);
+        assert_eq!(cfg.hidden, 2048);
+        assert_eq!(cfg.ple.len(), 1);
+        assert_eq!(cfg.ple[0].layer, 1);
+        assert_eq!(cfg.ple[0].ngram.head_dim, 128);
+        assert_eq!(cfg.ple_dim, 2048);
+
+        let tok = ck.gguf_tokenizer().expect("tok").expect("some tok");
+        const GOLDEN: [u32; 34] = [
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846,
+            198, 7734, 264, 2716, 12654, 709, 421, 16915, 287, 264, 10278, 1103, 13, 248046, 198,
+            248045, 74455, 198, 248068,
+        ];
+        let ids =
+            tok.encode_chat_prompt("Write a short Python function that reverses a linked list.");
+        assert_eq!(ids, GOLDEN);
+
+        let check = |name: &str, bs: usize, exp_sum: f32, exp0: f32| {
+            let t = ck.get_gguf(name).unwrap();
+            let t2 = if t.dims.len() == 3 {
+                t.select_expert(0).unwrap()
+            } else {
+                t
+            };
+            let row = t2.row_slice(0, 1).unwrap();
+            let mut out = vec![0.0f32; row.dims[0]];
+            let (_, _, w) = row.into_weights().unwrap();
+            let lin = crate::kernels::Linear {
+                id: 0,
+                rows: 1,
+                cols: row.dims[0],
+                weights: w,
+            };
+            crate::reference::dequant_row(&lin, 0, &mut out);
+            let s: f32 = out[..bs].iter().sum();
+            assert!(
+                (s - exp_sum).abs() < 1e-4,
+                "{name}: got sum {s} vs {exp_sum}, first={:?}",
+                &out[..6]
+            );
+            assert!(
+                (out[0] - exp0).abs() < 1e-5,
+                "{name}: got out[0] {} vs {exp0}",
+                out[0]
+            );
+        };
+        check("blk.0.hc_attn_down_inject.weight", 32, 0.126559, 0.006472);
+        check("blk.0.ffn_gate_exps.weight", 256, -0.122496, 0.022562);
+        check("blk.0.ffn_down_exps.weight", 256, 0.037381, 0.017084);
+        check("output.weight", 256, -0.298205, 0.043701);
+        check("token_embd.weight", 256, -0.029585, 0.000438);
+        check("per_layer_token_embd.weight", 32, -1.694913, 0.303497);
     }
 }

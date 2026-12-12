@@ -79,6 +79,8 @@ pub struct AttnShape {
 pub struct GdnShape {
     pub tokens: usize,
     pub k_heads: usize,
+    /// GGUF cycles through all key heads before reusing one.
+    pub cyclic_heads: bool,
     pub v_heads: usize,
     pub k_dim: usize,
     pub v_dim: usize,
@@ -371,6 +373,7 @@ pub trait Device: Send {
             out: &mut out,
             tokens: s.tokens,
             k_heads: s.k_heads,
+            cyclic_heads: s.cyclic_heads,
             v_heads: s.v_heads,
             k_dim: s.k_dim,
             v_dim: s.v_dim,
@@ -718,6 +721,7 @@ impl Device for Host {
             out: &mut out,
             tokens: s.tokens,
             k_heads: s.k_heads,
+            cyclic_heads: s.cyclic_heads,
             v_heads: s.v_heads,
             k_dim: s.k_dim,
             v_dim: s.v_dim,
