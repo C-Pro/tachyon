@@ -555,7 +555,7 @@ fn byte_checkpoint(dir: &std::path::Path) -> Checkpoint {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("config.json"),
-        br#"{"text_config": {"num_hidden_layers": 6}}"#,
+        br#"{"architectures":["Qwen4MoeForCausalLM"],"text_config":{"num_hidden_layers":6}}"#,
     )
     .unwrap();
     let mut tensors: Vec<(String, Vec<u8>)> = (0..LAYERS)

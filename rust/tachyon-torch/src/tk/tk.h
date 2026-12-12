@@ -13,6 +13,10 @@
 
 namespace tk {
 
+/// The most token rows one call of a row-aware kernel takes (a verify pass of
+/// the speculative decode: the pending token and up to 6 drafts).
+constexpr int kMaxRows = 7;
+
 /// A 4-bit affine weight in MLX layout: `q` [n, k/8] (eight nibbles per word,
 /// value j at bits 4j..4j+3), `sb` [n, k/64] (scale bf16 in the low half,
 /// bias bf16 in the high half). Value = q * scale + bias.
@@ -27,54 +31,64 @@ const char* embed(
     void* stream, const uint32_t* q, const uint16_t* s, const uint16_t* b,
     const int64_t* ids, int rows, uint16_t* h, unsigned long long* amax);
 
+// The calls below that take `rows` (1 to kMaxRows) run that many consecutive
+// tokens; every per-token buffer is then [rows, ...], and each row's result is
+// the one a call with that row alone would give, bit for bit.
+
 /// Hyper-connection input mix, first half: RMS over each 2048-wide stream of
 /// h [8192] with weight nw, then the down projection (n = 256 or 260 rows,
 /// 1/4 folded into the weight). Writes silu(low) [256], 2*sigmoid(comb) [4]
 /// when n == 260, and the per-stream rstd [4].
 const char* hc_down(
     void* stream, QW w, int n, const uint16_t* h, const uint16_t* nw, float eps,
-    uint16_t* low, uint16_t* inject, float* rstd);
+    uint16_t* low, uint16_t* inject, float* rstd, int rows);
 
 /// Second half: sigmoid(up(low)) [8192] times the normed streams, averaged
 /// over the 4 streams into mixed [2048].
 const char* hc_up_mix(
     void* stream, QW w, const uint16_t* low, const uint16_t* h, const uint16_t* nw,
-    const float* rstd, uint16_t* mixed);
+    const float* rstd, uint16_t* mixed, int rows);
 
 /// Deltanet input projections (qkv | z | b | a, 12352 rows) of x [2048]; the
-/// 8192 qkv rows go through the causal conv (state [3, 8192] updated in
-/// place, weights [8192, 4] f32) and silu. out [12352].
+/// 8192 qkv rows go through the causal conv (state [3, 8192], weights [8192,
+/// 4] f32) and silu. out [12352]. Without conv_trace the state moves on in
+/// place; with it the state is kept and the 3 + rows conv input rows go to
+/// conv_trace [3 + rows, 8192] (the state after row r is rows r+1 .. r+3).
 const char* gdn_in(
     void* stream, QW w, const uint16_t* x, uint16_t* conv_state, const float* conv_w,
-    uint16_t* out);
+    uint16_t* out, int rows, uint16_t* conv_trace);
 
-/// One step of the gated delta rule for the 32 value heads (state [32, 128,
-/// 128] f32 in place), then the per-head RMS norm and the z gate: o [4096].
+/// The gated delta rule for the 32 value heads (state [32, 128, 128] f32),
+/// then the per-head RMS norm and the z gate: o [4096]. Without rec_trace the
+/// state moves on in place; with it the state is kept and the state after
+/// row r goes to rec_trace [rows, 32, 128, 128].
 const char* gdn_rec(
     void* stream, const uint16_t* gin, float* rec, const float* neg_a,
     const uint16_t* dt_bias, const uint16_t* norm_w, float eps, int gate_silu,
-    uint16_t* o);
+    uint16_t* o, int rows, float* rec_trace);
 
 /// y = W x for W [2048, 4096], added into the 4 streams of h scaled by
 /// inject [4]: h[s, n] += y[n] * inject[s].
 const char* out_inject(
-    void* stream, QW w, const uint16_t* x, const uint16_t* inject, uint16_t* h);
+    void* stream, QW w, const uint16_t* x, const uint16_t* inject, uint16_t* h, int rows);
 
-/// y = W x, W [n, 2048], stored as bf16.
-const char* qmv_2048(void* stream, QW w, int n, const uint16_t* x, uint16_t* y);
+/// y = W x, W [n, 2048], stored as bf16: y [rows, n].
+const char* qmv_2048(void* stream, QW w, int n, const uint16_t* x, uint16_t* y, int rows);
 
-/// Single-token attention for 16 query heads over 2 KV heads of 256: q/k RMS
-/// norm, RoPE on the first 64 lanes at position ctl[1], the new K/V row
-/// written at that position of the caches [2, cap, 256], softmax over
-/// positions 0..pos, output times sigmoid(gate): out [4096]. Split over
-/// chunks of 128 positions; cap is a multiple of 128 and scratch holds
-/// attn_scratch_floats(cap) floats.
+/// Attention for 16 query heads over 2 KV heads of 256, token row r at
+/// position pos[0] + r: q/k RMS norm, RoPE on the first 64 lanes, the new K/V
+/// rows written at their positions of the caches [2, cap, 256], each row's
+/// softmax over positions 0 ..= its own, output times sigmoid(gate): qkv
+/// [rows, 9216], out [rows, 4096]. Split over chunks of 128 positions; cap
+/// is a multiple of 128 and scratch holds rows * attn_scratch_floats(cap)
+/// floats.
 const char* attn_core(
     void* stream, const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn,
-    uint16_t* kc, uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq,
-    float eps, float* scratch, uint16_t* out);
+    uint16_t* kc, uint16_t* vc, int cap, const int64_t* pos, const float* inv_freq,
+    float eps, float* scratch, uint16_t* out, int rows);
 
-/// The scratch attn_core needs for a cache of cap rows, in floats.
+/// The scratch attn_core needs per token row for a cache of cap rows, in
+/// floats.
 size_t attn_scratch_floats(int cap);
 
 /// Router logits [rows, 256] (f32, bf16 weights) and the shared expert gate
@@ -91,20 +105,51 @@ const char* moe_gate_up(
     const uint16_t* x, int rows, int32_t* ids, float* probs, uint16_t* act);
 
 /// The weighted sum of the 8 experts' down projections plus the gated shared
-/// expert. With `inject` the result is added into h's 4 streams (rows must be
-/// 1); without, it is stored in out [rows, 2048]. Stacked [256 * 2048, 512].
+/// expert. With `inject` [rows, 4] the result is added into the 4 streams of
+/// h [rows, 8192]; without, it is stored in out [rows, 2048]. Stacked
+/// [256 * 2048, 512].
 const char* moe_down(
     void* stream, QW down_st, QW sh_down, const int32_t* ids, const float* probs,
     const uint16_t* shg, const uint16_t* act, int rows, const uint16_t* inject,
     uint16_t* h, uint16_t* out);
 
-/// Output head over x [2048]: logits [vocab] (f32 of the bf16 result) and the
-/// argmax folded into *amax (cleared beforehand by `embed`).
+/// Output head over x [rows, 2048]: logits [rows, vocab] (f32 of the bf16
+/// result; skipped when null) and each row's argmax folded into amax[row]
+/// (zero beforehand: `embed` and `amax_index` clear it).
 const char* lm_head(
-    void* stream, QW w, int vocab, const uint16_t* x, float* logits, unsigned long long* amax);
+    void* stream, QW w, int vocab, const uint16_t* x, float* logits, unsigned long long* amax,
+    int rows);
 
-/// The index held by an amax key, as int64.
-const char* amax_index(void* stream, const unsigned long long* amax, int64_t* out);
+/// The index held by each of the rows amax keys, as int64; clears the keys.
+const char* amax_index(void* stream, unsigned long long* amax, int rows, int64_t* out);
+
+/// The verdict of a verify pass over k tokens (the pending one, then k - 1
+/// drafts) with greedy tokens ys [k]: out[0] = how many drafts in a row agree
+/// with ys, out[1..k] = ys, and chain_pos[j] = pos[0] + out[0] + 1 + j for
+/// j < k - 2 (the positions of the MTP head's chained rows).
+const char* spec_accept(
+    void* stream, const int64_t* toks, const int64_t* ys, int k, const int64_t* pos,
+    int64_t* out, int64_t* chain_pos);
+
+/// The deltanet layers' state buffers and their traces from a verify pass.
+constexpr int kMaxGdnLayers = 48;
+struct GdnRoll {
+  float* rec[kMaxGdnLayers];
+  const float* rec_trace[kMaxGdnLayers];
+  uint16_t* conv[kMaxGdnLayers];
+  const uint16_t* conv_trace[kMaxGdnLayers];
+  int layers;
+};
+
+/// Rolls every listed deltanet layer back to its state after row
+/// accepted[0] of the verify pass that wrote the traces.
+const char* gdn_rollback(void* stream, const GdnRoll& roll, const int64_t* accepted);
+
+/// Row idx[0] of src [rows, n] bf16 (n a multiple of 8) into dst [n], and
+/// ids[idx[0]] into id_out[0].
+const char* pick_row(
+    void* stream, const uint16_t* src, int n, const int64_t* ids, const int64_t* idx,
+    uint16_t* dst, int64_t* id_out);
 
 /// Rows row0..row0+n of W (k wide, k a multiple of 64) as bf16 [n, k].
 const char* dequant(void* stream, QW w, int64_t row0, int n, int k, uint16_t* out);

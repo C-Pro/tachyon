@@ -27,6 +27,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TACHYON_TORCH_HIP_GRAPH");
     println!("cargo:rerun-if-changed=src/torch_bridge.cc");
     println!("cargo:rerun-if-changed=src/torch_bridge.h");
+    println!("cargo:rerun-if-changed=src/zaya_bridge.cc");
+    println!("cargo:rerun-if-changed=src/zaya_bridge.h");
     println!("cargo:rerun-if-changed=src/ffi.rs");
 
     if std::env::var_os("CARGO_FEATURE_ENGINE").is_some() {
@@ -53,6 +55,7 @@ fn main() {
     let mut build = cxx_build::bridge("src/ffi.rs");
     build
         .file("src/torch_bridge.cc")
+        .file("src/zaya_bridge.cc")
         .include("src")
         .include(&include)
         .include(include.join("torch/csrc/api/include"))

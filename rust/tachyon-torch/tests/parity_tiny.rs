@@ -20,11 +20,27 @@
 //! * a loose absolute sanity bound against mlx_lm (MAX_ABS_VS_MLX) that a
 //!   wrong formula (sign, missing norm, swapped nibble) exceeds by far.
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+mod common;
 
 use tachyon_torch::{Device, TorchGraph};
 
 const TRUTH_FACTOR: f32 = 1.5;
 const MAX_ABS_VS_MLX: f32 = 0.25;
+
+/// libtorch's MPS backend is not safe to drive from two threads at once: its
+/// shader library fills a function table lazily without a lock, and its
+/// shared command stream asserts when two encoders open on it. The test
+/// harness runs tests in parallel, so a test holds this lock while it works
+/// on MPS. serve drives a model from its one inference thread.
+static MPS: Mutex<()> = Mutex::new(());
+
+/// Holds [`MPS`] when `device` is MPS; a test that failed while holding it
+/// does not block the others.
+fn mps_turn(device: Device) -> Option<MutexGuard<'static, ()>> {
+    (device == Device::Mps).then(|| MPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 struct Reference {
     prompt: Vec<u32>,
@@ -184,6 +200,7 @@ fn gdn_chunked_prefill_matches_recurrent() {
     // A longer prompt than the fixture's, so several chunks carry state.
     let prompt: Vec<u32> = (0..70u32).map(|i| (i * 37 + 11) % 512).collect();
     for device in devices {
+        let _mps = mps_turn(device);
         let mut graph = TorchGraph::load(fixture(), device).unwrap();
         let mut rows = Vec::new();
         for chunk in [0u32, 4, 16, 64] {
@@ -216,6 +233,7 @@ fn tiny_mps_matches_mlx_lm() {
         eprintln!("SKIP: no MPS");
         return;
     }
+    let _mps = mps_turn(Device::Mps);
     run(Device::Mps, None);
     run(Device::Mps, Some(4));
 }
@@ -244,6 +262,7 @@ fn int4_pack_matches_dequantize() {
         devices.push(Device::Cuda(0));
     }
     for device in devices {
+        let _mps = mps_turn(device);
         let report = tachyon_torch::selftest_int4(device).unwrap();
         eprintln!("{device}: {report}");
     }
@@ -396,7 +415,7 @@ fn verify_matches_plain(device: Device) {
 
     // Right drafts: the stream is the same and passes commit several tokens.
     let right = |i: usize, plain: &[u32], k: usize| plain[i + 1..i + 1 + k].to_vec();
-    for k in [1usize, 2, 3, 5] {
+    for k in [1usize, 2, 3, 5, 7] {
         let (got, accepted) = verify_stream(&mut graph, &reference.prompt, N, k, &plain, &right);
         let what = format!("{device}: {k} right drafts");
         if same_stream(&mut graph, &reference.prompt, &plain, &got, &what) {
@@ -505,7 +524,7 @@ fn tiny_cuda_mtp_rounds_match_plain_decode() {
 /// The engine's token path with speculation on: `decode_token` hands out the
 /// plain greedy stream while passes decide several tokens at once.
 #[cfg(feature = "engine")]
-fn spec_trait_stream(device: Device) {
+fn spec_trait_stream(device: Device, dflash: bool) {
     use tachyon_engine::worker::DecodeGraph;
 
     const N: usize = 40;
@@ -514,8 +533,13 @@ fn spec_trait_stream(device: Device) {
     let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
     drop(plain_graph);
 
-    let mtp = mtp_fixture();
-    let mut graph = TorchGraph::load_with(fixture(), device, Some(&mtp)).unwrap();
+    let (mtp, draft) = (mtp_fixture(), dflash_fixture());
+    let mut graph = if dflash {
+        TorchGraph::load_all(fixture(), device, None, Some(&draft)).unwrap()
+    } else {
+        TorchGraph::load_with(fixture(), device, Some(&mtp)).unwrap()
+    };
+    // With a block draft any positive count means a whole block.
     graph.set_spec_drafts(3).unwrap();
     // Two requests in a row: the second must not see the first's drafts.
     for _ in 0..2 {
@@ -549,7 +573,17 @@ fn tiny_cpu_spec_decode_token_matches_plain() {
         eprintln!("SKIP: built without libtorch");
         return;
     }
-    spec_trait_stream(Device::Cpu);
+    spec_trait_stream(Device::Cpu, false);
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cpu_dflash_decode_token_matches_plain() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    spec_trait_stream(Device::Cpu, true);
 }
 
 #[cfg(feature = "engine")]
@@ -559,5 +593,115 @@ fn tiny_cuda_spec_decode_token_matches_plain() {
         eprintln!("SKIP: no CUDA");
         return;
     }
-    spec_trait_stream(Device::Cuda(0));
+    spec_trait_stream(Device::Cuda(0), false);
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn tiny_cuda_dflash_decode_token_matches_plain() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    spec_trait_stream(Device::Cuda(0), true);
+}
+
+fn dflash_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-dflash")
+}
+
+const DF_SLOTS: usize = 7;
+const DF_TOP_K: usize = 4;
+
+/// With the draft the verify pass proposes the next block itself: the stream
+/// stays the plain greedy one, every pass returns a whole block, and the block
+/// a pass leaves (draft context appended inside the pass, ring slots written
+/// past the accepted row as scratch) is the block a fresh prefill of the same
+/// tokens gives.
+fn dflash_rounds_match_plain(device: Device) {
+    const N: usize = 64;
+    let reference = reference();
+    let mut plain_graph = TorchGraph::load(fixture(), device).expect("load tiny checkpoint");
+    let plain = plain_stream(&mut plain_graph, &reference.prompt, N);
+    drop(plain_graph);
+
+    let dir = dflash_fixture();
+    let load = || TorchGraph::load_all(fixture(), device, None, Some(&dir)).expect("tiny + draft");
+    let (mut graph, mut fresh) = (load(), load());
+    assert!(graph.has_dflash());
+    let (first, mut block) = graph.prefill_dflash(&reference.prompt, 7).unwrap();
+    assert_eq!(first, plain[0]);
+    assert_eq!(block.drafts.len(), DF_SLOTS);
+    assert_eq!(block.candidates.len(), DF_SLOTS * DF_TOP_K);
+    assert_eq!(block.scores.len(), DF_SLOTS * DF_TOP_K * DF_TOP_K);
+    assert!(block.scores.iter().all(|v| v.is_finite()));
+    let mut out = vec![first];
+    let (mut accepted, mut compared, mut worst) = (0, 0, 0f32);
+    while out.len() < N {
+        let cur = *out.last().unwrap();
+        let (committed, next) = graph.verify_dflash(cur, &block.drafts).unwrap();
+        assert_eq!(next.drafts.len(), DF_SLOTS);
+        accepted += committed.len() - 1;
+        out.extend(&committed);
+        block = next;
+        if out.len() % 5 != 0 {
+            continue;
+        }
+        // The same tokens through a prefill: its context is every fed token.
+        let mut fed = reference.prompt.clone();
+        fed.extend(&out[..out.len() - 1]);
+        let (pending, again) = fresh.prefill_dflash(&fed, 7).unwrap();
+        if pending != *out.last().unwrap() {
+            continue;
+        }
+        let (d, matched, total) = common::score_distance(
+            (&block.candidates, &block.scores, pending),
+            (&again.candidates, &again.scores, pending),
+            DF_SLOTS,
+            DF_TOP_K,
+        );
+        let scale = block.scores.iter().fold(0f32, |m, v| m.max(v.abs()));
+        eprintln!(
+            "{device}: after {} tokens: {matched}/{total} transitions shared, max |score diff| {d:.4} of scores up to {scale:.2}",
+            out.len()
+        );
+        assert!(
+            matched * 2 >= total,
+            "{device}: only {matched} of {total} transitions shared"
+        );
+        compared += 1;
+        worst = worst.max(d);
+    }
+    out.truncate(N);
+    assert!(compared >= 4, "{device}: compared {compared} blocks");
+    assert!(
+        worst <= 0.5,
+        "{device}: a round's block is {worst} from a fresh prefill's"
+    );
+    same_stream(
+        &mut graph,
+        &reference.prompt,
+        &plain,
+        &out,
+        &format!("{device}: draft blocks (accepted {accepted})"),
+    );
+    eprintln!("{device}: {accepted} drafts accepted in {N} tokens, worst score diff {worst:.4}");
+}
+
+#[test]
+fn tiny_cpu_dflash_rounds_match_plain_decode() {
+    if !tachyon_torch::linked() {
+        eprintln!("SKIP: built without libtorch");
+        return;
+    }
+    dflash_rounds_match_plain(Device::Cpu);
+}
+
+#[test]
+fn tiny_cuda_dflash_rounds_match_plain_decode() {
+    if !tachyon_torch::cuda_available() {
+        eprintln!("SKIP: no CUDA");
+        return;
+    }
+    dflash_rounds_match_plain(Device::Cuda(0));
 }
