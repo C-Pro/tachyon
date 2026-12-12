@@ -117,6 +117,23 @@ home directory, user and host names are replaced in every string before the
 file is written (`~`, `<user>`, `<host>`). Prompts are synthetic. The file is
 plain JSON; read it before you share it.
 
+## Check the machine first
+
+`tachyon-cli doctor` runs the same device probe without loading a model: one
+line per check (OS, chip, total and free memory, swap, free disk in the
+checkpoint directory, the CPU features the portable kernels use, MLX and
+Metal) and a fix for every `warn` or `fail`. It exits 0 when nothing fails and
+1 when a check fails, so a script can gate on it; `--json` prints the same
+checks for tools.
+
+```bash
+cd rust
+./target/release/tachyon-cli doctor
+./target/release/tachyon-cli doctor --json
+```
+
+Paste the output into a bug report; it holds no user, host or path names.
+
 ## Share it
 
 `tachyon-cli report` ends with a link to a new issue on

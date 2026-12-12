@@ -926,6 +926,8 @@ pub struct GpuStats {
 
 /// The host probe nice mode samples, for other readers (`tachyon-cli report`).
 pub mod host {
+    #[cfg(target_os = "macos")]
+    pub use super::sys::available_memory;
     pub use super::sys::{Probe, gpu_stats};
 }
 
@@ -998,6 +1000,19 @@ mod sys {
 
     pub fn total_ram() -> u64 {
         sysctl_u64("hw.memsize").unwrap_or(0)
+    }
+
+    /// Memory a new allocation can take now: free plus inactive and
+    /// speculative pages, the way `vm_stat` counts it.
+    pub fn available_memory() -> Option<u64> {
+        let probe = Probe::new();
+        let vm = probe.vm()?;
+        Some(
+            (u64::from(vm.free_count)
+                + u64::from(vm.inactive_count)
+                + u64::from(vm.speculative_count))
+            .saturating_mul(probe.page_size),
+        )
     }
 
     fn rusage() -> Option<[u64; 64]> {

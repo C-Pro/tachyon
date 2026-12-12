@@ -5,6 +5,8 @@
 //! [`redact`] removes the home directory, user and host names from whatever
 //! the engine reported.
 
+use std::path::Path;
+
 use serde_json::{Map, Value, json};
 
 /// Static facts, read once before the run.
@@ -138,6 +140,32 @@ pub fn knobs_set() -> Value {
 #[cfg(target_os = "macos")]
 pub fn swap_used() -> Option<u64> {
     platform::swap().map(|s| s.1)
+}
+
+/// Free and total bytes on the filesystem holding `dir`, read from the nearest
+/// existing ancestor when `dir` itself does not exist yet. `None` where the
+/// platform offers no way to ask.
+pub fn disk_free(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = dir.ancestors().find(|p| p.exists())?;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is NUL-terminated and `st` is a writable statvfs.
+        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some((
+            (st.f_bavail as u64).saturating_mul(st.f_frsize as u64),
+            (st.f_blocks as u64).saturating_mul(st.f_frsize as u64),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// CPU features the kernels dispatch on, as the running CPU reports them.
@@ -328,6 +356,7 @@ mod platform {
         let swap = swap();
         json!({
             "total_bytes": sysctl_u64("hw.memsize"),
+            "available_bytes": tachyon_engine::nice::host::available_memory(),
             "swap_total_bytes": swap.map(|s| s.0),
             "swap_used_bytes": swap.map(|s| s.1),
         })
@@ -692,6 +721,17 @@ mod tests {
         }
         assert!(f["cpu"]["features"].is_array());
         assert!(f["os"]["arch"].is_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_free_falls_back_to_the_nearest_existing_ancestor() {
+        let missing = std::env::current_dir()
+            .expect("cwd")
+            .join("tachyon-doctor-missing-dir");
+        let (free, total) = disk_free(&missing).expect("statvfs of the ancestor");
+        assert!(total > 0);
+        assert!(free <= total);
     }
 
     #[test]

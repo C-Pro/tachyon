@@ -51,6 +51,15 @@ it they accept inline vectors only.
 running server's `/mcp`; it never loads a model. The token defaults to
 `$TACHYON_MCP_TOKEN`, else `$TACHYON_API_TOKEN`.
 
+## `doctor`
+
+`tachyon-cli doctor [--json]` checks the machine with the same probe as
+`report`, without loading a model: OS, chip, total and free memory, swap, free
+disk in the checkpoint directory, the CPU features the portable kernels use,
+and MLX and Metal. One `ok`, `warn` or `fail` line per check with a fix; it
+exits 1 when any check fails. `--json` prints the checks for tools
+(`{"schema": 1, "status": ..., "checks": [...]}`).
+
 ## `report` flags
 
 `tachyon-cli report` runs a fixed workload and writes a device report
