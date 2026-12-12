@@ -568,13 +568,28 @@ pub mod guard {
         ))
     }
 
+    /// The memory plan a probe checks: `TACHYON_BENCH_PLAN_MB` when it parses,
+    /// else the probe's own default. The deprecated
+    /// `TACHYON_BENCH_FORCE_MEMORY` (once `qwen4_dflash`'s own switch) still
+    /// skips only the free-memory check: the plan becomes 0, which the record
+    /// shows, while the busy-host checks stay.
+    pub fn plan_mb(default_plan_mb: u64, env_plan: Option<&str>, force_memory: bool) -> u64 {
+        if force_memory {
+            return 0;
+        }
+        env_plan
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(default_plan_mb)
+    }
+
     /// Run the preflight for a probe that needs `default_plan_mb` of memory;
     /// panics (before any model load) when it refuses.
     pub fn preflight(default_plan_mb: u64) -> Preflight {
-        let plan = std::env::var("TACHYON_BENCH_PLAN_MB")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(default_plan_mb);
+        let plan = plan_mb(
+            default_plan_mb,
+            std::env::var("TACHYON_BENCH_PLAN_MB").ok().as_deref(),
+            std::env::var_os("TACHYON_BENCH_FORCE_MEMORY").is_some(),
+        );
         let plan = plan.to_string();
         let mut args = vec!["check", "--json", "--plan-mb", plan.as_str()];
         if force() {
@@ -970,6 +985,14 @@ pub mod guard {
             assert_eq!(path, Some(PathBuf::from("a.json")));
             let (rest, force, path) = split_args(&["plan.json".to_string()]);
             assert_eq!((rest.len(), force, path), (1, false, None));
+        }
+
+        #[test]
+        fn force_memory_skips_only_the_memory_plan() {
+            assert_eq!(plan_mb(20_000, None, false), 20_000);
+            assert_eq!(plan_mb(20_000, Some("512"), false), 512);
+            assert_eq!(plan_mb(20_000, Some("lots"), false), 20_000);
+            assert_eq!(plan_mb(20_000, Some("512"), true), 0);
         }
     }
 }

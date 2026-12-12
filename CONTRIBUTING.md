@@ -104,7 +104,9 @@ harnesses write it into their report, and a Rust probe writes
 `completed` at the top). A probe that panics, or that swapped past the limit,
 is invalid in that file, and a swapped probe exits 4. A probe with its own
 argument parser reads its arguments through `tachyon_bench::guard::args()`,
-which drops `--force` and `--result-json`. `--force` is the only override;
+which drops `--force` and `--result-json`. `--force` is the only override
+of a refusal (the deprecated `TACHYON_BENCH_FORCE_MEMORY` only sets the
+memory plan to 0, see `docs/CONFIG.md`);
 a new bench entry point calls `tachyon_bench::guard::start()` (or
 `start_with_plan(0)` without a model) and adds no override of its own.
 
