@@ -11,7 +11,15 @@
 #   MLX_A_ROOT=<venv>/lib/python3.15/site-packages/mlx   baseline package dir
 #   MLX_B_ROOT=<same for the other version>              candidate package dir
 #
-# Optional: MLX_A_LABEL, MLX_B_LABEL, OUT (must be new or empty), REPS=6
+# MLX_A_SRC / MLX_B_SRC: a source checkout to build that arm from (default:
+# this one). A bump that changes the engine to build with the new MLX cannot
+# build the old one from the same tree: check out the base commit in a git
+# worktree and name it in MLX_A_SRC. Each arm's revision goes to meta.json.
+#
+# Optional: BUILD_ONLY=1 (build both arms and prove they load two different
+# libmlx, then stop: no checkpoint, no model, nothing measured; use it to
+# check a pair of MLX versions builds before the long run), MLX_A_LABEL,
+# MLX_B_LABEL, OUT (must be new or empty), REPS=6
 # (even: complete AB/BA blocks), PROFILE_RUNS=$REPS (even), COOLDOWN=2,
 # TOKENS=128, BATCH=8, BATCH_TOKENS=64, PREFILL=2048, PROFILE_REPS=3,
 # GUARD_WAIT=900.
@@ -80,8 +88,11 @@ if [ -d "$OUT" ] && [ -n "$(ls -A "$OUT")" ]; then
   fail "$OUT is not empty: set OUT to a new directory"
 fi
 
+BUILD_ONLY=${BUILD_ONLY:-0}
 CKPT=${TACHYON_QWEN4_DIR:-$HOME/.cache/qwen4-35b}
-[ -f "$CKPT/model.safetensors.index.json" ] || fail "checkpoint index missing in $CKPT"
+if [ "$BUILD_ONLY" != 1 ]; then
+  [ -f "$CKPT/model.safetensors.index.json" ] || fail "checkpoint index missing in $CKPT"
+fi
 if [ -n "${TACHYON_QWEN4_DIR:-}" ]; then
   export TACHYON_QWEN4_DIR
 fi
@@ -97,19 +108,28 @@ export TACHYON_PREFIX=0
 export MLX_MAX_MB_PER_BUFFER=${MLX_MAX_MB_PER_BUFFER:-2048}
 export MLX_MAX_OPS_PER_BUFFER=${MLX_MAX_OPS_PER_BUFFER:-60}
 
+MLX_A_SRC=${MLX_A_SRC:-$ROOT}
+MLX_B_SRC=${MLX_B_SRC:-$ROOT}
+for src in "$MLX_A_SRC" "$MLX_B_SRC"; do
+  [ -f "$src/rust/Cargo.toml" ] || fail "$src: not a tachyon checkout (rust/Cargo.toml missing)"
+done
+MLX_A_SRC=$(cd "$MLX_A_SRC" && pwd)
+MLX_B_SRC=$(cd "$MLX_B_SRC" && pwd)
+src_rev() { git -C "$1" rev-parse HEAD 2>/dev/null || echo unknown; }
+
 build_arm() {
-  local root=$1 tag=$2
-  echo "== build $tag (MLX $(mlx_version "$root"))"
+  local root=$1 tag=$2 src=$3
+  echo "== build $tag (MLX $(mlx_version "$root"), source $(src_rev "$src"))"
   (
-    cd rust
+    cd "$src/rust"
     MLX_ROOT="$root" CARGO_TARGET_DIR="$OUT/target-$tag" \
       cargo build --locked --release -p tachyon-bench \
       --bin qwen4_speed --bin qwen4_batch_exact --bin qwen4_profile
   )
 }
 
-build_arm "$MLX_A_ROOT" "$TAG_A"
-build_arm "$MLX_B_ROOT" "$TAG_B"
+build_arm "$MLX_A_ROOT" "$TAG_A" "$MLX_A_SRC"
+build_arm "$MLX_B_ROOT" "$TAG_B" "$MLX_B_SRC"
 
 # The linked MLX comes from the rpath the build script wrote for MLX_ROOT. Check
 # that each arm's binaries resolve that arm's libmlx and that the two differ.
@@ -125,6 +145,12 @@ arm_spec() { # tag root
 python3 bench/mlx-versions/libmlx.py check --out "$OUT/libmlx.json" \
   --arm "$(arm_spec "$TAG_A" "$MLX_A_ROOT")" --arm "$(arm_spec "$TAG_B" "$MLX_B_ROOT")" \
   || fail "the two arms do not load two different libmlx; nothing was measured"
+
+if [ "$BUILD_ONLY" = 1 ]; then
+  echo "mlx-versions: BUILD_ONLY: both arms built and load different libmlx; nothing measured"
+  echo "run dir: $OUT"
+  exit 0
+fi
 
 guard() {
   GUARD_TAG="mlx-$1" GUARD_WAIT="$GUARD_WAIT" tools/bench-guard.sh "${@:2}"
@@ -213,6 +239,7 @@ done
 
 META_A_LABEL="$TAG_A" META_B_LABEL="$TAG_B" \
 META_A_VER="$A_VER" META_B_VER="$B_VER" \
+META_A_REV="$(src_rev "$MLX_A_SRC")" META_B_REV="$(src_rev "$MLX_B_SRC")" \
 META_A_ROOT="$MLX_A_ROOT" META_B_ROOT="$MLX_B_ROOT" \
 META_OUT="$OUT/meta.json" META_CKPT="$CKPT" \
 META_REPS="$REPS" META_PROFILE_RUNS="$PROFILE_RUNS" META_DYLD_DROPPED="$DYLD_DROPPED" \
@@ -234,11 +261,13 @@ meta = {
     "baseline": {
         "label": os.environ["META_A_LABEL"],
         "mlx_version": os.environ["META_A_VER"],
+        "revision": os.environ["META_A_REV"],
         "root": os.environ["META_A_ROOT"],
     },
     "candidate": {
         "label": os.environ["META_B_LABEL"],
         "mlx_version": os.environ["META_B_VER"],
+        "revision": os.environ["META_B_REV"],
         "root": os.environ["META_B_ROOT"],
     },
     "host": {
@@ -280,6 +309,7 @@ with open(os.environ["META_OUT"], "w") as f:
 PY
 
 python3 bench/mlx-versions/summarize.py "$OUT" \
-  --out "$OUT/report.json" --markdown "$OUT/report.md"
+  --out "$OUT/report.json" --markdown "$OUT/report.md" --attest "$OUT/attest"
+echo "bump report (commit it): $OUT/attest/mlx-$A_VER-to-$B_VER"
 echo "run dir: $OUT"
 cat "$OUT/report.md"

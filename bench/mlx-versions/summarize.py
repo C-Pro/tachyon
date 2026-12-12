@@ -6,8 +6,14 @@ existing bench binaries print; emits JSON and a Markdown table suitable for a
 pull-request comment. No model runs here, so it is safe on any host.
 
 Usage:
-    summarize.py RUN_DIR [--out report.json] [--markdown report.md]
+    summarize.py RUN_DIR [--out report.json] [--markdown report.md] [--attest DIR]
     summarize.py --selftest
+
+`--attest DIR` writes DIR/mlx-<old>-to-<new>/{attest.json,report.md}: the
+public-safe part of the report (versions, libmlx digests, protocol, step and
+per-operation deltas, no paths or host names). A pull request that changes the
+pinned MLX version commits that directory under bench/mlx-versions/reports/;
+bench/mlx-versions/bump.py checks it in CI.
 
 A cross-MLX-version series is a screening observation, never a gate:
 docs/BENCH.md: a cross-version run cannot keep the same token hash that a speed
@@ -362,6 +368,57 @@ def build_report(run_dir, tag_a=None, tag_b=None):
     return report
 
 
+ATTEST_SCHEMA = "tachyon.mlx-versions/attest/1"
+VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
+
+
+def build_attest(report):
+    """The committed, public-safe record of a run: no paths, host names or dates."""
+    env = report["environment"]
+    host = env.get("host") or {}
+    ckpt = env.get("checkpoint") or {}
+    proto = env.get("protocol") or {}
+    libmlx = {label: {"sha256": sorted(arm.get("sha256", []))}
+              for label, arm in (env.get("libmlx") or {}).items()}
+    return {
+        "schema": ATTEST_SCHEMA,
+        "gate": False,
+        "command": "bench/mlx-versions/run.sh",
+        "baseline": {k: report["baseline"].get(k) for k in ("label", "mlx_version", "revision")},
+        "candidate": {k: report["candidate"].get(k) for k in ("label", "mlx_version", "revision")},
+        "host": {k: host.get(k) for k in ("model", "os", "arch")},
+        "checkpoint_index_sha256": ckpt.get("index_sha256"),
+        "protocol": proto,
+        "workloads_config": env.get("workloads"),
+        "libmlx": libmlx,
+        "workloads": {
+            name: {k: row.get(k) for k in ("tokens_per_step", "reps", "step_ms", "tok_s",
+                                           "exactness", "token_hash")
+                   if row.get(k) is not None}
+            for name, row in report["workloads"].items()},
+        "operations": report["operations"],
+        "tripwires": report["tripwires"],
+    }
+
+
+def write_attest(report, directory):
+    """Write DIR/mlx-<old>-to-<new>/{attest.json,report.md}; returns the directory."""
+    old = report["baseline"].get("mlx_version")
+    new = report["candidate"].get("mlx_version")
+    for v in (old, new):
+        if not isinstance(v, str) or not VERSION_RE.match(v):
+            fail(f"cannot name the report: MLX version {v!r} is missing or odd "
+                 "(is meta.json from run.sh in the run directory?)")
+    out = os.path.join(directory, f"mlx-{old}-to-{new}")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "attest.json"), "w") as f:
+        json.dump(build_attest(report), f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write(markdown(report))
+    return out
+
+
 def fmt(value, digits=2):
     if value is None:
         return "-"
@@ -500,67 +557,77 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
+def write_fixture(run_dir, reps=1, libmlx=None, versions=("1", "2")):
+    """A synthetic run directory with `reps` identical reps per arm (tests and selftest)."""
+    meta = {
+        "schema": "tachyon.mlx-versions/run/1",
+        "baseline": {"label": "a", "mlx_version": versions[0]},
+        "candidate": {"label": "b", "mlx_version": versions[1]},
+        "host": {"model": "test", "os": "test", "arch": "arm64"},
+        "checkpoint": {"index_sha256": "test"},
+        "protocol": {"warmup": 1, "reps": reps, "cooldown_s": 0, "order": "AB",
+                     "profile_runs": reps},
+    }
+    if libmlx:
+        meta["libmlx"] = libmlx
+    with open(os.path.join(run_dir, "meta.json"), "w") as f:
+        json.dump(meta, f)
+
+    def log(*parts):
+        path = os.path.join(run_dir, "logs", *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def write(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    speed = {
+        "a": "METRIC decode_tok_s=62.5000\nMETRIC decode_ms_per_tok=16.0000\n"
+        "METRIC ttft_ms=150.0000\nMETRIC itl_p50_ms=16.0000\nMETRIC token_hash=111\n",
+        "b": "METRIC decode_tok_s=66.6667\nMETRIC decode_ms_per_tok=15.0000\n"
+        "METRIC ttft_ms=140.0000\nMETRIC itl_p50_ms=15.0000\nMETRIC token_hash=222\n",
+    }
+    prefill = {
+        "a": "METRIC prefill_tok_s=5120.0000\nMETRIC prefill_ms=400.0000\n"
+        "METRIC prompt_tokens=2048\nMETRIC token_hash=111\n",
+        "b": "METRIC prefill_tok_s=5389.4737\nMETRIC prefill_ms=380.0000\n"
+        "METRIC prompt_tokens=2048\nMETRIC token_hash=222\n",
+    }
+    batch = {
+        "a": "exact sessions=8 token_equal=8/8 logits_hash_mismatch=0/448 first_bad=None\n"
+        "timing B=8 serial_tok_s=40.00 batch_tok_s=80.00 speedup=2.000\n",
+        "b": "exact sessions=8 token_equal=8/8 logits_hash_mismatch=0/448 first_bad=None\n"
+        "timing B=8 serial_tok_s=44.00 batch_tok_s=88.00 speedup=2.000\n",
+    }
+    for arm in ("a", "b"):
+        for i in range(1, reps + 1):
+            write(log("decode-b1", f"{arm}-r{i}.log"), speed[arm])
+            write(log("decode-b8", f"{arm}-r{i}.log"), batch[arm])
+            write(log("prefill-2k", f"{arm}-r{i}.log"), prefill[arm])
+    step = {
+        "a": "FULL decode step                         build   0.100  encode   0.200  wait   1.700  total   2.000 ms\n",
+        "b": "FULL decode step                         build   0.100  encode   0.200  wait   1.600  total   1.900 ms\n",
+    }
+    comps = {
+        "a": "noop (1 add)                             build   0.010  encode   0.020  wait   0.030  total   0.060 ms\n",
+        "b": "noop (1 add)                             build   0.010  encode   0.020  wait   0.027  total   0.057 ms\n",
+    }
+    stage = {
+        "a": "O0 S2048 real chunk                             372.740 ms\nO0 S2048 gdn-layer moe                          133.964 ms\n",
+        "b": "O0 S2048 real chunk                             360.000 ms\nO0 S2048 gdn-layer moe                          130.000 ms\n",
+    }
+    for arm in ("a", "b"):
+        for i in range(1, reps + 1):
+            write(log("op-step", f"{arm}-{i}.log"), step[arm])
+            write(log("op-components", f"{arm}-{i}.log"), comps[arm])
+            write(log("op-prefill", f"{arm}-{i}.log"), stage[arm])
+
+
+
 def selftest():
     with tempfile.TemporaryDirectory() as run_dir:
-        meta = {
-            "schema": "tachyon.mlx-versions/run/1",
-            "baseline": {"label": "a", "mlx_version": "1"},
-            "candidate": {"label": "b", "mlx_version": "2"},
-            "host": {"model": "test", "os": "test", "arch": "arm64"},
-            "checkpoint": {"index_sha256": "test"},
-            "protocol": {"warmup": 1, "reps": 1, "cooldown_s": 0, "order": "AB"},
-        }
-        with open(os.path.join(run_dir, "meta.json"), "w") as f:
-            json.dump(meta, f)
-
-        def log(*parts):
-            path = os.path.join(run_dir, "logs", *parts)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            return path
-
-        def write(path, text):
-            with open(path, "w") as f:
-                f.write(text)
-
-        speed = {
-            "a": "METRIC decode_tok_s=62.5000\nMETRIC decode_ms_per_tok=16.0000\n"
-            "METRIC ttft_ms=150.0000\nMETRIC itl_p50_ms=16.0000\nMETRIC token_hash=111\n",
-            "b": "METRIC decode_tok_s=66.6667\nMETRIC decode_ms_per_tok=15.0000\n"
-            "METRIC ttft_ms=140.0000\nMETRIC itl_p50_ms=15.0000\nMETRIC token_hash=222\n",
-        }
-        prefill = {
-            "a": "METRIC prefill_tok_s=5120.0000\nMETRIC prefill_ms=400.0000\n"
-            "METRIC prompt_tokens=2048\nMETRIC token_hash=111\n",
-            "b": "METRIC prefill_tok_s=5389.4737\nMETRIC prefill_ms=380.0000\n"
-            "METRIC prompt_tokens=2048\nMETRIC token_hash=222\n",
-        }
-        batch = {
-            "a": "exact sessions=8 token_equal=8/8 logits_hash_mismatch=0/448 first_bad=None\n"
-            "timing B=8 serial_tok_s=40.00 batch_tok_s=80.00 speedup=2.000\n",
-            "b": "exact sessions=8 token_equal=8/8 logits_hash_mismatch=0/448 first_bad=None\n"
-            "timing B=8 serial_tok_s=44.00 batch_tok_s=88.00 speedup=2.000\n",
-        }
-        for arm in ("a", "b"):
-            write(log("decode-b1", f"{arm}-r1.log"), speed[arm])
-            write(log("decode-b8", f"{arm}-r1.log"), batch[arm])
-            write(log("prefill-2k", f"{arm}-r1.log"), prefill[arm])
-        step = {
-            "a": "FULL decode step                         build   0.100  encode   0.200  wait   1.700  total   2.000 ms\n",
-            "b": "FULL decode step                         build   0.100  encode   0.200  wait   1.600  total   1.900 ms\n",
-        }
-        comps = {
-            "a": "noop (1 add)                             build   0.010  encode   0.020  wait   0.030  total   0.060 ms\n",
-            "b": "noop (1 add)                             build   0.010  encode   0.020  wait   0.027  total   0.057 ms\n",
-        }
-        stage = {
-            "a": "O0 S2048 real chunk                             372.740 ms\nO0 S2048 gdn-layer moe                          133.964 ms\n",
-            "b": "O0 S2048 real chunk                             360.000 ms\nO0 S2048 gdn-layer moe                          130.000 ms\n",
-        }
-        for arm in ("a", "b"):
-            write(log("op-step", f"{arm}-1.log"), step[arm])
-            write(log("op-components", f"{arm}-1.log"), comps[arm])
-            write(log("op-prefill", f"{arm}-1.log"), stage[arm])
-
+        write_fixture(run_dir)
         report = build_report(run_dir)
         b1 = report["workloads"]["decode-b1"]
         assert abs(b1["step_ms"]["delta_pct"] - (-6.25)) < 1e-9, b1["step_ms"]
@@ -658,6 +725,8 @@ def main():
     ap.add_argument("run_dir", nargs="?")
     ap.add_argument("--out")
     ap.add_argument("--markdown")
+    ap.add_argument("--attest", metavar="DIR",
+                    help="write DIR/mlx-<old>-to-<new>/{attest.json,report.md}")
     ap.add_argument("--baseline")
     ap.add_argument("--candidate")
     ap.add_argument("--selftest", action="store_true")
@@ -672,6 +741,8 @@ def main():
         with open(args.out, "w") as f:
             json.dump(report, f, indent=1, sort_keys=True)
             f.write("\n")
+    if args.attest:
+        print(f"attest: {write_attest(report, args.attest)}", file=sys.stderr)
     md = markdown(report)
     if args.markdown:
         with open(args.markdown, "w") as f:

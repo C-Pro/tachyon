@@ -70,8 +70,9 @@ rpath, which would load one libmlx in both arms), then reads each binary's
 resolves its own arm's `lib/libmlx.dylib` and the two arms resolve different
 files with different contents. The resolved libraries (sha256) and the unset
 variable names go to `meta.json` and `libmlx.json`. Both arms build from the
-same checkout: same source revision, same `Cargo.lock`, same model, same
-quantisation, same prompt ids.
+same checkout by default: same source revision, same `Cargo.lock`, same model,
+same quantisation, same prompt ids (`MLX_A_SRC` and `MLX_B_SRC` name another
+checkout per arm, see "Bumping MLX").
 
 ## Run
 
@@ -171,9 +172,11 @@ not equal serial decode in every session of every rep.
 decision: **screening only** - a cross-MLX-version series is not a gate
 ```
 
-Attach `report.json` next to the comment. State the exact release pair, the
-host, and that the batch row has no host-op split; a PR that changes inference
-code should pair this with a same-version gate series.
+`report.json` holds the machine paths of the run; do not commit it. The public
+part is `attest/mlx-<old>-to-<new>/` (`attest.json` and `report.md`), which
+`run.sh` writes and a bump commits (see "Bumping MLX"). State the exact release
+pair, the host, and that the batch row has no host-op split; a PR that changes
+inference code should pair this with a same-version gate series.
 
 Two readings matter:
 
@@ -184,17 +187,68 @@ Two readings matter:
   change: MLX 0.32.5 dispatches some quantized matmuls differently, so a
   cross-version hash mismatch is a parity question, not a benchmark failure.
 
+## Bumping MLX
+
+The MLX version is pinned as `MLX_VERSION` in `.github/workflows/ci.yml`
+(the canonical pin), `release.yml` and `fuzz.yml`, and as `mlx==X` in
+`README.md`, `CONTRIBUTING.md`, `AGENTS.md` and `rust/README.md`. A pull
+request that changes the pin runs this series on the old and the new release
+and commits the result:
+
+```sh
+# 1. one environment per release (the old one is the current pin), and the
+#    base commit as a second checkout when the change makes the engine build
+#    only with the new MLX (the old arm then builds from the base)
+python3 -m venv .venv-mlx-OLD && .venv-mlx-OLD/bin/pip install mlx==OLD
+python3 -m venv .venv-mlx-NEW && .venv-mlx-NEW/bin/pip install mlx==NEW
+git worktree add --detach ../tachyon-base origin/main
+# 2. optional, a few minutes of builds per arm and no model: do the two arms
+#    build and load different libmlx?
+BUILD_ONLY=1 CARGO_BUILD_JOBS=2 MLX_A_ROOT=... MLX_B_ROOT=... \
+  MLX_A_SRC=../tachyon-base OUT=runs/check nice -n 19 bench/mlx-versions/run.sh
+# 3. the series, on a quiet machine, with the 32 GB checkpoint
+MLX_A_ROOT=... MLX_B_ROOT=... MLX_A_SRC=../tachyon-base OUT=runs/bump \
+  caffeinate -i bench/mlx-versions/run.sh
+# 4. commit the public part with the pin change, in the same pull request
+mkdir -p bench/mlx-versions/reports
+cp -R runs/bump/attest/mlx-OLD-to-NEW bench/mlx-versions/reports/
+```
+
+`MLX_A_SRC` and `MLX_B_SRC` name the source checkout each arm builds from
+(default: this one); their revisions go to `meta.json` and the attestation.
+Without `MLX_A_SRC`, a tree that no longer compiles against the old MLX cannot
+build the baseline arm (a build failure, not a measurement: the current tree
+already fails against 0.32.4 in `bridge.cc`, which uses 0.32.5's
+`fast::CompileOptions`).
+
+Step 3 writes `attest/mlx-OLD-to-NEW/{attest.json,report.md}` without paths,
+host names or dates. The `mlx-bump` job in `ci.yml` enforces what a hosted
+runner can: every file that pins MLX names the same version, and when the
+pin differs from the base branch's, `bench/mlx-versions/reports/mlx-OLD-to-NEW/`
+exists and `bump.py` accepts it: the versions match the bump, the two arms
+loaded libmlx with different digests, at least 5 repetitions per step and per
+operation in both arms, all three steps (decode at batch 1 and 8, the 2k
+prefill) and the per-operation host time present, and no within-arm tripwire.
+The check cannot see whether the run happened, and the deltas do not decide
+the merge: the reviewer reads the per-step delta and the per-operation host
+time in `report.md`, and a regression is a question for the pull request, not
+an automatic failure.
+
 ## CI
 
 No CI job runs the series: it needs Apple Silicon, Metal, the 32 GB checkpoint
-and an otherwise quiet GPU. CI runs the portable checks of the summarizer and
-the libmlx resolver:
+and an otherwise quiet GPU. The python job runs the portable checks of the
+summarizer, the libmlx resolver and the bump check:
 
 ```sh
 python3 bench/mlx-versions/summarize.py --selftest
 python3 bench/mlx-versions/libmlx.py --selftest
+python3 -m unittest discover -s bench/mlx-versions -p 'test_*.py' -v
 ```
 
-The pull-request report is produced by a maintainer on the benchmark host and
-attached as described above; do not substitute invented numbers or a same-host
-run on a different MLX release.
+The `mlx-bump` job (pull requests only) runs
+`python3 bench/mlx-versions/bump.py check --base "$BASE_SHA"` with the base
+commit passed through the environment; it reads no pull request text and
+needs no token. It is a required check only if branch protection lists it.
+The report itself is produced by a maintainer on the benchmark host; do not
+substitute invented numbers or a same-host run on a different MLX release.
