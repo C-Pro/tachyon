@@ -33,6 +33,7 @@
         "cpu": { "type": "string" },
         "physical_memory_bytes": { "type": "integer", "minimum": 0 },
         "backend": { "type": ["string", "null"] },
+        "family": { "type": ["string", "null"], "description": "model family the runner reported (qwen4, zaya)" },
         "model": { "type": ["string", "null"] },
         "model_sha256": { "type": ["string", "null"] },
         "mlx_version": { "type": ["string", "null"] },
