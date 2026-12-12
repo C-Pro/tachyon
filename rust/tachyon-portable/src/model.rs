@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use tachyon_core::Error;
-use tachyon_core::config::LayerType;
+use tachyon_core::config::{LayerType, LinearAttnConfig};
 use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
 
 use crate::device::{Act, AttnShape, ConvShape, Device, ExpertBank, GdnShape};
@@ -26,10 +26,10 @@ use crate::reference::dequant_row;
 use crate::weights::{Checkpoint, Tensor};
 
 /// A device weight with its shape.
-struct Lin<W> {
+pub(crate) struct Lin<W> {
     rows: usize,
     cols: usize,
-    w: W,
+    pub(crate) w: W,
 }
 
 struct GatedRes<D: Device> {
@@ -39,7 +39,7 @@ struct GatedRes<D: Device> {
     combine: bool,
 }
 
-struct Attn<D: Device> {
+pub(crate) struct Attn<D: Device> {
     q: Lin<D::Weight>,
     k: Lin<D::Weight>,
     v: Lin<D::Weight>,
@@ -48,7 +48,7 @@ struct Attn<D: Device> {
     k_norm: D::Buf,
 }
 
-struct DeltaNet<D: Device> {
+pub(crate) struct DeltaNet<D: Device> {
     qkv: Lin<D::Weight>,
     z: Lin<D::Weight>,
     b: Lin<D::Weight>,
@@ -60,7 +60,7 @@ struct DeltaNet<D: Device> {
     norm: D::Buf,
 }
 
-enum Mixer<D: Device> {
+pub(crate) enum Mixer<D: Device> {
     Attn(Attn<D>),
     DeltaNet(DeltaNet<D>),
 }
@@ -94,7 +94,7 @@ struct Layer<D: Device> {
 }
 
 #[derive(Clone)]
-enum MixerState<B> {
+pub(crate) enum MixerState<B> {
     Attn { k: B, v: B },
     DeltaNet { conv: B, rec: B },
 }
@@ -119,6 +119,19 @@ pub(crate) struct State<B> {
 }
 
 impl<B> State<B> {
+    /// A state of plain mixer layers, without PLE sites.
+    pub(crate) fn of_mixers(mixers: Vec<MixerState<B>>) -> Self {
+        let layers = mixers
+            .into_iter()
+            .map(|mixer| LayerState { mixer, ple: None })
+            .collect();
+        Self { layers, len: 0 }
+    }
+
+    pub(crate) fn mixers_mut(&mut self) -> impl Iterator<Item = &mut MixerState<B>> {
+        self.layers.iter_mut().map(|l| &mut l.mixer)
+    }
+
     /// Bytes the device holds for this sequence, at 4 bytes a value.
     pub(crate) fn bytes(&self, len: impl Fn(&B) -> usize) -> usize {
         let mut values = 0;
@@ -135,7 +148,7 @@ impl<B> State<B> {
     }
 }
 
-struct Loader<'a, D: Device> {
+pub(crate) struct Loader<'a, D: Device> {
     ck: &'a Checkpoint,
     dev: &'a mut D,
     group: usize,
@@ -144,7 +157,30 @@ struct Loader<'a, D: Device> {
     resident: bool,
 }
 
-impl<D: Device> Loader<'_, D> {
+impl<'a, D: Device> Loader<'a, D> {
+    pub(crate) fn new(ck: &'a Checkpoint, dev: &'a mut D, group: usize) -> Self {
+        Self {
+            ck,
+            dev,
+            group,
+            next_id: 0,
+            resident: prefetch::resident(),
+        }
+    }
+
+    /// Linear layers prepared so far.
+    pub(crate) fn linears(&self) -> usize {
+        self.next_id
+    }
+
+    pub(crate) fn resident(&self) -> bool {
+        self.resident
+    }
+
+    pub(crate) fn device(&mut self) -> &mut D {
+        self.dev
+    }
+
     fn quantized(&mut self, w: &Tensor, s: &Tensor, b: &Tensor) -> Result<Linear, Error> {
         let bad = |what: String| Error::InvalidConfig(format!("{}: {what}", w.name));
         if w.shape.len() != 2
@@ -194,7 +230,7 @@ impl<D: Device> Loader<'_, D> {
     }
 
     /// A linear layer as the checkpoint maps it, for host use.
-    fn host(&mut self, prefix: &str) -> Result<Linear, Error> {
+    pub(crate) fn host(&mut self, prefix: &str) -> Result<Linear, Error> {
         let w = self.ck.get(&format!("{prefix}.weight"))?;
         if self.ck.has(&format!("{prefix}.scales")) {
             let s = self.ck.get(&format!("{prefix}.scales"))?;
@@ -211,7 +247,7 @@ impl<D: Device> Loader<'_, D> {
         Ok(self.describe(w.shape[0], w.shape[1], Weights::Dense(floats)))
     }
 
-    fn prepare(&mut self, mut l: Linear) -> Result<Lin<D::Weight>, Error> {
+    pub(crate) fn prepare(&mut self, mut l: Linear) -> Result<Lin<D::Weight>, Error> {
         l.id = self.next_id();
         Ok(Lin {
             rows: l.rows,
@@ -222,7 +258,7 @@ impl<D: Device> Loader<'_, D> {
 
     /// A linear every step reads; the routed experts and host tables load
     /// elsewhere.
-    fn linear(&mut self, prefix: &str) -> Result<Lin<D::Weight>, Error> {
+    pub(crate) fn linear(&mut self, prefix: &str) -> Result<Lin<D::Weight>, Error> {
         let mut l = self.host(prefix)?;
         if self.resident {
             l = l
@@ -247,12 +283,17 @@ impl<D: Device> Loader<'_, D> {
             .collect()
     }
 
-    fn vector(&mut self, name: &str) -> Result<D::Buf, Error> {
+    pub(crate) fn vector(&mut self, name: &str) -> Result<D::Buf, Error> {
         let v = self.ck.get(name)?.to_f32()?;
         self.dev.upload(&v)
     }
 
-    fn conv(&mut self, name: &str, channels: usize, taps: usize) -> Result<D::Buf, Error> {
+    pub(crate) fn conv(
+        &mut self,
+        name: &str,
+        channels: usize,
+        taps: usize,
+    ) -> Result<D::Buf, Error> {
         let t = self.ck.get(name)?;
         if t.numel() != channels * taps || t.shape.first() != Some(&channels) {
             return Err(Error::InvalidConfig(format!(
@@ -321,7 +362,7 @@ impl<D: Device> Loader<'_, D> {
     }
 }
 
-fn parts<B, const N: usize>(v: Vec<B>) -> Result<[B; N], Error> {
+pub(crate) fn parts<B, const N: usize>(v: Vec<B>) -> Result<[B; N], Error> {
     v.try_into().map_err(|v: Vec<B>| {
         Error::InvalidConfig(format!("device split returned {} parts, not {N}", v.len()))
     })
@@ -380,13 +421,7 @@ impl<D: Device> Model<D> {
         {
             return Err(Error::InvalidConfig("head counts do not divide".into()));
         }
-        let mut ld = Loader {
-            ck,
-            dev,
-            group: c.quant.group_size,
-            next_id: 0,
-            resident: prefetch::resident(),
-        };
+        let mut ld = Loader::new(ck, dev, c.quant.group_size);
         let own_head = ck.has("lm_head.weight");
         let embed = if first || (last && !own_head) {
             Some(ld.host("model.embed_tokens")?)
@@ -414,42 +449,10 @@ impl<D: Device> Model<D> {
         };
 
         let lin = &c.linear;
-        let conv_dim =
-            2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
         let mut layers = Vec::with_capacity(span.len());
         for i in span.clone() {
             let p = format!("model.layers.{i}");
-            let mixer = match c.layer_types[i] {
-                LayerType::FullAttention => {
-                    let a = format!("{p}.self_attn");
-                    Mixer::Attn(Attn {
-                        q: ld.linear(&format!("{a}.q_proj"))?,
-                        k: ld.linear(&format!("{a}.k_proj"))?,
-                        v: ld.linear(&format!("{a}.v_proj"))?,
-                        o: ld.linear(&format!("{a}.o_proj"))?,
-                        q_norm: ld.vector(&format!("{a}.q_norm.weight"))?,
-                        k_norm: ld.vector(&format!("{a}.k_norm.weight"))?,
-                    })
-                }
-                LayerType::LinearAttention => {
-                    let a = format!("{p}.linear_attn");
-                    Mixer::DeltaNet(DeltaNet {
-                        qkv: ld.linear(&format!("{a}.in_proj_qkv"))?,
-                        z: ld.linear(&format!("{a}.in_proj_z"))?,
-                        b: ld.linear(&format!("{a}.in_proj_b"))?,
-                        a: ld.linear(&format!("{a}.in_proj_a"))?,
-                        out: ld.linear(&format!("{a}.out_proj"))?,
-                        conv: ld.conv(
-                            &format!("{a}.conv1d.weight"),
-                            conv_dim,
-                            lin.conv_kernel_dim,
-                        )?,
-                        a_log: ld.vector(&format!("{a}.A_log"))?,
-                        dt_bias: ld.vector(&format!("{a}.dt_bias"))?,
-                        norm: ld.vector(&format!("{a}.norm.weight"))?,
-                    })
-                }
-            };
+            let mixer = load_mixer(&mut ld, &p, c.layer_types[i], lin)?;
             let moe = ld.moe(&format!("{p}.mlp"), i, c)?;
             let ple = match c.ple.iter().find(|s| s.layer == i) {
                 Some(site) => Some(load_ple(&mut ld, &p, site, c)?),
@@ -464,11 +467,7 @@ impl<D: Device> Model<D> {
             });
         }
 
-        let half = c.rope_dim / 2;
-        let inv_freq: Vec<f32> = (0..half)
-            .map(|i| (c.rope_theta as f64).powf(-2.0 * i as f64 / c.rope_dim as f64) as f32)
-            .collect();
-        let inv_freq = ld.dev.upload(&inv_freq)?;
+        let inv_freq = ld.dev.upload(&inv_freq(c.rope_theta, c.rope_dim))?;
         let linears = ld.next_id;
         let resident = ld.resident;
         Ok(Self {
@@ -486,22 +485,10 @@ impl<D: Device> Model<D> {
 
     pub(crate) fn new_state(&self, dev: &D) -> Result<State<D::Buf>, Error> {
         let c = &self.cfg;
-        let lin = &c.linear;
-        let conv_dim =
-            2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim;
         let zeros = |n: usize| dev.upload(&vec![0.0; n]);
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
-            let mixer = match l.mixer {
-                Mixer::Attn(_) => MixerState::Attn {
-                    k: zeros(0)?,
-                    v: zeros(0)?,
-                },
-                Mixer::DeltaNet(_) => MixerState::DeltaNet {
-                    conv: zeros((lin.conv_kernel_dim - 1) * conv_dim)?,
-                    rec: zeros(lin.num_value_heads * lin.value_head_dim * lin.key_head_dim)?,
-                },
-            };
+            let mixer = l.mixer.new_state(dev, &c.linear)?;
             let ple = match &l.ple {
                 Some(p) => Some(PleState {
                     conv: zeros(p.cfg.state_len * c.hc * c.hidden)?,
@@ -603,10 +590,7 @@ impl<D: Device> Model<D> {
                 w.extend([&p.key.w, &p.value.w]);
             }
             w.extend([&l.attn_hc.down.w, &l.attn_hc.up.w]);
-            match &l.mixer {
-                Mixer::Attn(a) => w.extend([&a.q.w, &a.k.w, &a.v.w, &a.o.w]),
-                Mixer::DeltaNet(g) => w.extend([&g.qkv.w, &g.z.w, &g.b.w, &g.a.w, &g.out.w]),
-            }
+            w.extend(l.mixer.weights());
             w.extend([&l.mlp_hc.down.w, &l.mlp_hc.up.w]);
             let m = &l.moe;
             w.extend([&m.sh_gate.w, &m.sh_up.w, &m.sh_down.w, &m.sh_g.w]);
@@ -682,28 +666,24 @@ impl<D: Device> Model<D> {
         offset: usize,
     ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
-        let (heads, kvh, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
-        let qg = dev.linear(&a.q.w, x, rows)?;
-        let [q, gate] = parts(dev.split(&qg, rows * heads, &[hd, hd])?)?;
-        let mut q = dev.rms_norm(&q, &a.q_norm, hd, c.eps)?;
-        let k = dev.linear(&a.k.w, x, rows)?;
-        let mut k = dev.rms_norm(&k, &a.k_norm, hd, c.eps)?;
-        let v = dev.linear(&a.v.w, x, rows)?;
-        dev.rope(&mut q, &self.inv_freq, rows, heads, hd, offset)?;
-        dev.rope(&mut k, &self.inv_freq, rows, kvh, hd, offset)?;
-        dev.append(k_cache, &k)?;
-        dev.append(v_cache, &v)?;
-        let shape = AttnShape {
-            rows,
-            heads,
-            kv_heads: kvh,
-            head_dim: hd,
-            offset,
-            scale: 1.0 / (hd as f32).sqrt(),
+        let geom = AttnGeom {
+            heads: c.n_heads,
+            kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            eps: c.eps,
+            gated: true,
         };
-        let mut out = dev.attention(&q, k_cache, v_cache, &shape)?;
-        dev.mul_act(&mut out, &gate, Act::Sigmoid)?;
-        dev.linear(&a.o.w, &out, rows)
+        attention(
+            dev,
+            a,
+            &geom,
+            &self.inv_freq,
+            k_cache,
+            v_cache,
+            x,
+            rows,
+            offset,
+        )
     }
 
     fn delta_net(
@@ -716,45 +696,12 @@ impl<D: Device> Model<D> {
         rows: usize,
     ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
-        let lin = &c.linear;
-        let (nk, nv, dk, dv) = (
-            lin.num_key_heads,
-            lin.num_value_heads,
-            lin.key_head_dim,
-            lin.value_head_dim,
-        );
-        let (key_dim, value_dim) = (nk * dk, nv * dv);
-        let mixed = dev.linear(&g.qkv.w, x, rows)?;
-        let z = dev.linear(&g.z.w, x, rows)?;
-        let b = dev.linear(&g.b.w, x, rows)?;
-        let a = dev.linear(&g.a.w, x, rows)?;
-        let shape = ConvShape {
-            rows,
-            channels: 2 * key_dim + value_dim,
-            taps: lin.conv_kernel_dim,
-            dilation: 1,
-        };
-        let co = dev.conv_silu(conv, &mixed, &g.conv, &shape)?;
-        let [mut q, mut k, v] = parts(dev.split(&co, rows, &[key_dim, key_dim, value_dim])?)?;
-        dev.l2_norm(&mut q, dk, 1.0 / (dk as f32).sqrt())?;
-        dev.l2_norm(&mut k, dk, 1.0)?;
-        let (beta, decay) = dev.gdn_gates(&b, &a, &g.a_log, &g.dt_bias, rows, nv)?;
-        let shape = GdnShape {
-            tokens: rows,
-            k_heads: nk,
-            v_heads: nv,
-            k_dim: dk,
-            v_dim: dv,
-        };
-        let y = dev.gdn(rec, &q, &k, &v, &decay, &beta, &shape)?;
-        let mut y = dev.rms_norm(&y, &g.norm, dv, c.eps)?;
         let act = if c.output_gate == OutputGate::Silu {
             Act::Silu
         } else {
             Act::Sigmoid
         };
-        dev.mul_act(&mut y, &z, act)?;
-        dev.linear(&g.out.w, &y, rows)
+        delta_net(dev, g, &c.linear, c.eps, act, conv, rec, x, rows)
     }
 
     fn moe(&self, dev: &D, m: &Moe<D>, x: &D::Buf, rows: usize) -> Result<D::Buf, Error> {
@@ -834,6 +781,224 @@ impl<D: Device> Model<D> {
         dev.add(&mut gated, &conv)?;
         Ok(gated)
     }
+}
+
+impl<D: Device> crate::Net<D> for Model<D> {
+    fn new_state(&self, dev: &D) -> Result<State<D::Buf>, Error> {
+        Model::new_state(self, dev)
+    }
+
+    fn forward(
+        &self,
+        dev: &D,
+        st: &mut State<D::Buf>,
+        ids: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, Error> {
+        Model::forward(self, dev, st, ids, want_logits)
+    }
+
+    fn linears(&self) -> usize {
+        self.linears
+    }
+
+    fn shape(&self) -> crate::Shape {
+        let c = &self.cfg;
+        crate::Shape {
+            family: "qwen4",
+            layers: c.n_layers,
+            hidden: c.hidden,
+            experts: c.n_experts,
+            top_k: c.top_k,
+            vocab: c.vocab,
+            eos: vec![c.eos],
+        }
+    }
+}
+
+/// `theta^(-2i / rope_dim)` for the first half of the rotated lanes.
+pub(crate) fn inv_freq(theta: f32, rope_dim: usize) -> Vec<f32> {
+    (0..rope_dim / 2)
+        .map(|i| (theta as f64).powf(-2.0 * i as f64 / rope_dim as f64) as f32)
+        .collect()
+}
+
+/// The token mixer of layer prefix `p`: gated full attention or a
+/// GatedDeltaNet, as the Qwen4 and Qwen3.5 checkpoints name them.
+pub(crate) fn load_mixer<D: Device>(
+    ld: &mut Loader<'_, D>,
+    p: &str,
+    kind: LayerType,
+    lin: &LinearAttnConfig,
+) -> Result<Mixer<D>, Error> {
+    Ok(match kind {
+        LayerType::FullAttention => {
+            let a = format!("{p}.self_attn");
+            Mixer::Attn(Attn {
+                q: ld.linear(&format!("{a}.q_proj"))?,
+                k: ld.linear(&format!("{a}.k_proj"))?,
+                v: ld.linear(&format!("{a}.v_proj"))?,
+                o: ld.linear(&format!("{a}.o_proj"))?,
+                q_norm: ld.vector(&format!("{a}.q_norm.weight"))?,
+                k_norm: ld.vector(&format!("{a}.k_norm.weight"))?,
+            })
+        }
+        LayerType::LinearAttention => {
+            let a = format!("{p}.linear_attn");
+            Mixer::DeltaNet(DeltaNet {
+                qkv: ld.linear(&format!("{a}.in_proj_qkv"))?,
+                z: ld.linear(&format!("{a}.in_proj_z"))?,
+                b: ld.linear(&format!("{a}.in_proj_b"))?,
+                a: ld.linear(&format!("{a}.in_proj_a"))?,
+                out: ld.linear(&format!("{a}.out_proj"))?,
+                conv: ld.conv(
+                    &format!("{a}.conv1d.weight"),
+                    conv_dim(lin),
+                    lin.conv_kernel_dim,
+                )?,
+                a_log: ld.vector(&format!("{a}.A_log"))?,
+                dt_bias: ld.vector(&format!("{a}.dt_bias"))?,
+                norm: ld.vector(&format!("{a}.norm.weight"))?,
+            })
+        }
+    })
+}
+
+fn conv_dim(lin: &LinearAttnConfig) -> usize {
+    2 * lin.num_key_heads * lin.key_head_dim + lin.num_value_heads * lin.value_head_dim
+}
+
+impl<D: Device> Mixer<D> {
+    /// An empty KV cache, or zero recurrent and convolution states.
+    pub(crate) fn new_state(
+        &self,
+        dev: &D,
+        lin: &LinearAttnConfig,
+    ) -> Result<MixerState<D::Buf>, Error> {
+        let zeros = |n: usize| dev.upload(&vec![0.0; n]);
+        Ok(match self {
+            Mixer::Attn(_) => MixerState::Attn {
+                k: zeros(0)?,
+                v: zeros(0)?,
+            },
+            Mixer::DeltaNet(_) => MixerState::DeltaNet {
+                conv: zeros((lin.conv_kernel_dim - 1) * conv_dim(lin))?,
+                rec: zeros(lin.num_value_heads * lin.value_head_dim * lin.key_head_dim)?,
+            },
+        })
+    }
+
+    /// The weights a step reads, for [`Device::prefetch`].
+    pub(crate) fn weights(&self) -> Vec<&D::Weight> {
+        match self {
+            Mixer::Attn(a) => vec![&a.q.w, &a.k.w, &a.v.w, &a.o.w],
+            Mixer::DeltaNet(g) => vec![&g.qkv.w, &g.z.w, &g.b.w, &g.a.w, &g.out.w],
+        }
+    }
+}
+
+/// Full-attention geometry.
+pub(crate) struct AttnGeom {
+    pub(crate) heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) eps: f32,
+    /// `q_proj` interleaves a sigmoid gate for the output with each head.
+    pub(crate) gated: bool,
+}
+
+/// Gated full attention with per-head q/k RMSNorm and partial RoPE; appends
+/// this step's keys and values to the cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention<D: Device>(
+    dev: &D,
+    a: &Attn<D>,
+    g: &AttnGeom,
+    inv_freq: &D::Buf,
+    k_cache: &mut D::Buf,
+    v_cache: &mut D::Buf,
+    x: &D::Buf,
+    rows: usize,
+    offset: usize,
+) -> Result<D::Buf, Error> {
+    let (heads, kvh, hd) = (g.heads, g.kv_heads, g.head_dim);
+    let q = dev.linear(&a.q.w, x, rows)?;
+    let (q, gate) = if g.gated {
+        let [q, gate] = parts(dev.split(&q, rows * heads, &[hd, hd])?)?;
+        (q, Some(gate))
+    } else {
+        (q, None)
+    };
+    let mut q = dev.rms_norm(&q, &a.q_norm, hd, g.eps)?;
+    let k = dev.linear(&a.k.w, x, rows)?;
+    let mut k = dev.rms_norm(&k, &a.k_norm, hd, g.eps)?;
+    let v = dev.linear(&a.v.w, x, rows)?;
+    dev.rope(&mut q, inv_freq, rows, heads, hd, offset)?;
+    dev.rope(&mut k, inv_freq, rows, kvh, hd, offset)?;
+    dev.append(k_cache, &k)?;
+    dev.append(v_cache, &v)?;
+    let shape = AttnShape {
+        rows,
+        heads,
+        kv_heads: kvh,
+        head_dim: hd,
+        offset,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    let mut out = dev.attention(&q, k_cache, v_cache, &shape)?;
+    if let Some(gate) = gate {
+        dev.mul_act(&mut out, &gate, Act::Sigmoid)?;
+    }
+    dev.linear(&a.o.w, &out, rows)
+}
+
+/// GatedDeltaNet: projections, causal conv, the delta rule, and the gated
+/// RMSNorm (`act(z)`) before the output projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delta_net<D: Device>(
+    dev: &D,
+    g: &DeltaNet<D>,
+    lin: &LinearAttnConfig,
+    eps: f32,
+    act: Act,
+    conv: &mut D::Buf,
+    rec: &mut D::Buf,
+    x: &D::Buf,
+    rows: usize,
+) -> Result<D::Buf, Error> {
+    let (nk, nv, dk, dv) = (
+        lin.num_key_heads,
+        lin.num_value_heads,
+        lin.key_head_dim,
+        lin.value_head_dim,
+    );
+    let (key_dim, value_dim) = (nk * dk, nv * dv);
+    let mixed = dev.linear(&g.qkv.w, x, rows)?;
+    let z = dev.linear(&g.z.w, x, rows)?;
+    let b = dev.linear(&g.b.w, x, rows)?;
+    let a = dev.linear(&g.a.w, x, rows)?;
+    let shape = ConvShape {
+        rows,
+        channels: 2 * key_dim + value_dim,
+        taps: lin.conv_kernel_dim,
+        dilation: 1,
+    };
+    let co = dev.conv_silu(conv, &mixed, &g.conv, &shape)?;
+    let [mut q, mut k, v] = parts(dev.split(&co, rows, &[key_dim, key_dim, value_dim])?)?;
+    dev.l2_norm(&mut q, dk, 1.0 / (dk as f32).sqrt())?;
+    dev.l2_norm(&mut k, dk, 1.0)?;
+    let (beta, decay) = dev.gdn_gates(&b, &a, &g.a_log, &g.dt_bias, rows, nv)?;
+    let shape = GdnShape {
+        tokens: rows,
+        k_heads: nk,
+        v_heads: nv,
+        k_dim: dk,
+        v_dim: dv,
+    };
+    let y = dev.gdn(rec, &q, &k, &v, &decay, &beta, &shape)?;
+    let mut y = dev.rms_norm(&y, &g.norm, dv, eps)?;
+    dev.mul_act(&mut y, &z, act)?;
+    dev.linear(&g.out.w, &y, rows)
 }
 
 fn load_ple<D: Device>(

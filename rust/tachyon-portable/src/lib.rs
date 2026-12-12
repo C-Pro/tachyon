@@ -1,5 +1,5 @@
-//! Portable backend: the Qwen4 forward in plain Rust over the MLX-format
-//! checkpoint, for any OS and CPU, with no native dependencies.
+//! Portable backend: the Qwen4 and Qwen3.5 dense forwards in plain Rust over
+//! the MLX-format checkpoint, for any OS and CPU, with no native dependencies.
 //!
 //! It is the floor every platform gets and the numeric reference for the
 //! accelerated backends. The forward is written once against [`Device`]:
@@ -13,6 +13,7 @@ mod model;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 mod prefetch;
+mod qwen3_5;
 pub mod reference;
 #[cfg(feature = "mesh")]
 pub mod stage;
@@ -23,13 +24,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tachyon_core::Error;
+use tachyon_core::architecture::{self, Architecture};
 use tachyon_engine::worker::DecodeGraph;
+use tachyon_model::qwen3_5::Qwen35Config;
 use tachyon_model::qwen4::config::Qwen4Config;
 
 pub use device::{Device, Host};
 pub use kernels::Kernels;
 
 use model::{Model, State};
+use qwen3_5::Qwen35;
 use weights::Checkpoint;
 
 /// Backends compiled into this build, as `--backend` takes them: the host
@@ -38,25 +42,54 @@ pub fn available() -> Vec<&'static str> {
     kernels::available()
 }
 
+/// What a loaded checkpoint is, for logs and the MCP `runtime_stats` tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// `qwen4` or `qwen3_5`.
+    pub family: &'static str,
+    pub layers: usize,
+    pub hidden: usize,
+    /// Routed experts and experts per token; 0 for a dense model.
+    pub experts: usize,
+    pub top_k: usize,
+    pub vocab: usize,
+    /// The config's end-of-sequence ids.
+    pub eos: Vec<u32>,
+}
+
+/// One model family's forward over a device.
+trait Net<D: Device>: Send {
+    fn new_state(&self, dev: &D) -> Result<State<D::Buf>, Error>;
+    fn forward(
+        &self,
+        dev: &D,
+        st: &mut State<D::Buf>,
+        ids: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, Error>;
+    fn linears(&self) -> usize;
+    fn shape(&self) -> Shape;
+}
+
 /// A loaded model and its sequence state on one device.
 trait Run: Send {
     fn forward(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, Error>;
     fn reset(&mut self);
     fn state_bytes(&self) -> usize;
-    fn config(&self) -> &Qwen4Config;
+    fn shape(&self) -> Shape;
     fn linears(&self) -> usize;
     fn backend(&self) -> &str;
     fn device(&self) -> String;
 }
 
-struct Runner<D: Device> {
+struct Runner<D: Device, N> {
     dev: D,
-    model: Model<D>,
+    model: N,
     /// Allocated by the first forward after load or a reset.
     state: Option<State<D::Buf>>,
 }
 
-impl<D: Device> Run for Runner<D> {
+impl<D: Device, N: Net<D>> Run for Runner<D, N> {
     fn forward(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, Error> {
         let state = match &mut self.state {
             Some(s) => s,
@@ -75,12 +108,12 @@ impl<D: Device> Run for Runner<D> {
             .map_or(0, |s| s.bytes(|b| self.dev.len(b)))
     }
 
-    fn config(&self) -> &Qwen4Config {
-        &self.model.cfg
+    fn shape(&self) -> Shape {
+        self.model.shape()
     }
 
     fn linears(&self) -> usize {
-        self.model.linears
+        self.model.linears()
     }
 
     fn backend(&self) -> &str {
@@ -136,20 +169,37 @@ impl PortableGraph {
         mut dev: D,
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
-        let cfg = Qwen4Config::from_dir(dir)?;
+        let root = tachyon_core::config::read_checkpoint(dir)?;
+        let family =
+            architecture::require(&root, architecture::PORTABLE).map_err(Error::InvalidConfig)?;
         let checkpoint = Checkpoint::open(dir)?;
-        let model = Model::load(&checkpoint, cfg, &mut dev)?;
+        let run: Box<dyn Run> = match family {
+            Architecture::Qwen35 => {
+                let cfg = Qwen35Config::from_value(&root)?;
+                let model = Qwen35::load(&checkpoint, cfg, &mut dev)?;
+                Box::new(Runner {
+                    dev,
+                    model,
+                    state: None,
+                })
+            }
+            _ => {
+                let cfg = Qwen4Config::from_dir(dir)?;
+                let model = Model::load(&checkpoint, cfg, &mut dev)?;
+                Box::new(Runner {
+                    dev,
+                    model,
+                    state: None,
+                })
+            }
+        };
         let chunk = std::env::var("TACHYON_PORTABLE_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
             .unwrap_or(DEFAULT_PREFILL_CHUNK);
         Ok(Self {
-            run: Box::new(Runner {
-                dev,
-                model,
-                state: None,
-            }),
+            run,
             checkpoint,
             seen: Vec::new(),
             last: Vec::new(),
@@ -160,8 +210,8 @@ impl PortableGraph {
         })
     }
 
-    pub fn config(&self) -> &Qwen4Config {
-        self.run.config()
+    pub fn shape(&self) -> Shape {
+        self.run.shape()
     }
 
     /// The backend name, as `--backend` takes it.
@@ -200,7 +250,7 @@ impl PortableGraph {
             "backend={} device=[{}] layers={} linears={} mapped_mb={}",
             self.run.backend(),
             self.run.device(),
-            self.run.config().n_layers,
+            self.run.shape().layers,
             self.run.linears(),
             self.checkpoint.mapped_bytes() >> 20
         )
@@ -215,7 +265,7 @@ impl PortableGraph {
     }
 
     fn extend(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), Error> {
-        let vocab = self.run.config().vocab;
+        let vocab = self.run.shape().vocab;
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= vocab) {
             return Err(Error::InvalidConfig(format!(
                 "token {t} is outside the vocabulary of {vocab}"

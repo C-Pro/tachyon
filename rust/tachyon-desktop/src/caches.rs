@@ -167,7 +167,7 @@ pub fn scan_in(hub: &Path, studio: &[PathBuf], supported: &[Architecture]) -> Ve
     out.retain(|f| match catalog::family(&f.architectures, supported) {
         Some(Architecture::Qwen4) => f.bits == Some(4),
         Some(Architecture::Zaya) => f.bits.is_none(), // MLX quantizes the bf16 weights on load.
-        None => false,
+        Some(Architecture::Qwen35) | None => false,
     });
     out.sort_by(|a, b| (!a.complete, &a.repo).cmp(&(!b.complete, &b.repo)));
     out

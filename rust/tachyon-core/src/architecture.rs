@@ -6,6 +6,8 @@ use serde_json::Value;
 pub enum Architecture {
     Qwen4,
     Zaya,
+    /// Qwen3.5 dense text models (the vision tower is not read).
+    Qwen35,
 }
 
 impl Architecture {
@@ -13,6 +15,7 @@ impl Architecture {
         match self {
             Self::Qwen4 => &["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"],
             Self::Zaya => &["ZayaForCausalLM"],
+            Self::Qwen35 => &["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"],
         }
     }
 }
@@ -20,13 +23,19 @@ impl Architecture {
 pub const QWEN4: &[Architecture] = &[Architecture::Qwen4];
 pub const MLX: &[Architecture] = &[Architecture::Qwen4, Architecture::Zaya];
 pub const TORCH: &[Architecture] = &[Architecture::Qwen4, Architecture::Zaya];
+pub const PORTABLE: &[Architecture] = &[Architecture::Qwen4, Architecture::Qwen35];
+const ALL: &[Architecture] = &[
+    Architecture::Qwen4,
+    Architecture::Zaya,
+    Architecture::Qwen35,
+];
 
 pub fn identify<'a>(
     names: impl Iterator<Item = &'a str>,
     supported: &[Architecture],
 ) -> Option<Architecture> {
     let mut known =
-        names.filter_map(|name| MLX.iter().copied().find(|a| a.names().contains(&name)));
+        names.filter_map(|name| ALL.iter().copied().find(|a| a.names().contains(&name)));
     let family = known.next()?;
     // Aliases can describe one model, but two different families cannot.
     (supported.contains(&family) && known.all(|a| a == family)).then_some(family)
@@ -77,6 +86,17 @@ mod tests {
         let (_, choices) = error.split_once("supported: ").unwrap();
         assert!(choices.contains("Qwen4MoeForConditionalGeneration"));
         assert!(!choices.contains("ZayaForCausalLM"));
+    }
+
+    #[test]
+    fn qwen3_5_is_portable_only() {
+        let cfg = json!({"architectures": ["Qwen3_5ForConditionalGeneration"]});
+        assert_eq!(require(&cfg, PORTABLE).unwrap(), Architecture::Qwen35);
+        for other in [QWEN4, MLX, TORCH] {
+            assert!(require(&cfg, other).is_err());
+        }
+        let mixed = json!({"architectures": ["Qwen3_5ForCausalLM", "Qwen4MoeForCausalLM"]});
+        assert!(require(&mixed, PORTABLE).is_err());
     }
 
     #[test]

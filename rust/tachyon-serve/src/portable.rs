@@ -12,16 +12,17 @@ impl Introspect for PortableGraph {
     }
 
     fn runtime(&self) -> Value {
-        let c = self.config();
+        let c = self.shape();
         json!({
             "backend": "portable",
             "portable_backend": self.backend(),
             "device": self.device(),
             "portable_backends": tachyon_portable::available(),
             "model": {
-                "layers": c.n_layers,
+                "family": c.family,
+                "layers": c.layers,
                 "hidden": c.hidden,
-                "experts": c.n_experts,
+                "experts": c.experts,
                 "top_k": c.top_k,
                 "vocab": c.vocab,
             },

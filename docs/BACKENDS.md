@@ -45,6 +45,15 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
 
 `rust/tachyon-portable`. Pure Rust, threads via rayon.
 
+- **Models**: the Qwen4 architecture of the 35B checkpoint, and the dense
+  Qwen3.5 models (`qwen3_5`: GatedDeltaNet and gated attention layers, SwiGLU
+  MLP, tied head), the latter only here: `mlx` and `torch` refuse them. A
+  Qwen3.5 checkpoint loads from the mlx-community layout, with or without its
+  vision tower (`language_model.model.*`), from mlx_lm's (`model.language_model.*`)
+  and from a text-only copy (`model.*`). On Qwen3.5 0.8B 4-bit its greedy
+  output matched mlx_lm in f32 token for token on a chat prompt (24
+  generated tokens). The phone app runs these models (`rust/tachyon-desktop`).
+
 - **Weights** are read in place from the memory-mapped safetensors shards:
   no copy at load, and pages a step does not need are never read. 2-, 4- and
   8-bit affine weights with any group size, and dense BF16/F16/F32.
@@ -365,7 +374,11 @@ so GPUs go behind `Device`.
 The tiny fixture is `rust/tachyon-torch/fixtures/tiny`: a 4-layer, 3.9 MB
 checkpoint with the full architecture, made by
 `rust/tachyon-torch/fixtures/gen_tiny.py`, with logits from mlx_lm in bf16 and
-from the same weights in f32.
+from the same weights in f32. `fixtures/tiny-qwen3_5` (1.6 MB, made by
+`gen_tiny_qwen3_5.py`) is its Qwen3.5 counterpart for the portable backend:
+the parity tests run on both. Its final norm is sharp (about 20) so greedy
+tokens are well apart, which also scales the int8 kernels' error: their
+bound there is 4e-3 against the f32 truth, 2e-3 on `tiny`.
 
 ## Measuring
 

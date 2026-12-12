@@ -682,6 +682,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                     ablation.clone(),
                     *ablation_default,
                 ),
+                other => fail(format!("{other:?} checkpoints need --backend cpu")),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -697,7 +698,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            architecture(tachyon_core::architecture::QWEN4);
+            architecture(tachyon_core::architecture::PORTABLE);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",

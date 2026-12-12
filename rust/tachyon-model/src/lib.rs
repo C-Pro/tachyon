@@ -34,5 +34,6 @@ pub mod probe;
 pub mod sampling;
 pub mod tokenizer;
 
+pub mod qwen3_5;
 pub mod qwen4;
 pub mod zaya;
