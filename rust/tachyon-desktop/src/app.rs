@@ -1767,6 +1767,12 @@ pub async fn prefix_clear(state: State<'_, App>) -> Res<String> {
 }
 
 #[tauri::command]
+pub async fn pins_clear(state: State<'_, App>) -> Res<String> {
+    let freed = storage::clear_pins(&front::pins_dir(&state.data_dir))?;
+    Ok(format!("Freed {}.", hf::gb(freed)))
+}
+
+#[tauri::command]
 pub async fn hub_search(state: State<'_, App>, query: String) -> Res<Vec<hf::Found>> {
     let cfg = state.store.get();
     let q = query.trim();

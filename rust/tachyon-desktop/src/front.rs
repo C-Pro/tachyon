@@ -19,7 +19,7 @@ use crate::server::Phase;
 use crate::{settings, watch};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -34,6 +34,15 @@ const MAX_SEEN: usize = 64;
 /// Most last requests kept for a pin, and their bytes in all.
 const MAX_LAST: usize = 16;
 const LAST_BYTES: usize = 32 * 1024 * 1024;
+/// Largest request body a pin writes. A pin holds a client's own text, source
+/// code and secrets included, so it stays small.
+pub const MAX_PIN: usize = 1024 * 1024;
+/// Most a pin file may take on disk before it is not read: JSON escaping can
+/// turn each byte of the body into six.
+pub const MAX_PIN_FILE: u64 = 8 * 1024 * 1024;
+/// Age past which a pin is not sent again: a prompt older than a month is
+/// unlikely to still match the client's prefix.
+pub const PIN_AGE_S: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default)]
 struct Seen {
@@ -246,8 +255,10 @@ pub fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("no free port for the server: {e}"))
 }
 
-fn pins_dir(state: &App) -> PathBuf {
-    state.data_dir.join("pins")
+/// The folder pins live in. Only [`warm`] and the pin commands read it; a
+/// crash bundle or diagnostics text must not include it.
+pub fn pins_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("pins")
 }
 
 /// A file name for a client name.
@@ -262,11 +273,31 @@ fn pin_file(state: &App, client: &str) -> PathBuf {
             }
         })
         .collect();
-    pins_dir(state).join(format!("{safe}.json"))
+    pins_dir(&state.data_dir).join(format!("{safe}.json"))
+}
+
+/// Whether a pin written at `at` is still used; a clock that went back does
+/// not make every pin stale.
+fn fresh(at: u64, now: u64) -> bool {
+    now.saturating_sub(at) <= PIN_AGE_S
+}
+
+/// When a pin file was written, in seconds since the epoch.
+fn written(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn sized(len: u64) -> bool {
+    len <= MAX_PIN as u64
 }
 
 fn pinned(state: &App, client: &str) -> bool {
-    pin_file(state, client).is_file()
+    std::fs::metadata(pin_file(state, client)).is_ok_and(|m| {
+        m.is_file() && m.len() <= MAX_PIN_FILE && fresh(written(&m), watch::unix_now())
+    })
 }
 
 /// The request a pin sends again: the client's request with one output
@@ -301,16 +332,31 @@ pub fn warm_body(path: &str, body: &[u8]) -> Option<Vec<u8>> {
 pub async fn warm(app: AppHandle) {
     let state = app.state::<App>();
     let base = state.server.view().base_url;
-    let Ok(rd) = std::fs::read_dir(pins_dir(&state)) else {
+    let Ok(rd) = std::fs::read_dir(pins_dir(&state.data_dir)) else {
         return;
     };
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
         .expect("http client");
+    let now = watch::unix_now();
     let mut done = 0;
     for e in rd.flatten() {
-        let Ok(bytes) = std::fs::read(e.path()) else {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_PIN_FILE {
+            continue;
+        }
+        if !fresh(written(&meta), now) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
         let Ok(pin) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -460,7 +506,14 @@ pub fn pin(state: &App, name: &str, on: bool) -> Result<(), String> {
         .cloned()
         .ok_or_else(|| format!("No request from {name} yet: let it send one first."))?;
     let body = String::from_utf8(body).map_err(|_| "The request is not text.".to_string())?;
-    std::fs::create_dir_all(pins_dir(state)).map_err(|e| e.to_string())?;
+    if !sized(body.len() as u64) {
+        return Err(format!(
+            "The request is too large to pin: {} bytes; a pin holds at most {} bytes.",
+            body.len(),
+            MAX_PIN
+        ));
+    }
+    std::fs::create_dir_all(pins_dir(&state.data_dir)).map_err(|e| e.to_string())?;
     let json =
         serde_json::json!({ "client": name, "path": path, "body": body, "at": watch::unix_now() });
     crate::config::write_private(&file, json.to_string().as_bytes()).map_err(|e| e.to_string())
@@ -502,6 +555,58 @@ mod tests {
         }
         assert!(last.iter().map(|o| o.body.len()).sum::<usize>() <= LAST_BYTES);
         assert_eq!(last.last().unwrap().client, "big4");
+    }
+
+    #[test]
+    fn pin_refuses_a_body_past_the_cap() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pin-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = App::new(dir.clone(), dir.clone());
+        state.front.last.lock().unwrap().push(Kept {
+            client: "big".into(),
+            path: "/v1/chat/completions".into(),
+            body: vec![b'x'; MAX_PIN + 1],
+        });
+        let err = pin(&state, "big", true).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(!pin_file(&state, "big").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_pin_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pin-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = App::new(dir.clone(), dir.clone());
+        std::fs::create_dir_all(pins_dir(&state.data_dir)).unwrap();
+        let file = pin_file(&state, "omp");
+        std::fs::write(
+            &file,
+            br#"{"client":"omp","path":"/v1/chat/completions","body":"x","at":0}"#,
+        )
+        .unwrap();
+        assert!(pinned(&state, "omp"));
+        let old = std::time::SystemTime::now() - Duration::from_secs(PIN_AGE_S + 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(!pinned(&state, "omp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pins_have_a_size_cap_and_an_age_limit() {
+        assert!(sized(MAX_PIN as u64));
+        assert!(!sized(MAX_PIN as u64 + 1));
+        assert!(fresh(1_000, 1_000 + PIN_AGE_S));
+        assert!(!fresh(1_000, 1_000 + PIN_AGE_S + 1));
+        // A clock that went back does not expire every pin.
+        assert!(fresh(2_000, 1_000));
     }
 
     #[test]

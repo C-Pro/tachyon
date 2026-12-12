@@ -34,8 +34,9 @@ const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PENDING: usize = 128;
 /// The same, from one address, so that one machine cannot take every slot.
 const MAX_PENDING_PER_PEER: usize = 16;
-/// Request bodies kept per client for pinning, at most.
-pub const MAX_KEPT: usize = 8 * 1024 * 1024;
+/// Request bodies kept per client for pinning, at most: a pin refuses a
+/// larger one, so nothing more is held for it.
+pub const MAX_KEPT: usize = 1024 * 1024;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 

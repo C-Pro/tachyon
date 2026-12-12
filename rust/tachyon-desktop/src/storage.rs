@@ -2,7 +2,7 @@
 //! this app's own data, with free space on their volumes.
 
 use crate::config::{self, Config};
-use crate::{catalog, hf, settings};
+use crate::{catalog, front, hf, settings};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,10 @@ pub struct Storage {
     pub models_free: Option<u64>,
     pub prefix: Item,
     pub prefix_free: Option<u64>,
+    /// One item per pin file: the client's name, the file and its bytes.
+    pub pins: Vec<Item>,
+    pub pins_total: u64,
+    pub pins_dir: String,
     pub app: Item,
     pub low: bool,
 }
@@ -48,6 +52,8 @@ pub fn scan(cfg: &Config, data_dir: &Path) -> Storage {
         .filter(|i| i.bytes > 0)
         .collect();
     let prefix = prefix_dir(cfg);
+    let pins_dir = front::pins_dir(data_dir);
+    let pins = pin_files(&pins_dir);
     let models_free = hf::free_space(&cfg.models_dir());
     Storage {
         models_total: models.iter().map(|m| m.bytes).sum(),
@@ -60,12 +66,58 @@ pub fn scan(cfg: &Config, data_dir: &Path) -> Storage {
             bytes: catalog::dir_size(&prefix),
             path: prefix.display().to_string(),
         },
+        pins_total: pins.iter().map(|p| p.bytes).sum(),
+        pins,
+        pins_dir: pins_dir.display().to_string(),
         app: Item {
             name: "App data".into(),
             bytes: catalog::dir_size(data_dir),
             path: data_dir.display().to_string(),
         },
     }
+}
+
+/// The pin files in `dir`, named by their client; other files are left out.
+fn pin_files(dir: &Path) -> Vec<Item> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut pins: Vec<Item> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stem = name.strip_suffix(".json")?;
+            Some(Item {
+                name: stem.to_string(),
+                bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
+                path: e.path().display().to_string(),
+            })
+        })
+        .collect();
+    pins.sort_by(|a, b| a.name.cmp(&b.name));
+    pins
+}
+
+/// Deletes every pin file (`*.json`) and nothing else in the folder.
+/// Returns the bytes freed.
+pub fn clear_pins(dir: &Path) -> Result<u64, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    let mut freed = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".json") && e.file_type().is_ok_and(|t| t.is_file()) {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(e.path()).is_ok() {
+                freed += len;
+            }
+        }
+    }
+    Ok(freed)
 }
 
 /// Deletes the snapshot files (`*.pfx` and unfinished `.tmp-*` writes) and
@@ -93,6 +145,27 @@ pub fn clear_prefix(dir: &Path) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_pins_deletes_only_pin_files() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("omp.json"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("codex.json"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+        let pins = pin_files(&dir);
+        assert_eq!(
+            pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["codex", "omp"]
+        );
+        assert_eq!(pins.iter().map(|p| p.bytes).sum::<u64>(), 15);
+        assert_eq!(clear_pins(&dir).unwrap(), 15);
+        assert!(dir.join("notes.txt").exists());
+        assert!(!dir.join("omp.json").exists());
+        assert_eq!(clear_pins(&dir.join("missing")).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn clear_prefix_deletes_only_snapshots() {
