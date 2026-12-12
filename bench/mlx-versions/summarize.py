@@ -147,11 +147,26 @@ def workload_row(workload, text, where):
     fail(f"unknown workload {workload}")
 
 
+def arm_logs(directory, tag, kind):
+    """Logs named `<tag>-<kind><number>.log`, matched exactly.
+
+    A glob like `<tag>-r*` also picks up another arm whose label starts with
+    this one (`main` and `main-fix`), and warmup logs are never `-r<number>`.
+    """
+    pattern = re.compile(re.escape(tag) + "-" + kind + r"(\d+)\.log$")
+    found = []
+    for path in glob.glob(os.path.join(directory, "*.log")):
+        m = pattern.fullmatch(os.path.basename(path))
+        if m:
+            found.append((int(m.group(1)), path))
+    return [path for _, path in sorted(found)]
+
+
 def arm_rows(run_dir, workload, tag):
-    pattern = os.path.join(run_dir, "logs", workload, f"{tag}-r*.log")
-    files = sorted(glob.glob(pattern))
+    directory = os.path.join(run_dir, "logs", workload)
+    files = arm_logs(directory, tag, "r")
     if not files:
-        fail(f"no logs for {workload}/{tag} (looked for {pattern})")
+        fail(f"no logs for {workload}/{tag} (looked for {tag}-r<N>.log in {directory})")
     rows = []
     for path in files:
         with open(path) as f:
@@ -178,14 +193,19 @@ def build_workload(workload, a_rows, b_rows):
         b = [r[key] for r in b_rows if key in r]
         if a or b:
             out[key] = compare(a, b)
-    if "exact_token_equal" in a_rows[0] or "exact_token_equal" in b_rows[0]:
+    if any("exact_token_equal" in r for r in a_rows + b_rows):
+        # Worst rep per arm: one bad rep is a failure, not a median.
+        def worst(rows, key, pick):
+            vals = [r[key] for r in rows if key in r]
+            return pick(vals) if vals else None
+
         out["exactness"] = {
-            "baseline": a_rows[0].get("exact_token_equal"),
-            "candidate": b_rows[0].get("exact_token_equal"),
-            "sessions": a_rows[0].get("exact_sessions"),
+            "baseline": worst(a_rows, "exact_token_equal", min),
+            "candidate": worst(b_rows, "exact_token_equal", min),
+            "sessions": worst(a_rows + b_rows, "exact_sessions", min),
             "logits_hash_mismatch": {
-                "baseline": a_rows[0].get("logits_hash_mismatch"),
-                "candidate": b_rows[0].get("logits_hash_mismatch"),
+                "baseline": worst(a_rows, "logits_hash_mismatch", max),
+                "candidate": worst(b_rows, "logits_hash_mismatch", max),
             },
         }
     ha, hb = token_hash_values(a_rows), token_hash_values(b_rows)
@@ -197,6 +217,26 @@ def build_workload(workload, a_rows, b_rows):
             "stable_within_candidate": len(hb) == 1,
             "same": ha == hb,
         }
+    return out
+
+
+def tripwires(workloads):
+    """Within-arm correctness failures: unstable hashes, unequal batch tokens."""
+    out = []
+    for name, row in workloads.items():
+        th = row.get("token_hash")
+        if th:
+            for arm in ("baseline", "candidate"):
+                if not th[f"stable_within_{arm}"]:
+                    hashes = th[arm]
+                    out.append(f"{name}: {arm} token hash not stable across reps "
+                               f"({len(hashes)} distinct: {', '.join(hashes) or 'none'})")
+        ex = row.get("exactness")
+        if ex:
+            for arm in ("baseline", "candidate"):
+                if ex[arm] is None or ex[arm] != ex["sessions"]:
+                    out.append(f"{name}: {arm} batched tokens equal serial in "
+                               f"{ex[arm]}/{ex['sessions']} sessions")
     return out
 
 
@@ -224,7 +264,7 @@ def parse_profile(text):
 
 
 def profile_rows(run_dir, profile, tag):
-    files = sorted(glob.glob(os.path.join(run_dir, "logs", profile, f"{tag}-*.log")))
+    files = arm_logs(os.path.join(run_dir, "logs", profile), tag, "")
     if not files:
         fail(f"no {profile} logs for {tag}")
     per_log = []
@@ -249,7 +289,7 @@ def profile_rows(run_dir, profile, tag):
                 if name in parsed and parsed[name][field] is not None
             ]
             if values:
-                row[field] = stats(values)
+                row[field] = dict(stats(values), values=values)
         out.append(row)
     return out
 
@@ -265,8 +305,9 @@ def build_profile(run_dir, profile, tag_a, tag_b):
         ra, rb = a_by_name.get(name), by_name.get(name)
         row = {"name": name}
         for field in ("build", "encode", "wait", "total"):
-            va = [ra[field]["median"]] if ra and field in ra else []
-            vb = [rb[field]["median"]] if rb and field in rb else []
+            # Every run, not a median of them: the table shows n and spread.
+            va = ra[field]["values"] if ra and field in ra else []
+            vb = rb[field]["values"] if rb and field in rb else []
             row[field] = compare(va, vb)
         rows.append(row)
     return {"rows": rows}
@@ -297,9 +338,12 @@ def build_report(run_dir, tag_a=None, tag_b=None):
             "checkpoint": meta.get("checkpoint"),
             "protocol": meta.get("protocol"),
             "workloads": meta.get("workloads"),
+            "libmlx": meta.get("libmlx"),
+            "dyld_unset": meta.get("dyld_unset"),
         },
         "workloads": {},
         "operations": {},
+        "tripwires": [],
         "notes": [
             "cross-version comparison is screening, not a gate (token hashes differ)",
             "per-step times come from each arm's own binary; the model and prompt"
@@ -312,6 +356,7 @@ def build_report(run_dir, tag_a=None, tag_b=None):
             arm_rows(run_dir, workload, tag_a),
             arm_rows(run_dir, workload, tag_b),
         )
+    report["tripwires"] = tripwires(report["workloads"])
     for profile, key in PROFILES.items():
         report["operations"][key] = build_profile(run_dir, profile, tag_a, tag_b)
     return report
@@ -339,6 +384,31 @@ def md_cell(entry, digits=2):
     )
 
 
+def libmlx_line(libmlx):
+    if not libmlx:
+        return "- libmlx: not recorded (no libmlx.json in the run); the arms are not proven to differ"
+    parts = []
+    for label, arm in libmlx.items():
+        digests = ", ".join(d[:12] for d in arm.get("sha256", [])) or "?"
+        parts.append(f"`{label}` sha256 `{digests}`")
+    return "- libmlx loaded (resolved through each binary's rpath, DYLD_* unset): " + "; ".join(parts)
+
+
+def within_arm(row):
+    """Per-arm correctness cell: hash stability, or batched-vs-serial equality."""
+    ex = row.get("exactness")
+    if ex:
+        return f"exact A {ex['baseline']}/{ex['sessions']}, B {ex['candidate']}/{ex['sessions']}"
+    th = row.get("token_hash")
+    if not th:
+        return "-"
+    cells = []
+    for arm, letter in (("baseline", "A"), ("candidate", "B")):
+        n = len(th[arm])
+        cells.append(f"{letter} stable" if th[f"stable_within_{arm}"] else f"{letter} UNSTABLE ({n} hashes)")
+    return ", ".join(cells)
+
+
 def markdown(report):
     base, cand = report["baseline"], report["candidate"]
     env = report["environment"]
@@ -352,11 +422,12 @@ def markdown(report):
         f"- candidate: `{cand.get('label')}` (MLX {cand.get('mlx_version', '?')})",
         f"- host: {host.get('model', '?')} / {host.get('os', '?')} / {host.get('arch', '?')}",
         f"- checkpoint: index sha256 `{ckpt.get('index_sha256', '?')}`",
+        libmlx_line(env.get("libmlx")),
         f"- protocol: warmup {proto.get('warmup', '?')}, reps {proto.get('reps', '?')}, "
         f"cooldown {proto.get('cooldown_s', '?')} s, {proto.get('order', '?')}",
         "",
-        "| workload | tokens/step | step A ms | step B ms | Δ step | tok/s A | tok/s B | Δ tok/s | tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| workload | tokens/step | step A ms | step B ms | Δ step | tok/s A | tok/s B | Δ tok/s | tokens A vs B | within each arm |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for workload, row in report["workloads"].items():
         step = row.get("step_ms") or {}
@@ -371,8 +442,15 @@ def markdown(report):
         else:
             tokens = "-"
         lines.append(
-            f"| {workload} | {row['tokens_per_step']} | {sa} | {sb} | {sp} | {ta} | {tb} | {tp} | {tokens} |"
+            f"| {workload} | {row['tokens_per_step']} | {sa} | {sb} | {sp} | {ta} | {tb} | {tp} | {tokens} | {within_arm(row)} |"
         )
+    lines += ["", "### Within-arm checks", ""]
+    if report.get("tripwires"):
+        lines += [f"- FAIL {t}" for t in report["tripwires"]]
+        lines.append("- the step deltas above are not trustworthy until these are explained")
+    else:
+        lines.append("- token hashes are stable across reps in each arm, and batched tokens "
+                     "equal serial tokens in every rep")
     lines.append("")
     for workload, row in report["workloads"].items():
         step = row.get("step_ms")
@@ -386,9 +464,10 @@ def markdown(report):
         lines += [
             f"**{key}**",
             "",
-            "| op | build A | build B | Δ build | encode A | encode B | Δ encode | wait A | wait B | Δ wait | total A | total B | Δ total |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| op | build A | build B | Δ build | encode A | encode B | Δ encode | wait A | wait B | Δ wait | total A | total B | Δ total | n A/B | total A min..max | total B min..max |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
+        runs = 0
         for row in table["rows"]:
             cells = []
             for field in ("build", "encode", "wait", "total"):
@@ -399,12 +478,24 @@ def markdown(report):
                     cells.extend(
                         [fmt(entry["baseline"]["median"], 3), fmt(entry["candidate"]["median"], 3), pct(entry)]
                     )
+            tot = row.get("total")
+            if tot:
+                a, b = tot["baseline"], tot["candidate"]
+                cells += [f"{a['n']}/{b['n']}",
+                          f"{fmt(a['min'], 3)}..{fmt(a['max'], 3)}",
+                          f"{fmt(b['min'], 3)}..{fmt(b['max'], 3)}"]
+                runs = max(runs, min(a["n"], b["n"]))
+            else:
+                cells += ["-", "-", "-"]
             lines.append(f"| {row['name']} | " + " | ".join(cells) + " |")
         lines.append("")
+        if runs < 5:
+            lines += [f"Only {runs} run(s) per arm: below the 5 CONTRIBUTING.md asks for, "
+                      "so the spread is indicative only.", ""]
     lines += [
         "decision: **screening only** — a cross-MLX-version series is not a gate "
         "(token hashes differ across MLX releases). Read the step delta for direction; the within-arm "
-        "token hash is the correctness tripwire.",
+        "checks above are the correctness tripwire.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -485,7 +576,81 @@ def selftest():
         md = markdown(report)
         assert "decode-b1" in md and "Per-operation host time" in md
         assert "screening only" in md
-        print("selftest ok")
+        assert "| A stable, B stable |" in md and "exact A 8/8, B 8/8" in md, md
+        assert "token hashes are stable across reps" in md
+        assert "Only 1 run(s) per arm" in md
+        assert "libmlx: not recorded" in md
+    selftest_edges()
+    print("selftest ok")
+
+
+def selftest_edges():
+    """Label prefixes, warmup logs, unstable hashes, failed exactness, op spread."""
+    def speed(hash_, ms):
+        return (f"METRIC decode_tok_s={1000 / ms:.4f}\nMETRIC decode_ms_per_tok={ms}\n"
+                f"METRIC ttft_ms=100\nMETRIC itl_p50_ms={ms}\nMETRIC token_hash={hash_}\n")
+
+    def prefill(ms):
+        return (f"METRIC prefill_tok_s={2048000 / ms:.4f}\nMETRIC prefill_ms={ms}\n"
+                "METRIC prompt_tokens=2048\nMETRIC token_hash=9\n")
+
+    def batch(equal):
+        return (f"exact sessions=8 token_equal={equal}/8 logits_hash_mismatch=0/448\n"
+                "timing B=8 serial_tok_s=40.00 batch_tok_s=80.00 speedup=2.000\n")
+
+    def op(total):
+        return (f"FULL decode step    build 0.1  encode 0.2  wait {total - 0.3:.3f}  "
+                f"total {total:.3f} ms\n")
+
+    with tempfile.TemporaryDirectory() as run_dir:
+        def write(rel, text):
+            path = os.path.join(run_dir, "logs", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+
+        # `main` has an unstable hash and a failing batch rep; `main-fix` shares
+        # its prefix and must not leak into it. r10 sorts after r2 numerically.
+        write("decode-b1/main-r1.log", speed("1", 16.0))
+        write("decode-b1/main-r2.log", speed("2", 16.0))
+        write("decode-b1/main-r10.log", speed("1", 16.0))
+        write("decode-b1/main-warmup.log", "no metrics here\n")
+        write("decode-b1/main-fix-r1.log", speed("7", 1.0))
+        write("decode-b1/main-fix-r2.log", speed("7", 1.0))
+        for rep_ in (1, 2):
+            write(f"decode-b8/main-r{rep_}.log", batch(8 if rep_ == 1 else 5))
+            write(f"decode-b8/main-fix-r{rep_}.log", batch(8))
+            write(f"prefill-2k/main-r{rep_}.log", prefill(400.0))
+            write(f"prefill-2k/main-fix-r{rep_}.log", prefill(380.0))
+        for n, total in enumerate((2.0, 2.2, 2.1), 1):
+            write(f"op-step/main-{n}.log", op(total))
+            write(f"op-components/main-{n}.log", op(total))
+            write(f"op-prefill/main-{n}.log", "O0 S2048 real chunk   372.740 ms\n")
+        for n, total in enumerate((1.9, 1.8, 1.7, 1.95), 1):
+            write(f"op-step/main-fix-{n}.log", op(total))
+            write(f"op-components/main-fix-{n}.log", op(total))
+            write(f"op-prefill/main-fix-{n}.log", "O0 S2048 real chunk   360.000 ms\n")
+        write("op-step/main-2-1.log", op(99.0))  # another arm's name: `main-2`
+
+        report = build_report(run_dir, "main", "main-fix")
+        b1 = report["workloads"]["decode-b1"]
+        assert b1["reps"] == {"baseline": 3, "candidate": 2}, b1["reps"]
+        assert b1["token_hash"]["stable_within_baseline"] is False
+        assert b1["token_hash"]["stable_within_candidate"] is True
+        assert report["workloads"]["decode-b8"]["exactness"]["baseline"] == 5
+        fails = report["tripwires"]
+        assert len(fails) == 2 and "baseline token hash not stable" in fails[0] and \
+            "baseline batched tokens equal serial in 5/8" in fails[1], fails
+        step = report["operations"]["decode-step"]["rows"][0]["total"]
+        assert step["baseline"]["n"] == 3 and step["candidate"]["n"] == 4, step
+        assert (step["baseline"]["min"], step["baseline"]["max"]) == (2.0, 2.2)
+        assert (step["candidate"]["min"], step["candidate"]["max"]) == (1.7, 1.95)
+        assert abs(step["baseline"]["median"] - 2.1) < 1e-9
+        md = markdown(report)
+        assert "A UNSTABLE (2 hashes), B stable" in md, md
+        assert "FAIL decode-b1: baseline token hash not stable" in md
+        assert "| 3/4 | 2.000..2.200 | 1.700..1.950 |" in md, md
+        assert "Only 3 run(s) per arm" in md
 
 
 def main():

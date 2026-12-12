@@ -195,6 +195,8 @@ jobs:
           python -m unittest discover -s harness/quality/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/soak/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/ondemand -p 'test_*.py' -v
+          python bench/mlx-versions/summarize.py --selftest
+          python bench/mlx-versions/libmlx.py --selftest
 
   deny:
     name: cargo-deny / ${{ matrix.checks }}

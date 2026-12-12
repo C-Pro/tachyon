@@ -63,7 +63,13 @@ MLX_A_ROOT="$PWD/.venv-mlx-0.32.4/lib/python3.15/site-packages/mlx"
 MLX_B_ROOT="$PWD/.venv-mlx-0.32.5/lib/python3.15/site-packages/mlx"
 ```
 
-Adjust the Python directory if the venv name differs. Both arms build from the
+Adjust the Python directory if the venv name differs. `run.sh` unsets every
+`DYLD_*` variable for the whole run (dyld lets `DYLD_LIBRARY_PATH` override the
+rpath, which would load one libmlx in both arms), then reads each binary's
+`LC_RPATH` entries with `otool` and refuses to measure unless every binary
+resolves its own arm's `lib/libmlx.dylib` and the two arms resolve different
+files with different contents. The resolved libraries (sha256) and the unset
+variable names go to `meta.json` and `libmlx.json`. Both arms build from the
 same checkout: same source revision, same `Cargo.lock`, same model, same
 quantisation, same prompt ids.
 
@@ -71,30 +77,36 @@ quantisation, same prompt ids.
 
 ```sh
 mkdir -p runs
-caffeinate -dimsu &
 
 MLX_A_ROOT="$PWD/.venv-mlx-0.32.4/lib/python3.15/site-packages/mlx" \
 MLX_B_ROOT="$PWD/.venv-mlx-0.32.5/lib/python3.15/site-packages/mlx" \
-  bench/mlx-versions/run.sh > runs/mlx-versions.log 2>&1
+  caffeinate -i bench/mlx-versions/run.sh > runs/mlx-versions.log 2>&1
 ```
 
-Defaults: 5 measured reps, 1 discarded warmup per arm, 2 s cooldown, order
+`caffeinate -i <command>` keeps the host awake only while the command runs.
+
+Defaults: 6 measured reps, 1 discarded warmup per arm, 2 s cooldown, order
 `ABBA` alternating, `TACHYON_TOKENS=128`, `BATCH=8`, `BATCH_TOKENS=64`,
-`PREFILL=2048`, `PROFILE_REPS=3`. `OUT` defaults to
-`runs/<date>/mlx-versions`; every knob is an environment variable named at the
-top of `run.sh`.
+`PREFILL=2048`, `PROFILE_REPS=3`, `PROFILE_RUNS=$REPS`. `REPS` and
+`PROFILE_RUNS` must be even so every arm starts first equally often; the
+per-operation tables are built from `PROFILE_RUNS` runs per arm (each loads the
+model), and the report prints `n` and the min..max of the total. `OUT`
+defaults to `runs/<date>/mlx-versions` and must be new or empty, so logs from
+an earlier run are never summarized with this one; every knob is an
+environment variable named at the top of `run.sh`.
 
 Each process runs through `tools/bench-guard.sh`, which takes the model lock,
 sets the MLX buffer caps, and fails the series past its swap budget. Output:
 
 ```text
 runs/<date>/mlx-versions/
-  meta.json                 versions, host, checkpoint, protocol, command
+  meta.json                 versions, host, checkpoint, protocol, command, libmlx
+  libmlx.json               which libmlx each binary resolves
   prompt-2048.json          the fixed synthetic ids
   logs/decode-b1/           <arm>-warmup.log, <arm>-r1.log, ...
   logs/decode-b8/
   logs/prefill-2k/
-  logs/decode-step/         profile logs, one pair per arm
+  logs/decode-step/         profile logs, PROFILE_RUNS per arm
   logs/decode-components/
   logs/prefill-2048/
   report.json
@@ -112,18 +124,22 @@ python3 bench/mlx-versions/summarize.py runs/<date>/mlx-versions \
 The summarizer parses only measured lines; a missing arm or metric aborts
 instead of printing a blank. `python3 bench/mlx-versions/summarize.py --selftest`
 checks the parser and the delta arithmetic without a model and is the part
-that can run in CI on any host.
+that can run in CI on any host, as is `libmlx.py --selftest`.
 
-An A/A null series is the pipeline smoke test: build both arms from the same
-environment and set `MLX_A_LABEL=null-a MLX_B_LABEL=null-b`.
+An A/A series (the same release in both arms) is refused: the libmlx check
+sees one library and stops before measuring, so a null result cannot be passed
+off as a version comparison.
 
 ## Report
 
 `report.json` carries `schema: tachyon.mlx-versions/1`, the two arms, the
 environment block, and for each workload `step_ms`, `tok_s`, `tokens_per_step`,
 the token-hash comparison, and `min` / `median` / `max` over the measured reps.
-Steps are compared as `(candidate - baseline) / baseline`; ties and deltas
-inside the noise are read as no change, per the contract.
+Steps are compared as `(candidate - baseline) / baseline`. The report does not
+decide what counts as noise: when the A and B `min..max` ranges overlap, read
+the delta as no change. `tripwires` lists within-arm failures: a token hash
+that is not the same in every rep of one arm, or a batch run whose tokens did
+not equal serial decode in every session of every rep.
 
 `report.md` is the pull-request comment:
 
@@ -136,16 +152,20 @@ inside the noise are read as no change, per the contract.
 - checkpoint: index sha256 `<sha256>`
 - protocol: warmup 1, reps 5, cooldown 2 s, ABBA alternating
 
-| workload | tokens/step | step A ms | step B ms | delta step | tok/s A | tok/s B | delta tok/s | tokens |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| ... | ... | ... | ... | ... | ... | ... | ... | same/differ |
+- libmlx loaded: `<label>` sha256 `<digest>`; `<label>` sha256 `<digest>`
+
+| workload | tokens/step | step A ms | step B ms | delta step | tok/s A | tok/s B | delta tok/s | tokens A vs B | within each arm |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| ... | ... | ... | ... | ... | ... | ... | ... | same/differ | A stable, B stable / exact A 8/8, B 8/8 |
+
+### Within-arm checks
 
 - `<workload>` step spread: A `<min>..<max>` ms, B `<min>..<max>` ms
 
 ### Per-operation host time
 
-| op | build A | build B | delta build | encode A | encode B | delta encode | wait A | wait B | delta wait | total A | total B | delta total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| op | build A | build B | delta build | encode A | encode B | delta encode | wait A | wait B | delta wait | total A | total B | delta total | n A/B | total A min..max | total B min..max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | ... |
 
 decision: **screening only** - a cross-MLX-version series is not a gate
@@ -159,17 +179,20 @@ Two readings matter:
 
 - **step delta** answers "did this release move the per-step cost"; direction
   only, because the environment differs by design.
-- **token hash** is a within-arm tripwire. Across releases it is expected to
+- **token hash** is a within-arm tripwire, printed per arm in the table and
+  under "Within-arm checks". Across releases it is expected to
   change: MLX 0.32.5 dispatches some quantized matmuls differently, so a
   cross-version hash mismatch is a parity question, not a benchmark failure.
 
 ## CI
 
 No CI job runs the series: it needs Apple Silicon, Metal, the 32 GB checkpoint
-and an otherwise quiet GPU. CI can run the portable parser check:
+and an otherwise quiet GPU. CI runs the portable checks of the summarizer and
+the libmlx resolver:
 
 ```sh
 python3 bench/mlx-versions/summarize.py --selftest
+python3 bench/mlx-versions/libmlx.py --selftest
 ```
 
 The pull-request report is produced by a maintainer on the benchmark host and
