@@ -72,20 +72,26 @@ A pin keeps a client's last generation request and sends it again after every
 start, so the server's prefix cache already holds that client's system prompt
 and history. Pinning writes the request body whole, as the client sent it, to
 `pins/<client>.json` in the app data folder (characters other than letters,
-digits and `-` become `_`), readable only by its owner (mode 0600 on Unix).
-The Storage panel shows the folder and how many are kept. It is not
-encrypted: whatever text the client sent, source code and secrets included,
-is on disk in plain JSON.
+digits and `-` become `_`), readable only by its owner where the system has
+file modes (mode 0600 on Unix; elsewhere it takes the folder's permissions).
+The Storage panel shows the folder and the pinned clients with their sizes.
+It is not encrypted: whatever text the client sent, source code and secrets
+included, is on disk in plain JSON.
 
-A pin is used only while it is at most 1 MiB and at most 30 days old. A larger
-request is refused when pinning, and the error names the size. A pin past the
-age limit no longer shows as pinned and is not sent again; warming after a
-start removes it. Unpin, or removing the client, deletes the file at once,
-and Storage's Clear deletes every pin whether the server runs or not.
+A pin is used only while its request body is at most 1 MiB and the file is
+at most 30 days old. The app keeps only the latest request of a client for
+pinning; when that request declares a body over 1 MiB it is not held, and
+Pin refuses with an error that names its size instead of pinning an older
+request. A pin file may be larger than 1 MiB on disk, because quotes and
+newlines in the body are escaped, but never more than six times that; a pin
+over either limit (an older version allowed larger bodies) or past the age
+limit no longer shows as pinned and is deleted when Storage is opened and
+when the server starts. Unpin, or removing the client, deletes the file at
+once, and Storage's Clear deletes every pin, and the leftover of an
+interrupted write, whether the server runs or not.
 
-Pins stay out of everything the app shares for support: the server log, a
-crash report, and the Copy diagnostics text on the Logs page, which carries
-the version, the profile, the server state and the last 200 log lines only.
+The app does not copy pins anywhere else: the server log on the Logs page
+holds only a line saying how many pinned prefixes were warmed.
 
 ## Preferences
 
