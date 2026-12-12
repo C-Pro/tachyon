@@ -270,7 +270,7 @@ impl Kernels for Vulkan {
                     let limit = (128 << 20) / bytes.max(cols.saturating_mul(4)).max(rows * 4);
                     remaining
                         .iter()
-                        .take(limit.min(65535))
+                        .take(limit.min(28))
                         .take_while(|j| {
                             j.rows == 1
                                 && j.w.rows == rows

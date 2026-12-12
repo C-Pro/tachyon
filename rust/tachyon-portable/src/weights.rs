@@ -695,15 +695,20 @@ mod tests {
             })
             .collect();
         let inputs = [[1.; 32], [2.; 32], [-3.; 32]];
-        let mut outputs = [[0.]; 3];
-        let mut jobs: Vec<_> = matrices
-            .iter()
-            .zip(&inputs)
-            .zip(&mut outputs)
-            .map(|((w, x), y)| LinearJob { w, x, rows: 1, y })
-            .collect();
-        gpu.linears(&mut jobs).unwrap();
-        assert_eq!(outputs, [[32.], [128.], [-288.]]);
+        for count in [3, 28, 29, 57] {
+            let mut outputs = vec![[0.]; count];
+            let mut jobs: Vec<_> = matrices
+                .iter()
+                .cycle()
+                .zip(inputs.iter().cycle())
+                .zip(&mut outputs)
+                .map(|((w, x), y)| LinearJob { w, x, rows: 1, y })
+                .collect();
+            gpu.linears(&mut jobs).unwrap();
+            for (i, output) in outputs.iter().enumerate() {
+                assert_eq!(output[0], [32., 128., -288.][i % 3]);
+            }
+        }
     }
 
     #[test]

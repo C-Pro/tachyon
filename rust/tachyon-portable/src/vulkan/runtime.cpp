@@ -15,6 +15,13 @@ void message(char *out, size_t cap, const char *text) {
     if (out && cap)
         std::snprintf(out, cap, "%s", text);
 }
+// Vulkan guarantees at least 128 push-constant bytes.
+struct Params {
+    uint32_t cols, rows, indexed_rows;
+    uint32_t offsets[28];
+};
+static_assert(sizeof(Params) <= 128);
+
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -207,7 +214,7 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, char *name, size_t
     li.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(r.device, &li, nullptr, &r.layout) != VK_SUCCESS)
         return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Params)};
     VkPipelineLayoutCreateInfo pli{};
     pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pli.setLayoutCount = 1;
@@ -313,7 +320,7 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
     try {
         auto *r = static_cast<Runtime *>(ctx);
         if (!r || r->poisoned || ty >= std::size(r->pipelines) || !r->pipelines[ty] || !jobs || !count ||
-            !bytes || !cols || !rows || !batch ||
+            count > 28 || !bytes || !cols || !rows || !batch ||
             bytes > (std::numeric_limits<uint32_t>::max() - 3) / count ||
             (count > 1 && (cache_id || count != batch)) ||
             uint64_t(cols) * batch > std::numeric_limits<size_t>::max() / sizeof(float) ||
@@ -408,9 +415,11 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         vkCmdBindPipeline(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipelines[ty]);
         vkCmdBindDescriptorSets(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline_layout, 0, 1,
                                 &r->descriptor, 0, nullptr);
-        const uint32_t constants[3] = {cols, rows, count > 1 ? uint32_t(bytes) : 0u};
+        Params constants{cols, rows, count > 1, {}};
+        for (uint32_t i = 0; i < count; ++i)
+            constants.offsets[i] = uint32_t(bytes * i);
         vkCmdPushConstants(r->command, r->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
-                           constants);
+                           &constants);
         vkCmdDispatch(r->command, rows, batch, 1);
         VkMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;

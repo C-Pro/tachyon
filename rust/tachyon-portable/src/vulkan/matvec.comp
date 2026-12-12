@@ -4,7 +4,7 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Input { float x[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
-layout(push_constant) uniform Params { uint cols; uint rows; uint weight_stride; } p;
+layout(push_constant) uniform Params { uint cols; uint rows; uint indexed_rows; uint offsets[28]; } p;
 layout(constant_id = 0) const uint weight_type = 0;
 shared float partial[64];
 
@@ -28,19 +28,19 @@ int signed_byte(uint b) {
     return int(b ^ 128) - 128;
 }
 
-float value_at(uint row, uint col) {
+float value_at(uint row, uint col, uint offset) {
     uint t = weight_type;
     if (t == 0) {
-        uint at = (p.weight_stride * gl_WorkGroupID.y) + (row * p.cols + col) * 4;
+        uint at = offset + (row * p.cols + col) * 4;
         return uintBitsToFloat(weights[at >> 2]);
     }
     if (t == 1 || t == 30) {
-        uint at = (p.weight_stride * gl_WorkGroupID.y) + (row * p.cols + col) * 2;
+        uint at = offset + (row * p.cols + col) * 2;
         return t == 1 ? half_at(at) : uintBitsToFloat(u16_at(at) << 16);
     }
     uint block_size = 32;
     uint block_bytes = t == 8 ? 34 : 18;
-    uint b = (p.weight_stride * gl_WorkGroupID.y) + (row * (p.cols / block_size) + col / block_size) * block_bytes;
+    uint b = offset + (row * (p.cols / block_size) + col / block_size) * block_bytes;
     uint i = col % block_size;
     if (t == 8) return half_at(b) * float(signed_byte(byte_at(b + 2 + i)));
     if (t == 20) {
@@ -106,11 +106,12 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint batch = gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x;
+    uint offset = p.indexed_rows == 0 ? 0 : p.offsets[batch];
     float sum = 0.0;
     uint base = batch * p.cols;
     if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {
         uint stride = weight_type == 23 ? 136 : weight_type == 12 ? 144 : weight_type == 13 ? 176 : 210;
-        uint b = batch * p.weight_stride + row * (p.cols / 256) * stride;
+        uint b = offset + row * (p.cols / 256) * stride;
         for (uint col = lane; col < p.cols; col += 256, b += stride) {
             vec4 v = block_values(b, lane);
             sum += v.x * x[base + col];
@@ -122,13 +123,13 @@ void main() {
         uint col = lane;
         // Unroll full groups while retaining the original accumulation order.
         for (; col + 192 < p.cols; col += 256) {
-            sum += value_at(row, col) * x[base + col];
-            sum += value_at(row, col + 64) * x[base + col + 64];
-            sum += value_at(row, col + 128) * x[base + col + 128];
-            sum += value_at(row, col + 192) * x[base + col + 192];
+            sum += value_at(row, col, offset) * x[base + col];
+            sum += value_at(row, col + 64, offset) * x[base + col + 64];
+            sum += value_at(row, col + 128, offset) * x[base + col + 128];
+            sum += value_at(row, col + 192, offset) * x[base + col + 192];
         }
         for (; col < p.cols; col += 64)
-            sum += value_at(row, col) * x[base + col];
+            sum += value_at(row, col, offset) * x[base + col];
     }
     partial[lane] = sum;
     barrier();
