@@ -113,7 +113,11 @@ fn parse_header(map: &[u8], file: usize, path: &Path) -> Result<Vec<TensorEntry>
             .and_then(Value::as_array)
             .ok_or_else(|| bad(&format!("{name}: no shape")))?
             .iter()
-            .map(|v| v.as_i64().ok_or_else(|| bad(&format!("{name}: bad shape"))))
+            .map(|v| {
+                v.as_i64()
+                    .filter(|d| *d >= 0)
+                    .ok_or_else(|| bad(&format!("{name}: bad shape")))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let offsets = info
             .get("data_offsets")

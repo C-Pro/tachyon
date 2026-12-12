@@ -40,6 +40,20 @@ const CHUNK: usize = 2;
 /// Positions of one threadgroup of `tachyon_v_mix_up`.
 const UP_CHUNK: usize = 4;
 
+/// `TACHYON_VERIFY_EXACT=0`: the dense projections (GDN and attention
+/// projections, the LM head) run as MLX's multi-row quantized matmul, which
+/// reads each weight tile once for every row. Its per-row reduction differs
+/// from the one-row kernel's in a few outputs per thousand (one bf16 ulp), so
+/// a drafted round can accept a token plain decoding would not pick. The
+/// one-row kernels instead pay a weight's unpacking for every row.
+fn mlx_rows() -> bool {
+    !crate::qwen4::rows::verify_exact()
+}
+
+fn mlx_qmm(x: &MlxArray, w: &MlxArray, s: &MlxArray, b: &MlxArray) -> R<MlxArray> {
+    tachyon_mlx::qmm(x, w, s, Some(b), true, 64, 4, "affine")
+}
+
 /// The compiled kernels for `rows` positions.
 pub(crate) struct RowKernels {
     pub rows: usize,
@@ -50,8 +64,11 @@ pub(crate) struct RowKernels {
     mix_up: FusedKernel,
     moe_route: FusedKernel,
     moe_group: FusedKernel,
+    mix_down_mma: FusedKernel,
+    mix_up_mma: FusedKernel,
     moe_gate_up: FusedKernel,
     moe_down: FusedKernel,
+
     moe_combine: FusedKernel,
 }
 
@@ -95,6 +112,7 @@ impl RowKernels {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
+
         let source = format!(
             "{METAL_PREAMBLE}\n{METAL_QUANTIZED}\n{FUSED_SOURCE}\n#define TQ_ROWS {rows}\n#define TQ_KC {chunk}\n#define TQ_MEMB {memb}\n{ROWS_SOURCE}"
         );
@@ -110,8 +128,11 @@ impl RowKernels {
             mix_up: kernel("tachyon_v_mix_up")?,
             moe_route: kernel("tachyon_v_moe_route")?,
             moe_group: kernel("tachyon_v_moe_group")?,
+            mix_down_mma: kernel("tachyon_v_mix_down_mma")?,
+            mix_up_mma: kernel("tachyon_v_mix_up_mma")?,
             moe_gate_up: kernel("tachyon_v_moe_gate_up")?,
             moe_down: kernel("tachyon_v_moe_down")?,
+
             moe_combine: kernel("tachyon_v_moe_combine")?,
         })
     }
@@ -133,6 +154,9 @@ impl RowKernels {
         biases: &MlxArray,
         x: &MlxArray,
     ) -> R<MlxArray> {
+        if mlx_rows() {
+            return mlx_qmm(x, weight, scales, biases);
+        }
         self.qmv_chunked(&self.qmv, self.chunk, weight, scales, biases, x)
     }
 
@@ -164,6 +188,16 @@ impl RowKernels {
 
     /// [`Fused::gdn_proj`] for `x` `[1, rows, hidden]`.
     pub fn gdn_proj(&self, fused: &Fused, g: &GatedDeltaNet, x: &MlxArray) -> R<GdnProj> {
+        if mlx_rows() {
+            let f = |l: &QuantLinear| mlx_qmm(x, &l.weight, &l.scales, biases(l)?);
+            let z = f(&g.in_proj_z)?;
+            return Ok(GdnProj {
+                qkv: f(&g.in_proj_qkv)?,
+                z: crate::qwen4::ops::reshape(&z, &[1, self.rows, g.n_v, g.dv])?,
+                b: f(&g.in_proj_b)?,
+                a: f(&g.in_proj_a)?,
+            });
+        }
         let rows = g.conv_dim + g.value_dim + 2 * g.n_v;
         let tiles = rows.div_ceil(8) as u32;
         let (qkv, z, b, a) = (&g.in_proj_qkv, &g.in_proj_z, &g.in_proj_b, &g.in_proj_a);
@@ -227,9 +261,20 @@ impl RowKernels {
 
     /// [`Fused::mix`] for `normed` `[1, rows, hc * d]`: `(mixed, inject)`.
     pub fn mix(&self, m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+        if rows_ablation() & (1 << 13) != 0 {
+            // Timing only: the mix's outputs as zeros that wait for `normed`.
+            let low = MlxArray::zeros(&[1, self.rows, m.d], DType::BF16)?;
+            let inj = MlxArray::zeros(&[1, self.rows, m.hc], DType::BF16)?;
+            let mut out = tachyon_mlx::depends(&[&low, &inj], &[normed])?;
+            let inj = out.remove(1);
+            return Ok((out.remove(0), inj));
+        }
         let rows = m.down.weight.shape()[0];
         let threads = (m.hc * m.d / 16) as u32;
         let params = self.mix_params(m);
+        if mlx_rows() && m.hc == 4 && self.rows <= 8 {
+            return self.mix_mma(m, normed, &params);
+        }
         let mut down = self.mix_down.launch(
             &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
             &[
@@ -260,13 +305,38 @@ impl RowKernels {
         Ok((up.remove(0), inject))
     }
 
-    /// Grid rows for the active experts: at most one per pick.
-    fn expert_cap(&self, m: &Moe) -> usize {
-        let experts = m.gate.shape()[0];
-        if rows_ablation() & (1 << 12) != 0 {
-            return experts;
-        }
-        experts.min(self.rows * m.top_k)
+    /// [`Self::mix`] on simdgroup matrices (`TACHYON_VERIFY_EXACT=0`, at most
+    /// 8 rows, 4 streams): each weight is unpacked once for every row.
+    fn mix_mma(
+        &self,
+        m: &GatedResidual,
+        normed: &MlxArray,
+        params: &[u8],
+    ) -> R<(MlxArray, MlxArray)> {
+        let rows = m.down.weight.shape()[0];
+        let mut down = self.mix_down_mma.launch(
+            &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
+            &[
+                bf16(vec![1, self.rows, m.lowrank]),
+                bf16(vec![1, self.rows, m.hc]),
+            ],
+            params,
+            [32 * 16 * rows.div_ceil(8) as u32, 1, 1],
+            [32 * 16, 1, 1],
+        )?;
+        let inject = down.remove(1);
+        let low = down.remove(0);
+        let mixed = self
+            .mix_up_mma
+            .launch(
+                &[&m.up.weight, &m.up.scales, biases(&m.up)?, &low, normed],
+                &[bf16(vec![1, self.rows, m.d])],
+                params,
+                [32 * 4 * m.d.div_ceil(8) as u32, 1, 1],
+                [32 * 4, 1, 1],
+            )?
+            .remove(0);
+        Ok((mixed, inject))
     }
 
     fn moe_params(&self, m: &Moe) -> Vec<u8> {
@@ -277,7 +347,6 @@ impl RowKernels {
             int(m.gate.shape()[0]),
             int(m.top_k),
             int(self.rows),
-            int(self.expert_cap(m)),
         ])
     }
 
@@ -318,15 +387,11 @@ impl RowKernels {
             &[&idx],
             &[
                 MetalOutput {
-                    shape: vec![experts + 2],
-                    dtype: DType::U32,
-                },
-                MetalOutput {
                     shape: vec![rows * slots],
                     dtype: DType::U32,
                 },
                 MetalOutput {
-                    shape: vec![experts + 1],
+                    shape: vec![rows * slots],
                     dtype: DType::U32,
                 },
             ],
@@ -334,10 +399,9 @@ impl RowKernels {
             [1024, 1, 1],
             [1024, 1, 1],
         )?;
-        let active = grouped.remove(2);
-        let members = grouped.remove(1);
-        let offsets = grouped.remove(0);
-        let cap = self.expert_cap(m);
+        let slot_expert = grouped.remove(1);
+        let members = grouped.remove(0);
+
         if level == 2 {
             return stub(&members);
         }
@@ -360,16 +424,16 @@ impl RowKernels {
                 &m.shared_gate.weight,
                 &m.shared_gate.scales,
                 biases(&m.shared_gate)?,
-                &offsets,
                 &members,
-                &active,
+                &slot_expert,
                 x,
             ],
             &[bf16(vec![rows * slots, inner]), bf16(vec![rows])],
             &params,
+            // Row 0 the shared gate, then one row per member slot.
             [
                 32 * (inner / (2 * GATE_UP_ROWS)) as u32,
-                2 * (cap + 2) as u32,
+                2 * (rows * slots + 1) as u32,
                 1,
             ],
             [32, 2, 1],
@@ -389,16 +453,15 @@ impl RowKernels {
                     &shared.down.weight,
                     &shared.down.scales,
                     biases(&shared.down)?,
-                    &offsets,
                     &members,
-                    &active,
+                    &slot_expert,
                     &act,
                 ],
                 &[bf16(vec![rows * slots, hidden])],
                 &params,
                 [
                     32 * (hidden / (2 * MOE_COLS)) as u32,
-                    2 * (cap + 1) as u32,
+                    2 * (rows * slots) as u32,
                     1,
                 ],
                 [32, 2, 1],
@@ -783,7 +846,19 @@ impl Attention {
             self.head_dim as i32,
         );
         let mut outs = Vec::with_capacity(rows);
-        for i in 0..rows {
+        let batched = mlx_rows() && sels.iter().all(Option::is_none);
+        if batched {
+            // `TACHYON_VERIFY_EXACT=0`: one causal-mask attention for all rows.
+            let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
+            outs.push(q.scaled_dot_product_attention(
+                &keys,
+                &values,
+                self.scale,
+                Some(&mask),
+                "",
+            )?);
+        }
+        for i in (0..rows).filter(|_| !batched) {
             let n = (offset + i + 1) as i32;
             let kr = keys.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;
             let vr = values.slice(&[0, 0, 0, 0], &[1, hkv, n, hd], &[1, 1, 1, 1])?;
