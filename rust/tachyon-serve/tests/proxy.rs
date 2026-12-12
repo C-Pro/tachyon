@@ -363,6 +363,36 @@ async fn mock_queue_depth_tracks_live_producers() {
     assert_eq!(depth().await, 0.0);
 }
 
+/// A mock request is over before any poll of `/metrics` can see it queued, so
+/// the finished-request counter is what shows a client's request happened.
+#[tokio::test]
+async fn mock_requests_show_in_the_finished_counter_not_the_queue() {
+    let app = common::default_app();
+    let body =
+        r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+    let before = common::get(&app, "/metrics").await;
+    assert!(!before.body.contains("tachyon_client_requests_total"));
+
+    let sent = common::post_with(
+        &app,
+        "/v1/chat/completions",
+        body,
+        &[("x-tachyon-client", "phone")],
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK);
+
+    let after = common::get(&app, "/metrics").await;
+    assert_eq!(gauge_value(&after.body, "tachyon_queue_depth"), Some(0.0));
+    assert!(
+        after
+            .body
+            .contains("tachyon_client_requests_total{client=\"phone\"} 1\n"),
+        "{}",
+        after.body
+    );
+}
+
 fn gauge_value(body: &str, name: &str) -> Option<f64> {
     body.lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))

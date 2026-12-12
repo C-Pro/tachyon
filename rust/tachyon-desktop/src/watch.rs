@@ -117,9 +117,13 @@ impl History {
 }
 
 /// Decides whether the server did anything since the last look: a request in
-/// the queue, new latency figures, or CPU time in the server process.
+/// the queue, new latency figures, a generation that finished (the counter
+/// of finished requests went up) or CPU time in the server process. The
+/// counter is what catches a backend whose requests are over between two
+/// looks, such as the mock one.
 pub struct Activity {
     sig: String,
+    finished: Option<f64>,
     sys: sysinfo::System,
 }
 
@@ -127,19 +131,26 @@ impl Activity {
     pub fn new() -> Self {
         Self {
             sig: String::new(),
+            finished: None,
             sys: sysinfo::System::new(),
         }
     }
 
+    /// `finished` is the generations the server has finished or failed since
+    /// it started, summed over its clients ([`finished_requests`]).
     pub fn busy(
         &mut self,
         pid: Option<u32>,
         metrics: &std::collections::BTreeMap<String, f64>,
+        finished: f64,
     ) -> bool {
         let get = |k: &str| metrics.get(k).copied().unwrap_or(0.0);
         let sig = format!("{}|{}", get("tachyon_ttft_ms"), get("tachyon_itl_ms"));
         let changed = !self.sig.is_empty() && sig != self.sig;
         self.sig = sig;
+        // A lower figure is a restarted server: a new baseline, not work.
+        let counted = self.finished.is_some_and(|before| finished > before);
+        self.finished = Some(finished);
         let cpu = pid.is_some_and(|pid| {
             let pid = sysinfo::Pid::from_u32(pid);
             self.sys.refresh_processes_specifics(
@@ -149,8 +160,16 @@ impl Activity {
             );
             self.sys.process(pid).is_some_and(|p| p.cpu_usage() > 15.0)
         });
-        changed || cpu || get("tachyon_queue_depth") > 0.0
+        changed || counted || cpu || get("tachyon_queue_depth") > 0.0
     }
+}
+
+/// Generations a server has finished or failed since it started, from its
+/// per-client series.
+pub fn finished_requests(
+    clients: &std::collections::BTreeMap<String, crate::server::ClientStats>,
+) -> f64 {
+    clients.values().map(|c| c.requests + c.failed).sum()
 }
 
 /// Decides whether to stop an idle server. A busy server renews the timer;
@@ -220,7 +239,9 @@ mod tests {
         );
     }
 
-    /// A real `GET /metrics` body once the last generation drained.
+    /// A `/metrics` body in the format the server writes, once the last
+    /// generation drained; written by hand, so the format is also pinned by
+    /// the serve tests.
     const IDLE_METRICS: &str = "\
 # HELP tachyon_ttft_ms Mean time to first token, milliseconds.
 # TYPE tachyon_ttft_ms gauge
@@ -249,11 +270,16 @@ tachyon_client_requests_total{client=\"omp\"} 3
     fn idle_stop_renews_while_busy_and_fires_once_the_queue_is_empty() {
         let idle = crate::server::parse_metrics(IDLE_METRICS);
         assert_eq!(idle["tachyon_queue_depth"], 0.0);
+        let finished = finished_requests(&crate::server::parse_clients(IDLE_METRICS));
+        assert_eq!(finished, 3.0);
 
         let start = Instant::now();
         let mut last = start;
         let mut activity = Activity::new();
-        assert!(!activity.busy(None, &idle), "an idle server is not busy");
+        assert!(
+            !activity.busy(None, &idle, finished),
+            "an idle server is not busy"
+        );
         assert!(!idle_stop_due(
             &mut last,
             start + Duration::from_secs(59),
@@ -269,7 +295,7 @@ tachyon_client_requests_total{client=\"omp\"} 3
 
         let mut queued = idle.clone();
         queued.insert("tachyon_queue_depth".to_string(), 1.0);
-        let busy = activity.busy(None, &queued);
+        let busy = activity.busy(None, &queued, finished);
         assert!(busy, "a queued request is work");
         assert!(!idle_stop_due(
             &mut last,
@@ -292,7 +318,10 @@ tachyon_client_requests_total{client=\"omp\"} 3
 
         let mut slower = idle.clone();
         slower.insert("tachyon_ttft_ms".to_string(), 55.0);
-        assert!(activity.busy(None, &slower), "new latency figures are work");
+        assert!(
+            activity.busy(None, &slower, finished),
+            "new latency figures are work"
+        );
 
         assert!(!idle_stop_due(
             &mut last,
@@ -300,6 +329,44 @@ tachyon_client_requests_total{client=\"omp\"} 3
             false,
             0
         ));
+    }
+
+    /// A request that is over between two looks leaves no queue and, on the
+    /// mock backend, no new latency figures: only the counter shows it.
+    #[test]
+    fn a_finished_request_between_two_looks_is_activity() {
+        let idle = crate::server::parse_metrics(IDLE_METRICS);
+        let clients = crate::server::parse_clients(IDLE_METRICS);
+        let mut activity = Activity::new();
+        let first = finished_requests(&clients);
+        assert!(
+            !activity.busy(None, &idle, first),
+            "the first look is a baseline"
+        );
+        assert!(
+            !activity.busy(None, &idle, first),
+            "no new request, no work"
+        );
+
+        // The same text with one more finished generation for the client, and
+        // a second client that appeared.
+        let more = IDLE_METRICS.replace("{client=\"omp\"} 3", "{client=\"omp\"} 4");
+        let after = finished_requests(&crate::server::parse_clients(&more));
+        assert_eq!(after, 4.0);
+        assert!(
+            activity.busy(None, &idle, after),
+            "a finished request is work"
+        );
+        assert!(!activity.busy(None, &idle, after));
+
+        // A failed generation counts too.
+        let mut with_failed = clients.clone();
+        with_failed.get_mut("omp").unwrap().failed = 2.0;
+        assert!(activity.busy(None, &idle, finished_requests(&with_failed)));
+
+        // A restarted server starts its counters again: a baseline, not work.
+        assert!(!activity.busy(None, &idle, 0.0));
+        assert!(activity.busy(None, &idle, 1.0));
     }
 
     #[test]

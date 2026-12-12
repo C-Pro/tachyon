@@ -2110,7 +2110,11 @@ pub async fn poll(app: AppHandle) {
         }
         if tick % 2 == 1 && phase == Phase::Ready && state.server.owns_process() {
             let v = state.server.view();
-            let busy = activity.busy(v.pid, &v.metrics);
+            let busy = activity.busy(
+                v.pid,
+                &v.metrics,
+                watch::finished_requests(&state.server.clients()),
+            );
             let n = cfg.idle_stop_min;
             let due = {
                 let mut last = state.last_activity.lock().unwrap();
