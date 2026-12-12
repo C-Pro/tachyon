@@ -27,6 +27,7 @@ pub mod bridge;
 pub mod chat;
 pub mod completions;
 pub mod constraint;
+pub mod crash;
 pub mod engine;
 pub mod error;
 pub mod ids;
@@ -57,6 +58,7 @@ pub use backend::{
     Health, Message, Metrics, MockBackend, ReasoningEffort, Role, Sampling, Script, Stats,
     Thinking, TokenLogprob, ToolCall, ToolSpec, TopLogprob, Usage,
 };
+pub use crash::{Crash, RestartPolicy};
 pub use engine::DEFAULT_QUEUE_LIMIT;
 #[cfg(feature = "mlx")]
 pub use engine::Qwen4Engine;

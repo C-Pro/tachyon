@@ -109,6 +109,7 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
 | `TACHYON_ABLATION_ANY_CHECKPOINT` | `0` | `1` applies an ablation sidecar that names a different checkpoint, with a warning; by default the load refuses it before reading any weight (`docs/ABLATION.md`, "Checkpoint binding") |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
+| `TACHYON_CRASH_DIR` | `$XDG_STATE_HOME/tachyon/crashes` (else `~/.local/state/tachyon/crashes`) on Linux, `tachyon-crashes` in the temp directory elsewhere | where an engine crash bundle goes: version, backend, model id, settings, the panic and the last engine log lines (up to 64 lines or 16 KB, each cut at 512 bytes), never prompt or reply text; written by temp file and rename, the newest 20 stay; the desktop app sets `crashes/` in its data folder. A panic or engine error is caught; a C++ abort or a kill ends the process with no bundle (see `docs/API.md`) |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
 | `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |

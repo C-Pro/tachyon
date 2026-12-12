@@ -55,9 +55,12 @@ type Res<T> = Result<T, String>;
 
 impl App {
     pub fn new(config_dir: PathBuf, data_dir: PathBuf) -> Self {
+        // The server writes engine crash bundles here; the app shows them.
+        let server = Server::new();
+        server.set_crash_dir(data_dir.join("crashes"));
         Self {
             store: Store::load(config_dir.join("config.json")),
-            server: Server::new(),
+            server,
             downloads: hf::Downloads::default(),
             probe: Mutex::new(sys::Probe::new()),
             data_dir,
@@ -455,10 +458,16 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
     if let Some(i) = launch.args.iter().position(|a| a == "--addr") {
         launch.args[i + 1] = addr.clone();
     }
+    // Where the engine writes a crash bundle; the app reads it back.
+    let mut env = launch.env;
+    env.push((
+        "TACHYON_CRASH_DIR".to_string(),
+        state.data_dir.join("crashes").display().to_string(),
+    ));
     state.server.start(Spawn {
         binary: cli,
         args: launch.args,
-        env: launch.env,
+        env,
         path_env: Some(state.path_env()),
         base_url: format!("http://{}", server::connect_addr(&addr)),
         model_id: settings::model_id(&p),

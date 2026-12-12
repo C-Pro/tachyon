@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -7,6 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 4000;
+/// The line `tachyon-serve` prints after writing a crash bundle. It is the
+/// whole prefix: the line for a failed write ("crash bundle not written")
+/// must not match, or the card would show an older `latest.json`.
+pub const CRASH_LINE: &str = "tachyon-engine: crash bundle written";
+/// The line `tachyon-serve` prints once it reloaded the engine after a crash.
+pub const RELOADED_LINE: &str = "tachyon-engine: reloaded after a crash";
+const CRASH_FILE: &str = "latest.json";
 /// How long a stopping server gets to write its prefix snapshots before
 /// SIGKILL.
 pub const STOP_GRACE: Duration = Duration::from_secs(15);
@@ -24,6 +31,24 @@ pub enum Phase {
     External,
 }
 
+/// An engine crash bundle, read from the folder the server writes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Crash {
+    pub version: String,
+    pub backend: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+    pub panic: String,
+    /// Unix seconds.
+    pub at: u64,
+    #[serde(default)]
+    pub log: Vec<String>,
+    /// The bundle file, filled by the reader (not part of the bundle).
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct View {
     pub phase: Phase,
@@ -37,6 +62,8 @@ pub struct View {
     pub metrics: BTreeMap<String, f64>,
     /// Why nice mode backs off right now, while it does.
     pub nice_reasons: String,
+    /// The last engine crash, while it is worth showing.
+    pub crash: Option<Crash>,
 }
 
 /// Exit code of a server in nice mode that gave its memory back under
@@ -59,6 +86,7 @@ struct Inner {
     /// Set when the server left in nice mode; taken by the poll loop.
     nice_exit: bool,
     generation: u64,
+    crash: Option<Crash>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -77,6 +105,8 @@ struct Logs {
 pub struct Server {
     inner: Mutex<Inner>,
     logs: Mutex<Logs>,
+    /// Where `tachyon-serve` writes crash bundles.
+    crash_dir: Mutex<Option<PathBuf>>,
     /// What the log and the messages call the process.
     noun: &'static str,
 }
@@ -122,8 +152,10 @@ impl Server {
                 clients: BTreeMap::new(),
                 nice_exit: false,
                 generation: 0,
+                crash: None,
             }),
             logs: Mutex::new(Logs::default()),
+            crash_dir: Mutex::new(None),
             noun,
         })
     }
@@ -144,7 +176,14 @@ impl Server {
             owned: i.child.is_some(),
             metrics: i.metrics.clone(),
             nice_reasons: i.nice_reasons.clone(),
+            crash: i.crash.clone(),
         }
+    }
+
+    /// Where this server writes crash bundles; the desktop passes the folder
+    /// in `TACHYON_CRASH_DIR` and reads it back on the bundle's log line.
+    pub fn set_crash_dir(&self, dir: PathBuf) {
+        *self.crash_dir.lock().unwrap() = Some(dir);
     }
 
     pub fn phase(&self) -> Phase {
@@ -160,16 +199,34 @@ impl Server {
     }
 
     pub fn log(&self, text: impl Into<String>, err: bool) {
-        let mut l = self.logs.lock().unwrap();
-        let n = l.next;
-        l.next += 1;
-        l.lines.push_back(LogLine {
-            n,
-            text: text.into(),
-            err,
-        });
-        while l.lines.len() > LOG_LINES {
-            l.lines.pop_front();
+        let text = text.into();
+        let crashed = text.contains(CRASH_LINE);
+        let reloaded = text.contains(RELOADED_LINE);
+        {
+            let mut l = self.logs.lock().unwrap();
+            let n = l.next;
+            l.next += 1;
+            l.lines.push_back(LogLine { n, text, err });
+            while l.lines.len() > LOG_LINES {
+                l.lines.pop_front();
+            }
+        }
+        if crashed {
+            self.load_crash();
+        } else if reloaded {
+            // The engine serves again: the card is history, the bundle stays
+            // on disk.
+            self.inner.lock().unwrap().crash = None;
+        }
+    }
+
+    /// Reads the newest bundle after the server says it wrote one.
+    fn load_crash(&self) {
+        let Some(dir) = self.crash_dir.lock().unwrap().clone() else {
+            return;
+        };
+        if let Some(crash) = read_crash(&dir) {
+            self.inner.lock().unwrap().crash = Some(crash);
         }
     }
 
@@ -287,6 +344,7 @@ impl Server {
         i.model_id = spec.model_id;
         i.lock_held = lock_held;
         i.metrics.clear();
+        i.crash = None;
         drop(i);
         self.log(
             format!("$ {} {}", spec.binary.display(), spec.args.join(" ")),
@@ -593,6 +651,14 @@ pub struct ClientStats {
     pub ttft_ms: f64,
 }
 
+/// The newest crash bundle in `dir`, with the file it came from.
+pub fn read_crash(dir: &Path) -> Option<Crash> {
+    let path = dir.join(CRASH_FILE);
+    let mut crash: Crash = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    crash.path = Some(path.display().to_string());
+    Some(crash)
+}
+
 /// The per-client series of a Prometheus text page, by client name.
 pub fn parse_clients(text: &str) -> BTreeMap<String, ClientStats> {
     let mut out: BTreeMap<String, ClientStats> = BTreeMap::new();
@@ -772,6 +838,86 @@ mod tests {
         assert_eq!(connect_addr("0.0.0.0:9000"), "127.0.0.1:9000");
         assert_eq!(connect_addr("[::]:9000"), "[::1]:9000");
         assert_eq!(connect_addr("127.0.0.1:9000"), "127.0.0.1:9000");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_bundle_is_shown_after_the_server_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-desktop-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("latest.json"),
+            r#"{"version":"0.0.1","backend":"mlx","model_id":"qwen4-35b",
+                "settings":{"TACHYON_BATCH":"8"},"panic":"kernel exploded",
+                "at":1700000000,"log":["tachyon-engine: generation panicked: kernel exploded"]}"#,
+        )
+        .unwrap();
+        let server = Server::new();
+        server.set_crash_dir(dir.clone());
+        server
+            .start(Spawn {
+                binary: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    "echo 'tachyon-engine: crash bundle written' >&2; exit 1".into(),
+                ],
+                env: vec![],
+                path_env: None,
+                base_url: "http://127.0.0.1:1".into(),
+                model_id: "qwen4-35b".into(),
+                take_lock: false,
+                ready_line: SERVE_READY,
+                on_line: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.phase() != Phase::Failed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(server.phase(), Phase::Failed);
+        let crash = server.view().crash.expect("the crash is shown");
+        assert_eq!(crash.panic, "kernel exploded");
+        assert_eq!(
+            (crash.backend.as_str(), crash.model_id.as_str()),
+            ("mlx", "qwen4-35b")
+        );
+        assert_eq!(crash.log.len(), 1);
+        assert_eq!(
+            crash.path.as_deref(),
+            Some(dir.join("latest.json").to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_bundle_write_or_a_reload_does_not_show_an_old_crash() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-desktop-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("latest.json"),
+            r#"{"version":"0.0.1","backend":"mlx","model_id":"m","panic":"old","at":1,"log":[]}"#,
+        )
+        .unwrap();
+        let server = Server::new();
+        server.set_crash_dir(dir.clone());
+        server.log("tachyon-engine: crash bundle not written: disk full", true);
+        assert!(server.view().crash.is_none(), "an old bundle was shown");
+        server.log(
+            "tachyon-engine: crash bundle written: /x/crash-1.json",
+            true,
+        );
+        assert!(server.view().crash.is_some());
+        server.log("tachyon-engine: reloaded after a crash", true);
+        assert!(
+            server.view().crash.is_none(),
+            "the card outlived the reload"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
