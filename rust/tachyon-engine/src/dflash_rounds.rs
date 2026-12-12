@@ -86,6 +86,15 @@ pub trait RoundTarget {
         Ok((greedy[0], aux))
     }
 
+    /// [`Self::plain`]. With `chain` the next plain step is certain, and the
+    /// target may start the step for the token it returns before reading
+    /// that token back; the next call, for that token, completes it. Any
+    /// other call drops the started step.
+    fn plain_chained(&mut self, token: u32, chain: bool) -> R<(u32, Self::Aux)> {
+        let _ = chain;
+        self.plain(token)
+    }
+
     /// [`Self::verify`] for a sampled request: each row's top-k as the
     /// sampler `p` sees it, after the row's `penalty`.
     fn verify_topk(
@@ -183,7 +192,8 @@ pub fn run_round_with<T: RoundTarget, D: RoundDraft<T::Aux>>(
     let t0 = Instant::now();
     let (width, copy) = match policy.begin(next) {
         Plan::Plain => {
-            let (greedy, aux) = target.plain(next)?;
+            let chain = policy.plain_next();
+            let (greedy, aux) = target.plain_chained(next, chain)?;
             draft.defer(&aux)?;
             timing.verify += t0.elapsed();
             policy.after_plain(t0.elapsed().as_secs_f64());
@@ -229,6 +239,21 @@ pub fn run_round_with<T: RoundTarget, D: RoundDraft<T::Aux>>(
     Ok(greedy[..keep].to_vec())
 }
 
+/// A greedy plain step submitted for the token the previous plain step gave,
+/// before that token was read back (the give-up guard's holds), so the
+/// device does not wait for the host between plain tokens, as in plain
+/// decoding with lookahead.
+pub(crate) struct PlainAhead {
+    /// The cache before the step: rolled back to if the step goes unused.
+    before: Cache,
+    /// The token the step consumed.
+    input: u32,
+    /// Its greedy token, on the device.
+    output: tachyon_mlx::MlxArray,
+    /// Its captured row.
+    aux: tachyon_mlx::MlxArray,
+}
+
 /// [`Model`] and its [`Cache`] as a [`RoundTarget`]: the K-row op-path
 /// verification with the draft's captures.
 struct ModelTarget<'a> {
@@ -237,12 +262,61 @@ struct ModelTarget<'a> {
     capture: &'a [usize],
     /// The last verification and how many of its positions the cache holds.
     last: &'a mut Option<(Block, usize)>,
+    ahead: &'a mut Option<PlainAhead>,
+}
+
+impl ModelTarget<'_> {
+    /// Roll a started plain step back: the next call is not for its token.
+    fn drop_ahead(&mut self) {
+        if let Some(a) = self.ahead.take() {
+            self.cache.rollback(a.before);
+        }
+    }
 }
 
 impl RoundTarget for ModelTarget<'_> {
     type Aux = tachyon_mlx::MlxArray;
 
+    fn plain_chained(&mut self, token: u32, chain: bool) -> R<(u32, Self::Aux)> {
+        *self.last = None;
+        let (idx, aux) = match self.ahead.take_if(|a| a.input == token) {
+            Some(a) => (a.output, a.aux),
+            None => {
+                self.drop_ahead();
+                capture_aux(self.capture, || {
+                    self.model.forward_cached(self.cache, &[token])?.argmax()
+                })?
+            }
+        };
+        if !chain || !self.model.device_step_supported() {
+            return Ok((idx.item_i32()? as u32, aux));
+        }
+        tachyon_mlx::async_eval(&[&idx, &aux])?;
+        let before = self.cache.mark()?;
+        let next = capture_aux(self.capture, || {
+            let output = self.model.step_device(self.cache, &idx)?.argmax()?;
+            tachyon_mlx::async_eval(&[&output])?;
+            Ok(output)
+        });
+        let greedy = idx.item_i32()? as u32;
+        match next {
+            Ok((output, next_aux)) => {
+                tachyon_mlx::async_eval(&[&next_aux])?;
+                self.cache.resolve_lazy(greedy);
+                *self.ahead = Some(PlainAhead {
+                    before,
+                    input: greedy,
+                    output,
+                    aux: next_aux,
+                });
+            }
+            Err(_) => self.cache.rollback(before),
+        }
+        Ok((greedy, aux))
+    }
+
     fn verify(&mut self, ids: &[u32]) -> R<(Vec<u32>, Self::Aux)> {
+        self.drop_ahead();
         *self.last = None;
         let (block, aux) = capture_aux(self.capture, || Block::run(self.model, self.cache, ids))?;
         let greedy = argmax_rows(block.logits())?;
@@ -265,6 +339,7 @@ impl RoundTarget for ModelTarget<'_> {
     }
 
     fn plain(&mut self, token: u32) -> R<(u32, Self::Aux)> {
+        self.drop_ahead();
         *self.last = None;
         capture_aux(self.capture, || {
             let logits = self.model.forward_cached(self.cache, &[token])?;
@@ -278,6 +353,7 @@ impl RoundTarget for ModelTarget<'_> {
         p: &SampleParams,
         penalty: Option<&RowPenalty>,
     ) -> R<(Vec<TopK>, Self::Aux)> {
+        self.drop_ahead();
         *self.last = None;
         let (block, aux) = capture_aux(self.capture, || Block::run(self.model, self.cache, ids))?;
         let top = device_topk(block.logits(), p, penalty)?;
@@ -291,6 +367,7 @@ impl RoundTarget for ModelTarget<'_> {
         p: &SampleParams,
         penalty: Option<&RowPenalty>,
     ) -> R<(TopK, Self::Aux)> {
+        self.drop_ahead();
         *self.last = None;
         capture_aux(self.capture, || {
             let logits = self.model.forward_cached(self.cache, &[token])?;
@@ -374,6 +451,8 @@ pub struct DflashRounds {
     ready: bool,
     stats: PositionStats,
     last: Option<(Block, usize)>,
+    /// A plain step started ahead during a hold ([`PlainAhead`]).
+    ahead: Option<PlainAhead>,
     timing: RoundTiming,
     pending: Vec<tachyon_mlx::MlxArray>,
     pending_rows: usize,
@@ -404,6 +483,7 @@ impl DflashRounds {
             ready: false,
             stats: PositionStats::new(1.0),
             last: None,
+            ahead: None,
             timing: RoundTiming::default(),
             pending: Vec::new(),
             pending_rows: 0,
@@ -487,9 +567,34 @@ impl DflashRounds {
         self.ready
     }
 
+    /// The draft's context over the first `at` positions for a prefill that
+    /// goes on from the live cache after a request: the rows still deferred
+    /// taken in, positions past `at` (verified rows the caller never passed)
+    /// dropped. `None` when it does not cover exactly `at` positions.
+    pub fn live_context(&mut self, at: usize) -> R<Option<DflashCache>> {
+        if !self.pending.is_empty() {
+            let rows: Vec<&tachyon_mlx::MlxArray> = self.pending.iter().collect();
+            let all = tachyon_mlx::concatenate(&rows, 1)?;
+            self.pending.clear();
+            self.pending_rows = 0;
+            self.draft.append_context(&mut self.cache, &all)?;
+        }
+        if self.cache.truncate(at).is_err() {
+            return Ok(None);
+        }
+        Ok((self.cache.len == at).then(|| self.cache.clone()))
+    }
+
+    /// The draft's context (a cheap clone), for a prefix snapshot taken
+    /// between prefill pieces, when it covers the target's positions.
+    pub fn context(&self) -> &DflashCache {
+        &self.cache
+    }
+
     pub fn stop(&mut self) {
         self.ready = false;
         self.last = None;
+        self.ahead = None;
     }
 
     /// [`Self::stop`] and forget the sampled request.
@@ -559,8 +664,18 @@ impl DflashRounds {
     /// positions prefilled from here (its attention reads at most its
     /// window anyway), which costs acceptance, never output.
     pub fn start_prefill(&mut self, tokens: &[u32], at: usize) {
+        self.start_prefill_from(tokens, at, None);
+    }
+
+    /// [`Self::start_prefill`] with the draft's context as it was when the
+    /// restored snapshot was taken (`context`, if it covers exactly `at`
+    /// positions): the first rounds see the window before `at` too.
+    pub fn start_prefill_from(&mut self, tokens: &[u32], at: usize, context: Option<DflashCache>) {
         self.stop_all();
-        self.cache = self.draft.new_cache_at(at);
+        self.cache = match context {
+            Some(c) if c.len == at => c,
+            _ => self.draft.new_cache_at(at),
+        };
         self.pending.clear();
         self.pending_rows = 0;
         self.policy.reset(tokens);
@@ -611,10 +726,13 @@ impl DflashRounds {
         if !self.ready {
             return Err(Error::InvalidConfig("DFlash round before prefill".into()));
         }
-        if self.cache.len + self.pending_rows != cache.len {
+        // A plain step started ahead holds one more position, its row not
+        // yet with the draft.
+        let ahead = usize::from(self.ahead.is_some());
+        if self.cache.len + self.pending_rows + ahead != cache.len {
             return Err(Error::InvalidConfig(format!(
                 "draft context covers {} positions, the cache {}",
-                self.cache.len + self.pending_rows,
+                self.cache.len + self.pending_rows + ahead,
                 cache.len
             )));
         }
@@ -623,6 +741,7 @@ impl DflashRounds {
             cache,
             capture: &self.capture,
             last: &mut self.last,
+            ahead: &mut self.ahead,
         };
         let mut draft = ModelDraft {
             draft: &self.draft,
@@ -659,6 +778,9 @@ impl DflashRounds {
     /// round and stop drafting until the next [`Self::prefill`].
     pub fn settle(&mut self, model: &Model, cache: &mut Cache, keep: usize) -> R<()> {
         self.ready = false;
+        if let Some(a) = self.ahead.take() {
+            cache.rollback(a.before);
+        }
         if let Some((block, held)) = self.last.take()
             && keep < held
         {

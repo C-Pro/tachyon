@@ -53,6 +53,14 @@ pub struct ModelConfig {
     pub quantization: Option<QuantSpec>,
 }
 
+/// Read the root config, before interpreting fields specific to any model family.
+pub fn read_checkpoint(dir: &std::path::Path) -> Result<serde_json::Value, Error> {
+    let path = dir.join("config.json");
+    let bytes = std::fs::read(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| Error::InvalidConfig(format!("{}: {e}", path.display())))
+}
+
 impl ModelConfig {
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let path = path.as_ref();

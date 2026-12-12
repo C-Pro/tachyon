@@ -141,7 +141,7 @@ compiler fails on them, the build warns and goes on without them:
 
 | variable | default | meaning |
 |---|---|---|
-| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone |
+| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone. With a draft (`TACHYON_DFLASH`) a request drafts while it is the only one; once another queues it stops drafting and they decode together |
 | `TACHYON_BATCH_MAX` | `4` | most requests decoded together, at most 16 |
 | `TACHYON_BATCH_TOKENS` | `65536` | most tokens (prompts plus tokens generated so far) the requests decoded together may hold; a request whose prompt would pass it waits. A request alone is never refused for its size |
 
@@ -224,6 +224,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 |---|---|---|
 | `TACHYON_PREFIX` | `1` | `0` disables prompt-prefix snapshots |
 | `TACHYON_PREFIX_SLOTS` | `8` (or the budget plan) | snapshots kept in RAM |
+| `TACHYON_PREFIX_LIVE` | `0` | `1` continues a prompt that extends the previous request's whole sequence (its prompt and every token it fed back) from the live cache, with the DFlash draft's context: an agent's next turn prefills only what follows the reply. Not exact: the reply's rows keep the bits of the steps that decoded them, so output can differ from a cold run |
 | `TACHYON_PREFIX_BUDGET` | `131072` | cap on the summed token length of RAM snapshots; the newest is always kept |
 | `TACHYON_PREFIX_DISK` | `1` | `0` disables on-disk snapshots |
 | `TACHYON_PREFIX_DISK_DIR` | `~/.cache/tachyon/prefix` | on-disk snapshot directory |
@@ -272,8 +273,10 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | `TACHYON_DFLASH_SAMPLE_DRAFT` | `walk` | proposals of sampled rounds: `walk` draws them from the draft's transition scores, `point` takes the greedy walk |
 | `TACHYON_DFLASH_DRAFT_T` | the request's temperature | temperature of the `walk` draws |
 | `TACHYON_DFLASH_VERIFY` | `block` | acceptance rule of sampled rounds: `block` (block verification) or `token` (token-wise rejection) |
+| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
 
-Both keep greedy output identical to plain decoding. Sampled DFlash rounds
+Both keep greedy output identical to plain decoding (unless
+`TACHYON_VERIFY_EXACT=0`). Sampled DFlash rounds
 keep the output distribution of plain sampling; for a given seed the text
 differs from a plain sampled run. Their speed on the model is not measured yet.
 
@@ -289,9 +292,9 @@ against 1.12x for a fixed width of 4. At 20k tokens of context and more, DFlash
 measured slower than plain decoding: a round verifying 8 rows costs about 3.7
 plain steps there. A give-up guard, always on, limits that loss. Each request
 starts with 4 plain steps that measure a plain step; after 12 rounds in a row
-that accept nothing, or once rounds cost more than 1.15 plain steps a token,
+that accept nothing, or once rounds cost more per token than a plain step,
 the request takes plain steps and tries drafting again after 64 tokens
-(doubling after each failed try, up to 1024). At 20.5-21.5k tokens of context
+(doubling after each try that is still slower, up to 1024). At 20.5-21.5k tokens of context
 (320 greedy tokens) it takes width 8 from 0.47x to 0.73x of plain decoding and
 width 4 from 0.73x to 0.84x; on short prompts it never fired.
 

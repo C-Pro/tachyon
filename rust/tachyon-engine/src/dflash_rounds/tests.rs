@@ -673,6 +673,32 @@ fn copy_chains_skip_the_draft_when_the_text_repeats() {
 }
 
 #[test]
+fn plain_next_foretells_the_steps_of_a_hold() {
+    let mut p = policy(|c| {
+        let mut g = GiveUp::new(2);
+        g.calibrate = 0;
+        g.hold = 3;
+        c.giveup = Some(g);
+    });
+    p.reset(&[1, 2, 3]);
+    assert!(!p.plain_next());
+    for t in 0..2 {
+        assert!(matches!(p.begin(t), Plan::Round { .. }));
+        p.after_round(&[9], 0, false, 0.01);
+    }
+    // Two rounds without an accepted proposal: a hold of three plain steps,
+    // each foretold, then a round again.
+    let mut plain = 0;
+    while p.plain_next() {
+        assert!(matches!(p.begin(5), Plan::Plain));
+        p.after_plain(0.01);
+        plain += 1;
+    }
+    assert_eq!(plain, 3);
+    assert!(matches!(p.begin(5), Plan::Round { .. }));
+}
+
+#[test]
 fn a_missed_copy_parks_copying_for_the_cooldown() {
     let mut p = policy(|c| {
         c.copy = Some(CopyConfig {
