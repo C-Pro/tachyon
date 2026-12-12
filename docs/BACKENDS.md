@@ -173,9 +173,12 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   backend's own kernels (`tachyon-torch/src/tk`, one source for nvcc and
   hipcc): 4-bit matrix-vector products straight on the checkpoint's MLX
   layout with the norm, conv, gate and residual steps fused into them, about
-  ten launches per layer instead of about a hundred and fifty. Prefill and
-  verify passes keep ATen except for the MoE block, which runs through the
-  same kernels (the routed experts are stored once, in their layout). The
+  ten launches per layer instead of about a hundred and fifty. Prefill keeps
+  ATen except for the MoE block, which runs through the same kernels (the
+  routed experts are stored once, in their layout). The verify pass of
+  speculative decoding (below) runs on the kernels as well: they take 1 to 7
+  token rows per call and compute each row exactly as the one-row step does,
+  so the pass commits the tokens plain decoding would. The
   kernels round where the ATen code holds a bf16 tensor, so the difference
   from the ATen graph is the size of a reduction-order change. Built for the
   Qwen4-35B-A3B geometry only; another one is refused at load. On an RTX 5090
@@ -183,9 +186,20 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   decode runs at 330 to 342 tok/s against 101 to 103 for the ATen graph, and
   at 338 against 96 after a 4096-token prompt. On an MI300X (hipcc, ROCm 7.2)
   it runs at 214 to 218 tok/s against 38.4 to 38.9, and at 210 against 37.7
-  after a 4096-token prompt. Speculative decoding with the
-  MTP head is slower than plain decoding with the kernels for now (150 to
-  185 tok/s), because the verify pass still runs on ATen.
+  after a 4096-token prompt. With the MTP head drafting one token per pass
+  (`TACHYON_TORCH_SPEC=1`) the RTX 5090 decodes 448 to 462 tok/s against 330
+  plain on the same chat prompts (1.36 to 1.40x), with the plain greedy
+  tokens; a pass costs 4.0 ms against a 3.0 ms step. Two drafts run at 398 to
+  409 tok/s and three at 342 to 350: past the first draft the head is
+  accepted too rarely to pay for the extra rows. The command, plain and spec
+  arms interleaved in one process, medians of 5 repetitions per prompt (the
+  first repetition of an arm includes its graph capture; the other four are
+  within 0.6%): `TACHYON_TORCH_MTP=<head dir> TACHYON_TORCH_TK=1
+  TACHYON_TORCH_GRAPH=1 TACHYON_PROMPT_IDS=<three chat prompts>
+  TACHYON_TOKENS=160 TACHYON_SPEC_DRAFTS=1,2,3 TACHYON_SPEC_DRAFT=mtp,oracle
+  TACHYON_SPEC_REPS=5 tachyon-torch-run` (`oracle` drafts the plain tokens:
+  the cost of a pass with every draft accepted). The fused verify pass is not
+  measured on ROCm yet.
 - `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
   instead of seven small ones: far fewer launches per token, rounding-level
   differences from the default (opt-in, like the graph).
@@ -211,12 +225,14 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   with plus its own next token, and rewinds the recurrent state to that point.
   The pass is device ops only (on CUDA with `TACHYON_TORCH_GRAPH=1` it replays
   as one captured graph per `n`), so a round costs one host sync; without the
-  graph the rows run eagerly and the speed-up is small. Two or three drafts per
-  pass is the useful range: the head's acceptance falls quickly with the
-  position and every extra row adds to the pass. A pass over
-  several rows runs different kernels from the one-row step, so greedy tokens
-  are the model's own choices up to the same rounding noise as the graph
-  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
+  graph the rows run eagerly and the speed-up is small. On the ATen graph two
+  or three drafts per pass is the useful range; with `TACHYON_TORCH_TK=1` one
+  is the fastest: the head's acceptance falls quickly with the position and
+  every extra row adds to the pass. On the ATen graph a pass over several rows
+  runs different kernels from the one-row step, so greedy tokens are the
+  model's own choices up to the same rounding noise as the graph decode, not
+  bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. With
+  `TACHYON_TORCH_TK=1` they are the plain greedy tokens. Fewer than
   eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
 
 ## Adding an accelerator
