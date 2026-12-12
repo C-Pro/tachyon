@@ -199,6 +199,8 @@ jobs:
           python bench/mlx-versions/summarize.py --selftest
           python bench/mlx-versions/libmlx.py --selftest
           python -m unittest discover -s bench/mlx-versions -p 'test_*.py' -v
+          python bench/energy/energy_bench.py --self-test
+          python -m unittest discover -s bench/energy -p 'test_*.py' -v
 
   mlx-bump:
     name: MLX pin and bump report
