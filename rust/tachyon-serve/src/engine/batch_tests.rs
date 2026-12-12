@@ -99,6 +99,8 @@ struct Script {
     /// Longest sequence a step may produce; a batch with a row past it fails
     /// whole, as the model's length check does.
     limit: usize,
+    /// Report speculative rounds ([`DecodeGraph::drafts`]).
+    drafts: bool,
 }
 
 impl Script {
@@ -110,6 +112,7 @@ impl Script {
             next_id: 1,
             batches: Vec::new(),
             limit: usize::MAX,
+            drafts: false,
         }
     }
 
@@ -149,6 +152,9 @@ impl DecodeGraph for Script {
     }
     fn batch_supported(&self) -> bool {
         true
+    }
+    fn drafts(&self) -> bool {
+        self.drafts
     }
     fn park(&mut self) -> Result<u64, tachyon_core::Error> {
         let id = self.next_id;
@@ -314,6 +320,68 @@ fn batched_requests_see_what_they_see_alone() {
     assert!(e.graph.parked.is_empty(), "finished requests released");
     let t = e.traces.back().unwrap();
     assert_eq!(t.path, "greedy-fast");
+}
+
+#[test]
+fn a_drafting_request_runs_alone_until_another_queues() {
+    let mut solo = engine(None);
+    let want: Vec<Seen> = requests()
+        .into_iter()
+        .map(|r| alone(&mut solo, r))
+        .collect();
+
+    let mut e = engine(Some(BatchConfig::DEFAULT));
+    e.graph.drafts = true;
+    let pending = Arc::new(AtomicUsize::new(1));
+    e.watch_queue(Arc::clone(&pending));
+    let mut reqs = requests().into_iter();
+    let first = reqs.next().unwrap();
+    let (tx, mut rx0) = mpsc::unbounded_channel();
+    let sink = Sink::new(tx, first.cancel.clone());
+    // Nobody else queued (the count still holds this one): it runs alone.
+    let Admission::Alone(first, sink) = e.admit(first, sink) else {
+        panic!("a lone request on a drafting graph runs alone");
+    };
+    // Another generation queues before it runs: it parks after one step
+    // and is held, and the next ones join it.
+    let mut slot = Some(sink);
+    e.run_alone(first, &mut slot).unwrap();
+    assert!(slot.is_none(), "the engine took the sink");
+    assert_eq!(e.held(), 1);
+    pending.store(2, Ordering::SeqCst);
+    let mut rxs = vec![];
+    for r in reqs {
+        let (rx, taken) = admit(&mut e, r);
+        assert!(taken, "a request beside held ones joins the batch");
+        rxs.push(rx);
+    }
+    pending.store(0, Ordering::SeqCst);
+    let mut steps = 0;
+    while e.held() > 0 {
+        e.step();
+        steps += 1;
+        assert!(steps < 100);
+    }
+    let mut got = vec![drain(&mut rx0)];
+    got.extend(rxs.iter_mut().map(drain));
+    assert_eq!(got, want);
+    assert!(e.graph.batches.contains(&3), "{:?}", e.graph.batches);
+    assert!(e.graph.parked.is_empty(), "finished requests released");
+
+    // With nobody queued it finishes alone and nothing is held.
+    let last = request("Once upon a time", 12, &[]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut slot = Some(Sink::new(tx, last.cancel.clone()));
+    e.run_alone(last, &mut slot).unwrap();
+    assert!(slot.is_some());
+    assert_eq!(e.held(), 0);
+    assert_eq!(drain(&mut rx), want[0]);
+
+    // Two queued at once: the first joins a batch instead of drafting.
+    pending.store(2, Ordering::SeqCst);
+    let (_rx, taken) = admit(&mut e, request("The quick brown fox", 7, &[]));
+    assert!(taken);
+    assert_eq!(e.held(), 1);
 }
 
 #[test]

@@ -143,7 +143,7 @@ compiler fails on them, the build warns and goes on without them:
 
 | variable | default | meaning |
 |---|---|---|
-| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone |
+| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone. With a draft (`TACHYON_DFLASH`) a request drafts while it is the only one; once another queues it stops drafting and they decode together |
 | `TACHYON_BATCH_MAX` | `4` | most requests decoded together, at most 16 |
 | `TACHYON_BATCH_TOKENS` | `65536` | most tokens (prompts plus tokens generated so far) the requests decoded together may hold; a request whose prompt would pass it waits. A request alone is never refused for its size |
 
@@ -272,6 +272,7 @@ recommends for the device (`recommendedMaxWorkingSetSize`, a share of RAM).
 |---|---|---|
 | `TACHYON_PREFIX` | `1` | `0` disables prompt-prefix snapshots |
 | `TACHYON_PREFIX_SLOTS` | `8` (or the budget plan) | snapshots kept in RAM |
+| `TACHYON_PREFIX_LIVE` | `0` | `1` continues a prompt that extends the previous request's whole sequence (its prompt and every token it fed back) from the live cache, with the DFlash draft's context: an agent's next turn prefills only what follows the reply. Not exact: the reply's rows keep the bits of the steps that decoded them, so output can differ from a cold run |
 | `TACHYON_PREFIX_BUDGET` | `131072` | cap on the summed token length of RAM snapshots; the newest is always kept |
 | `TACHYON_PREFIX_DISK` | `1` | `0` disables on-disk snapshots |
 | `TACHYON_PREFIX_DISK_DIR` | `~/.cache/tachyon/prefix` | on-disk snapshot directory |
