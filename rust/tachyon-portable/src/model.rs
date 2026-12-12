@@ -15,6 +15,7 @@ use tachyon_core::config::LayerType;
 use tachyon_model::qwen4::config::{OutputGate, PleConfig, Qwen4Config};
 
 use crate::device::{Act, AttnShape, ConvShape, Device, ExpertBank, GdnShape};
+use crate::kernels::ProjectionKind;
 use crate::kernels::{Linear, QuantWeights, Weights};
 use crate::prefetch;
 use crate::weights::{Access, advise};
@@ -1005,7 +1006,8 @@ impl<D: Device> Model<D> {
             && g.combine
             && g.up.cols == c.lowrank
             && g.up.rows == c.hidden * c.hc
-            && let Some((mixed, inject)) = dev.projection_pair(&g.down.w, &g.up.w, &normed, c.hc)?
+            && let Some((mixed, inject)) =
+                dev.projection_pair(&g.down.w, &g.up.w, &normed, ProjectionKind::Hyper(c.hc))?
         {
             return Ok((mixed, Some(inject)));
         }
@@ -1029,10 +1031,17 @@ impl<D: Device> Model<D> {
     ) -> Result<D::Buf, Error> {
         let c = &self.cfg;
         let (heads, kvh, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
-        let qg = dev.linear(&a.q.w, x, rows)?;
+        let (qg, [k, v]) = if rows == 1
+            && let Pair::Fused { linear, widths } = &a.kv
+            && let Some((qg, kv)) =
+                dev.projection_pair(&a.q.w, &linear.w, x, ProjectionKind::Parallel)?
+        {
+            (qg, parts(dev.split(&kv, 1, widths)?)?)
+        } else {
+            (dev.linear(&a.q.w, x, rows)?, a.kv.forward(dev, x, rows)?)
+        };
         let [q, gate] = parts(dev.split(&qg, rows * heads, &[hd, hd])?)?;
         let mut q = dev.rms_norm(&q, &a.q_norm, hd, c.eps)?;
-        let [k, v] = a.kv.forward(dev, x, rows)?;
         let mut k = dev.rms_norm(&k, &a.k_norm, hd, c.eps)?;
         dev.rope(&mut q, &self.inv_freq, rows, heads, hd, offset)?;
         dev.rope(&mut k, &self.inv_freq, rows, kvh, hd, offset)?;
@@ -1069,8 +1078,25 @@ impl<D: Device> Model<D> {
             lin.value_head_dim,
         );
         let (key_dim, value_dim) = (nk * dk, nv * dv);
-        let [mixed, z] = g.qkv_z.forward(dev, x, rows)?;
-        let [b, a] = g.ba.forward(dev, x, rows)?;
+        let ([mixed, z], [b, a]) = if rows == 1
+            && let Pair::Fused {
+                linear: qkv,
+                widths: qs,
+            } = &g.qkv_z
+            && let Pair::Fused {
+                linear: ba,
+                widths: bs,
+            } = &g.ba
+            && let Some((m, gates)) =
+                dev.projection_pair(&qkv.w, &ba.w, x, ProjectionKind::Parallel)?
+        {
+            (
+                parts(dev.split(&m, 1, qs)?)?,
+                parts(dev.split(&gates, 1, bs)?)?,
+            )
+        } else {
+            (g.qkv_z.forward(dev, x, rows)?, g.ba.forward(dev, x, rows)?)
+        };
         let shape = ConvShape {
             rows,
             channels: 2 * key_dim + value_dim,
@@ -1106,7 +1132,8 @@ impl<D: Device> Model<D> {
         let shared = if rows == 1
             && let Pair::Fused { linear, widths } = &m.sh_gate_up
             && widths[0] == widths[1]
-            && let Some((shared, _)) = dev.projection_pair(&linear.w, &m.sh_down.w, x, 0)?
+            && let Some((shared, _)) =
+                dev.projection_pair(&linear.w, &m.sh_down.w, x, ProjectionKind::SharedExpert)?
         {
             shared
         } else {

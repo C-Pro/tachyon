@@ -12,7 +12,14 @@ use tachyon_formats::GgmlType;
 use crate::reference;
 use crate::weights::{Bytes, Floats};
 
-/// Combined output and optional injection values of a fused projection pair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionKind {
+    Parallel,
+    SharedExpert,
+    Hyper(usize),
+}
+
+/// Two projections, or a combined output and any injection values.
 pub type PairOutput<B> = Result<Option<(B, B)>, Error>;
 
 /// Pre-quantized GGUF weights: row-major `[rows, cols]` blocks with
@@ -152,13 +159,13 @@ pub trait Kernels: Send + Sync {
     /// The kernel set's name, as `--backend` takes it.
     fn name(&self) -> &str;
 
-    /// Decode a shared expert (zero streams) or a combining hyper-connection.
+    /// Run two projections in one submission if supported.
     fn projection_pair(
         &self,
         _first: &Linear,
         _second: &Linear,
         _input: &[f32],
-        _streams: usize,
+        _kind: ProjectionKind,
     ) -> PairOutput<Vec<f32>> {
         Ok(None)
     }

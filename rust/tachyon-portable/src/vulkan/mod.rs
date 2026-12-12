@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use tachyon_core::{DType, Error};
 use tachyon_formats::GgmlType;
 
+use crate::kernels::ProjectionKind;
 use crate::kernels::{Kernels, Linear, LinearJob, Weights};
 use crate::reference;
 
@@ -348,8 +349,8 @@ impl Vulkan {
 // accumulation and binary reduction order, avoiding a one-workgroup submit.
 fn scalar_gate(weights: &[u8], x: &[f32]) -> f32 {
     let mut sums = [0.0; 64];
-    for (i, (w, &v)) in weights.chunks_exact(4).zip(x).enumerate() {
-        let a = f32::from_le_bytes(w.try_into().unwrap());
+    for (i, (w, &v)) in weights.as_chunks::<4>().0.iter().zip(x).enumerate() {
+        let a = f32::from_le_bytes(*w);
         sums[i % 64] = a.mul_add(v, sums[i % 64]);
     }
     for stride in [32, 16, 8, 4, 2, 1] {
@@ -437,31 +438,39 @@ impl Kernels for Vulkan {
         first: &Linear,
         second: &Linear,
         input: &[f32],
-        streams: usize,
+        kind: ProjectionKind,
     ) -> crate::kernels::PairOutput<Vec<f32>> {
-        if !self.fused || first.cols != input.len() || first.id == second.id {
+        if (!self.fused && kind != ProjectionKind::Parallel)
+            || first.cols != input.len()
+            || first.id == second.id
+        {
             return Ok(None);
         }
         let (Some(a), Some(b)) = (Projection::checked(first), Projection::checked(second)) else {
             return Ok(None);
         };
-        if streams == 0 {
-            if first.rows != 2 * second.cols {
-                return Ok(None);
+        let (mode, rows, extra) = match kind {
+            ProjectionKind::Parallel if second.cols == input.len() => {
+                (u32::MAX, first.rows, second.rows)
             }
-        } else if streams > first.rows
-            || first.rows != second.cols + streams
-            || second.rows != input.len()
-            || !second.rows.is_multiple_of(streams)
-        {
-            return Ok(None);
-        }
+            ProjectionKind::SharedExpert if first.rows == 2 * second.cols => (0, second.rows, 0),
+            ProjectionKind::Hyper(n)
+                if n > 0
+                    && n <= first.rows
+                    && first.rows == second.cols + n
+                    && second.rows == input.len()
+                    && second.rows.is_multiple_of(n) =>
+            {
+                (n as u32, second.rows / n, n)
+            }
+            _ => return Ok(None),
+        };
         let ctx = self
             .ctx
             .lock()
             .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
-        let mut y = vec![0.; second.rows / streams.max(1)];
-        let mut inject = vec![0.; streams];
+        let mut y = vec![0.; rows];
+        let mut inject = vec![0.; extra];
         let mut err = [0u8; 512];
         // SAFETY: the two validated matrices live through submission. The
         // output and optional injection buffers have the checked dimensions.
@@ -470,7 +479,7 @@ impl Kernels for Vulkan {
                 ctx.0.as_ptr(),
                 &a,
                 &b,
-                streams as u32,
+                mode,
                 input.as_ptr(),
                 y.as_mut_ptr(),
                 inject.as_mut_ptr(),
@@ -480,8 +489,10 @@ impl Kernels for Vulkan {
         };
         match status {
             0 => {
-                for v in &mut inject {
-                    *v = 2.0 * reference::sigmoid(*v / streams as f32);
+                if let ProjectionKind::Hyper(streams) = kind {
+                    for v in &mut inject {
+                        *v = 2.0 * reference::sigmoid(*v / streams as f32);
+                    }
                 }
                 Ok(Some((y, inject)))
             }
@@ -750,6 +761,23 @@ mod tests {
     }
 
     #[test]
+    fn independent_projections_share_input_and_preserve_outputs() {
+        let gpu = Vulkan::new().unwrap();
+        let a = test_matrix(1, 71, 129);
+        let b = test_matrix(2, 9, 129);
+        let x = vec![0.35; 129];
+        let (y, z) = gpu
+            .projection_pair(&a, &b, &x, ProjectionKind::Parallel)
+            .unwrap()
+            .unwrap();
+        for (w, actual) in [(&a, y), (&b, z)] {
+            let mut expected = vec![0.; w.rows];
+            gpu.linear(w, &x, 1, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn fused_dense_pairs_match_separate_projections() {
         let mut gpu = Vulkan::resident().unwrap();
         gpu.fused = true;
@@ -772,14 +800,30 @@ mod tests {
                 out = reference::hc_mix(&out, &x, 1, 4, 33);
             }
             for _ in 0..2 {
-                let (actual, gate) = gpu.projection_pair(&a, &b, &x, streams).unwrap().unwrap();
+                let (actual, gate) = gpu
+                    .projection_pair(
+                        &a,
+                        &b,
+                        &x,
+                        if streams == 0 {
+                            ProjectionKind::SharedExpert
+                        } else {
+                            ProjectionKind::Hyper(streams)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(gate, inject.clone().unwrap_or_default());
                 assert_eq!(actual.len(), out.len());
                 for (v, w) in actual.iter().zip(&out) {
                     assert!((v - w).abs() < 1e-5, "{v} vs {w}");
                 }
             }
-            assert!(gpu.projection_pair(&a, &b, &x, 2).unwrap().is_none());
+            assert!(
+                gpu.projection_pair(&a, &b, &x, ProjectionKind::Hyper(2))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

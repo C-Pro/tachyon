@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use tachyon_core::Error;
 
+use crate::kernels::ProjectionKind;
 use crate::kernels::{Attention, Gdn, Kernels, Linear};
 use crate::prefetch::{self, Prefetcher, Priority};
 use crate::reference;
@@ -116,13 +117,13 @@ pub trait Device: Send {
     /// The backend name, as `--backend` takes it.
     fn name(&self) -> &str;
 
-    /// Decode a shared expert (zero streams) or a combining hyper-connection.
+    /// Run two projections in one submission if supported.
     fn projection_pair(
         &self,
         _first: &Self::Weight,
         _second: &Self::Weight,
         _input: &Self::Buf,
-        _streams: usize,
+        _kind: ProjectionKind,
     ) -> crate::kernels::PairOutput<Self::Buf> {
         Ok(None)
     }
@@ -527,9 +528,9 @@ impl Device for Host {
         first: &Linear,
         second: &Linear,
         input: &Vec<f32>,
-        streams: usize,
+        kind: ProjectionKind,
     ) -> crate::kernels::PairOutput<Vec<f32>> {
-        self.kernels.projection_pair(first, second, input, streams)
+        self.kernels.projection_pair(first, second, input, kind)
     }
 
     fn pack_projections(&self) -> bool {

@@ -126,7 +126,7 @@ struct Runtime {
                     (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
                 if (index == memory_properties.memoryTypeCount)
                     index = i;
-                if (&b != &buffers[2] || (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                if ((&b != &buffers[2] && &b != &buffers[3] && &b != &buffers[4]) || (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
                     index = i;
                     break;
                 }
@@ -631,6 +631,7 @@ struct Projection {
     uint32_t type, rows, cols;
 };
 
+// UINT32_MAX selects independent projections sharing one input.
 // A zero stream count selects the packed shared expert. Otherwise mix the
 // hyper-connection streams and return the injection logits alongside the mix.
 extern "C" int tv_pair(void *ctx, const Projection *a, const Projection *b, uint32_t streams,
@@ -651,6 +652,14 @@ extern "C" int tv_pair(void *ctx, const Projection *a, const Projection *b, uint
     if (!begin_commands(r, error, cap))
         return 1;
     record(r, r->sets[0], *first, input, tmp, a->type, Params{a->cols, a->rows, 0, {}}, a->rows, 1);
+    if (streams == UINT32_MAX) {
+        record(r, r->sets[1], *second, input, out, b->type, Params{b->cols, b->rows, 0, {}}, b->rows, 1);
+        if (!submit_commands(r, error, cap))
+            return 1;
+        std::memcpy(y, tmp.mapped, a->rows * 4);
+        std::memcpy(inject, out.mapped, b->rows * 4);
+        return 0;
+    }
     compute_barrier(r);
     record(r, r->sets[1], input, tmp, mid, streams ? 33 : 31,
            Params{b->cols, streams, 0, {}}, (b->cols + 63) / 64, 1);
