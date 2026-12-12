@@ -434,8 +434,9 @@ fn the_default_policy_is_the_fixed_width_round_behind_the_give_up_guard() {
 }
 
 #[test]
-fn only_the_width_and_the_cumulative_cut_are_read() {
+fn the_cumulative_cut_and_the_copy_chain_are_read() {
     let every = |v: &'static str| move |_: &str| Some(v.to_string());
+    // "0.35" is no copy order: only the cut is on.
     let cfg = PolicyConfig::from_lookup(&every("0.35"), 6);
     let want = PolicyConfig {
         conf_cum: Some(0.35),
@@ -444,8 +445,26 @@ fn only_the_width_and_the_cumulative_cut_are_read() {
     };
     assert_eq!(cfg, want);
     let off = PolicyConfig::from_lookup(&every("0"), 6);
-    assert_eq!(off.conf_cum, None);
+    assert_eq!((off.conf_cum, off.copy), (None, None));
     assert_eq!(off.giveup, Some(GiveUp::default()));
+    let copy = PolicyConfig::from_lookup(
+        &|k: &str| (k == "TACHYON_DFLASH_COPY").then(|| " 4 ".to_string()),
+        8,
+    );
+    assert_eq!(copy.copy, Some(CopyConfig::order(4)));
+    assert_eq!(
+        CopyConfig::order(4),
+        CopyConfig {
+            order: 4,
+            min_len: 4,
+            cooldown: 8
+        }
+    );
+    assert_eq!(
+        CopyConfig::order(1).order,
+        2,
+        "a one-token key is too short"
+    );
 }
 
 #[test]

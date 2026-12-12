@@ -9,6 +9,7 @@
 //! | verification width (`next` plus proposals) | `TACHYON_DFLASH_WIDTH` | oMLX `speculative/dflash/__init__.py` |
 //! | cut the block before the first proposal whose cumulative pick probability is below `p` | `TACHYON_DFLASH_CONF_CUM=<p>` | this project: the path probability of a drafted chain |
 //! | plain steps after 12 zero-accept rounds or a per-token cost above 1.15 plain steps, with re-probes | always on ([`GiveUp::default`]) | dmlx `engine_loop.zig` give-up |
+//! | verify the continuation of the latest earlier occurrence of the last `n` tokens (prompt or output) instead of drafting | `TACHYON_DFLASH_COPY=<n>` | dmlx copy chain, Splash LookupIndex |
 //!
 //! The give-up guard is on because at long contexts a round costs more than
 //! the tokens it brings: Qwen4-35B-A3B with its DFlash 2 draft at 20.5-21.5k
@@ -20,10 +21,11 @@
 //! width at short or long contexts, so the width is fixed.
 //!
 //! [`PolicyConfig::conf`] (cut at the first proposal the draft holds below
-//! `p`, Strata `--draft-conf`) and [`PolicyConfig::copy`] (verify a copied
-//! continuation instead of drafting, dmlx copy chain, Splash LookupIndex) have
-//! no switch: the cumulative cut covers the per-token one, and the copy chain
-//! was neutral at order 4 and slower at order 3 than plain DFlash rounds.
+//! `p`, Strata `--draft-conf`) has no switch: the cumulative cut covers it.
+//! The copy chain was neutral at order 4 and slower at order 3 on reasoning
+//! prompts (MATH, MBPP, MT-Bench), where little of the output repeats. It is
+//! for outputs that copy their input (code edits, agent turns quoting files),
+//! where Splash's lookup chain gains most, and stays off by default.
 //!
 //! Written from the projects' public descriptions, not from their code.
 
@@ -78,6 +80,19 @@ pub struct CopyConfig {
     pub cooldown: usize,
 }
 
+impl CopyConfig {
+    /// Keys of `order` tokens (at least 2), copies of at least `order`
+    /// tokens, 8 rounds of cooldown after a copy that was not accepted.
+    pub fn order(order: usize) -> Self {
+        let order = order.max(2);
+        Self {
+            order,
+            min_len: order,
+            cooldown: 8,
+        }
+    }
+}
+
 /// What the policy does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolicyConfig {
@@ -111,6 +126,10 @@ impl PolicyConfig {
         cfg.conf_cum = get("TACHYON_DFLASH_CONF_CUM")
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|p| *p > 0.0);
+        cfg.copy = get("TACHYON_DFLASH_COPY")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .map(CopyConfig::order);
         cfg.giveup = Some(GiveUp::default());
         cfg
     }
