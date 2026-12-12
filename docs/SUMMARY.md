@@ -18,6 +18,7 @@
 
 - [Architecture](ARCHITECTURE.md)
 - [Backends](BACKENDS.md)
+- [Adding a model family](ADDING-A-MODEL.md)
 - [Decision records](adr/README.md)
   - [0001: Language](adr/0001-language.md)
   - [0002: Execution model](adr/0002-execution-model.md)

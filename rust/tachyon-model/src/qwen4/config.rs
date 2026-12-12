@@ -135,7 +135,8 @@ pub struct Qwen4Config {
 impl Qwen4Config {
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, Error> {
         let root = tachyon_core::config::read_checkpoint(dir.as_ref())?;
-        architecture::require(&root, architecture::QWEN4).map_err(Error::InvalidConfig)?;
+        architecture::require(&root, &[architecture::Architecture::Qwen4])
+            .map_err(Error::InvalidConfig)?;
         Self::from_value(&root)
     }
 
