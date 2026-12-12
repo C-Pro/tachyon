@@ -476,7 +476,11 @@ fn serve() {
     #[cfg(feature = "mlx")]
     if backend_kind == "mlx"
         && !mesh_on
-        && !tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir)
+        // The planner reads Qwen4 headers; any other family loads unplanned.
+        && tachyon_core::config::read_checkpoint(&model_dir).is_ok_and(|config| {
+            tachyon_core::architecture::require(&config, tachyon_core::architecture::QWEN4)
+                .is_ok()
+        })
         && model_dir.join("model.safetensors.index.json").is_file()
     {
         let described = plan::resolve(&model_dir);
