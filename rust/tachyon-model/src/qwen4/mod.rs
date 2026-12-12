@@ -24,6 +24,8 @@ mod fused;
 #[cfg(feature = "mlx")]
 mod gdn;
 #[cfg(feature = "mlx")]
+mod invariant;
+#[cfg(feature = "mlx")]
 pub mod layers;
 #[cfg(feature = "mlx")]
 pub mod model;

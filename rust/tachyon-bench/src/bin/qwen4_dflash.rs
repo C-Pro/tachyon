@@ -593,15 +593,13 @@ fn cost_part(model: &mut Model, draft: &Dflash, chunk: usize) -> Option<(f64, f6
     let max_k = env_usize("TACHYON_COST_MAX_K", 16).clamp(2, 64);
     println!("== cost ==");
     let mut fused = None;
-    if model.verify_supported() && tachyon_model::qwen4::rows::rows_pad() == 0 {
+    if model.verify_supported() {
         let c = cost_path(model, &CANONICAL, chunk, max_k, false);
         print_cost("fused", &c);
         let d_ms = draft_ms(model, draft, &CANONICAL, chunk);
         fused = Some((c, d_ms));
     } else {
-        println!(
-            "cost path=fused unavailable (the fused kernels are off, or TACHYON_ROWS_PAD > 0)"
-        );
+        println!("cost path=fused unavailable (the fused kernels are off)");
     }
     model.set_fused(false);
     let c = cost_path(model, &CANONICAL, chunk, max_k, true);
@@ -1479,7 +1477,7 @@ fn main() {
     if run_cost_long {
         cost_long(&model, &drafts[0].1, &prompts, chunk);
     }
-    let fused_available = model.verify_supported() && tachyon_model::qwen4::rows::rows_pad() == 0;
+    let fused_available = model.verify_supported();
     let cost = if run_cost {
         cost_part(&mut model, &drafts[0].1, chunk)
     } else {

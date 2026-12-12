@@ -327,9 +327,11 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | `TACHYON_DFLASH_VERIFY` | `block` | acceptance rule of sampled rounds: `block` (block verification) or `token` (token-wise rejection) |
 | `TACHYON_VERIFY_EVAL_LAYERS` | `1` | layers the K-row verify builds before it submits them to the GPU, so the GPU runs the first layers while the host builds the rest of the graph; `0` builds the whole graph first. Evaluation boundaries change no kernel, so the output bits are the same |
 | `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
+| `TACHYON_ROWS_PAD` | `0` | batch-invariant rows (experimental): `P > 0` makes a decode step round like the K-row verification instead of the verification replaying the one-row kernels. Quantized products of up to 16 rows run padded to at least `P` rows through MLX's multi-row matmul, whose rows never mix (a weight shape whose rows round differently somewhere in `P..16` pads to 16, reported once on stderr), and the hyper-connection mix runs on per-position matrix tiles. Verification then costs about what `TACHYON_VERIFY_EXACT=0` costs and greedy output stays identical to plain decoding in this mode, but plain decoding's own bits change and a decode step costs more; `4` is the smallest pad from which MLX 0.32.5 on Apple M4 Pro dispatches one kernel. There, at `4`: an 8-row verification 30.6 ms (39.5 with the exact rows kernels, 29.0 with `TACHYON_VERIFY_EXACT=0`), a decode step 16.3 ms (13.7); DFlash width 8 over 37 prompts of 256 tokens 98.3 tokens/s against 92.2 exact (one pass), and plain decoding without a draft about a fifth slower |
 
 Both keep greedy output identical to plain decoding (unless
-`TACHYON_VERIFY_EXACT=0`). Sampled DFlash rounds
+`TACHYON_VERIFY_EXACT=0`; with `TACHYON_ROWS_PAD`, to plain decoding in that
+mode). Sampled DFlash rounds
 keep the output distribution of plain sampling; for a given seed the text
 differs from a plain sampled run. Their speed on the model is not measured yet.
 

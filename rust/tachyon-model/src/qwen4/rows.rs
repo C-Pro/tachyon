@@ -112,9 +112,10 @@ pub(crate) fn with_ple(f: impl FnOnce(&mut PleTape)) {
     PLE.with(|t| f(t.borrow_mut().get_or_insert_with(PleTape::default)));
 }
 
-/// `TACHYON_ROWS_PAD=P` (0 = off): quantized products of fewer than `P` rows
-/// run padded to `P` rows, in decode and verification alike
-/// ([`super::weights::QuantLinear`]).
+/// `TACHYON_ROWS_PAD=P` (0 = off): batch-invariant rows. Quantized products
+/// of up to 16 rows run padded to at least `P` rows and the hyper-connection
+/// mix on per-position matrix tiles, in decode and verification alike
+/// ([`super::invariant`]).
 pub fn rows_pad() -> usize {
     static PAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAD.get_or_init(|| {

@@ -34,6 +34,8 @@ use super::weights::{Loader, QuantLinear, i32_array};
 
 mod verify_rows;
 
+pub(crate) use verify_rows::mix_invariant;
+
 type R<T> = Result<T, Error>;
 
 /// Which verification path [`Model::verify_via`] takes.
