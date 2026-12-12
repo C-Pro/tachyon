@@ -802,8 +802,10 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_DET_LAYERS",
     "TACHYON_DET_VERBOSE",
     // Drafters: the model only checks whether one is named (expert warm-up
-    // after its load); a DFlash prefill is the plain prefill with captures.
+    // after its load); a DFlash prefill is the plain prefill with captures,
+    // and the draft's precision changes acceptance, not the target's bits.
     "TACHYON_DFLASH",
+    "TACHYON_DFLASH_BITS",
     "TACHYON_MAX_CONTEXT",
     "TACHYON_MEM_BUDGET",
     "TACHYON_MLOCK_WEIGHTS",

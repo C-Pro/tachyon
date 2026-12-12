@@ -777,6 +777,29 @@ pub struct DflashLoad {
     pub mask_row: Option<std::path::PathBuf>,
 }
 
+impl DflashLoad {
+    /// `TACHYON_DFLASH_BITS`: 4 (the default) or 8 quantizes the
+    /// projections to affine groups of 64 (Splash loads its drafts at 4
+    /// bits), 16 keeps bf16. The draft only proposes, so its precision moves
+    /// the acceptance and the round cost, never the output; `qwen4_dflash
+    /// --cost` prints the draft's cost per round.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let bits = match get("TACHYON_DFLASH_BITS").map(|v| v.trim().to_string()) {
+            Some(v) if v == "16" => None,
+            Some(v) if v == "8" => Some(8),
+            _ => Some(4),
+        };
+        Self {
+            bits,
+            mask_row: None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+}
+
 impl Dflash {
     /// Load the draft in `dir` (`config.json` + `model.safetensors`) for
     /// `target` in bf16 with the table's mask row.

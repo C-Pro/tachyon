@@ -251,6 +251,7 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | `TACHYON_DFLASH` | unset | directory of a DFlash draft model; enables DFlash rounds (takes precedence over `TACHYON_MTP`) |
 | `TACHYON_DFLASH_WIDTH` | draft block size | DFlash verification width (the next token plus proposals), at least 2 |
 | `TACHYON_DFLASH_CONF_CUM` | unset | cut each DFlash block before the first proposal whose cumulative draft probability (product of the pick probabilities) falls below this value; unset: no cut |
+| `TACHYON_DFLASH_BITS` | `4` | precision of the draft's projections: `4` or `8` quantizes them at load (affine, groups of 64), `16` keeps bf16; the draft only proposes, so the output does not change |
 | `TACHYON_DFLASH_SAMPLED` | `0` | `1` also drafts sampled requests (temperature above 0, `1 <= top_k <= 256`) with DFlash, using speculative sampling |
 | `TACHYON_DFLASH_SAMPLE_DRAFT` | `walk` | proposals of sampled rounds: `walk` draws them from the draft's transition scores, `point` takes the greedy walk |
 | `TACHYON_DFLASH_DRAFT_T` | the request's temperature | temperature of the `walk` draws |

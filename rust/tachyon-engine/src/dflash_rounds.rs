@@ -30,7 +30,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use tachyon_core::Error;
-use tachyon_model::qwen4::{Cache, Dflash, DflashCache, Model, Mtp, argmax_rows, capture_aux};
+use tachyon_model::qwen4::{
+    Cache, Dflash, DflashCache, DflashLoad, Model, Mtp, argmax_rows, capture_aux,
+};
 
 use crate::mtp_rounds::{Block, MtpRounds, RoundTiming, leading_rows};
 use crate::sample::SampleParams;
@@ -449,9 +451,14 @@ impl DflashRounds {
         self.policy.counters()
     }
 
-    /// Load the draft in `dir` for `model`.
+    /// Load the draft in `dir` for `model`, in the precision the
+    /// environment selects ([`DflashLoad::from_env`]).
     pub fn load(dir: impl AsRef<Path>, model: &Model) -> R<Self> {
-        Ok(Self::new(Dflash::load(dir, &model.cfg)?))
+        Ok(Self::new(Dflash::load_with(
+            dir,
+            &model.cfg,
+            &DflashLoad::from_env(),
+        )?))
     }
 
     /// Proposals per round (the verification width minus `next`).

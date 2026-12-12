@@ -903,7 +903,7 @@ impl Arm {
     }
 
     fn load(&self) -> DflashLoad {
-        DflashLoad::default()
+        DflashLoad::from_lookup(&|k| self.get(k))
     }
 }
 
