@@ -210,32 +210,16 @@ async fn requests_queue_while_the_engine_loads() {
     wait_until(|| backend.health() == Health::Ready).await;
 }
 
-struct EndlessEngine {
-    stopped: Arc<AtomicBool>,
-}
-
-impl Engine for EndlessEngine {
-    fn run(
-        &mut self,
-        _request: EngineRequest,
-        emit: &mut dyn FnMut(Delta) -> bool,
-    ) -> Result<(), BackendError> {
-        loop {
-            if !emit(Delta::Text("x".to_string())) {
-                self.stopped.store(true, Ordering::SeqCst);
-                return Ok(());
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn client_disconnect_stops_the_engine_thread() {
     let stopped = Arc::new(AtomicBool::new(false));
     let engine_stopped = Arc::clone(&stopped);
+    let emitted = Arc::new(AtomicU32::new(0));
+    let engine_emitted = Arc::clone(&emitted);
     let backend = EngineBackend::spawn(
         move || {
-            Ok(EndlessEngine {
+            Ok(CountingEngine {
+                emitted: engine_emitted,
                 stopped: engine_stopped,
             })
         },
@@ -256,6 +240,8 @@ async fn client_disconnect_stops_the_engine_thread() {
     let mut body = response.into_body();
     let frame = body.frame().await.expect("first frame").expect("frame");
     assert!(frame.into_data().unwrap().starts_with(b"data: "));
+    // The initial role frame can arrive before the worker admits the request.
+    wait_until(|| emitted.load(Ordering::SeqCst) > 0).await;
     drop(body);
 
     wait_until(|| stopped.load(Ordering::SeqCst)).await;
