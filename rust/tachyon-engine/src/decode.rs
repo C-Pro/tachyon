@@ -387,6 +387,9 @@ pub struct ModelGraph {
     /// What the last prefill found in the store.
     report: Option<PrefixReport>,
     prefix_enabled: bool,
+    /// `TACHYON_PREFIX_LIVE`: a prompt that extends the whole sequence the
+    /// graph still holds goes on from the live cache ([`Self::live_prefix`]).
+    prefix_live: bool,
     prefix_slots: usize,
     /// Prefill chunk size (`TACHYON_PREFILL_CHUNK`). The prompt's
     /// [`ChunkPlan`] chunks each segment between split points by it;
@@ -468,6 +471,8 @@ impl ModelGraph {
             tombs: Default::default(),
             report: None,
             prefix_enabled,
+            prefix_live: prefix_enabled
+                && std::env::var("TACHYON_PREFIX_LIVE").is_ok_and(|v| v.trim() == "1"),
             prefix_slots,
             prefill_chunk,
             prefix_every,
@@ -1086,6 +1091,42 @@ impl ModelGraph {
         );
     }
 
+    /// `TACHYON_PREFIX_LIVE`: when `tokens` extends the whole sequence the
+    /// graph still holds (the previous request's prompt and every token it
+    /// fed back), settle that request's speculative state and keep the live
+    /// cache as the prefix, with the draft's context if `capture`: an agent's
+    /// next turn then prefills only what follows the reply, not the reply
+    /// again. Returns the reused length and the draft context.
+    ///
+    /// Not exact against a cold run: the reply's rows keep the bits of the
+    /// steps that decoded them, not a prefill's. Off without the switch, with
+    /// the abliteration sidecar on and under probe edits.
+    fn live_prefix(
+        &mut self,
+        tokens: &[u32],
+        capture: bool,
+    ) -> Result<Option<(usize, Option<DflashCache>)>, Error> {
+        let held = self.tokens.len();
+        if !self.prefix_live
+            || held == 0
+            || tokens.len() <= held
+            || self.ablation_on
+            || !tachyon_model::probe::edits().is_empty()
+            || !tokens.starts_with(&self.tokens)
+        {
+            return Ok(None);
+        }
+        self.settle();
+        if self.cache.len != held {
+            return Ok(None);
+        }
+        let draft = match dflash_of(&mut self.rounds, capture) {
+            Some(d) => d.live_context(held)?,
+            None => None,
+        };
+        Ok(Some((held, draft)))
+    }
+
     /// Make snapshot `i` the most recently used.
     fn touch_prefix(&mut self, i: usize) {
         let snap = self.prefix.remove(i);
@@ -1155,6 +1196,7 @@ impl ModelGraph {
         if tokens.is_empty() {
             return Err(Error::InvalidConfig("empty prompt".into()));
         }
+        let live = self.live_prefix(tokens, capture)?;
         self.ahead = None;
         let usage = std::mem::take(&mut self.prefix_use);
         if let Some(spec) = &mut self.spec {
@@ -1190,7 +1232,14 @@ impl ModelGraph {
             self.prefix.len(),
             self.prefix.iter().map(|s| s.tokens.len()).sum::<usize>(),
         );
-        if self.prefix_enabled && split > 0 {
+        if let Some((len, draft)) = live {
+            prefix_len = len;
+            self.prefix_hit = len;
+            hit_kind = HitKind::Live;
+            hit_draft = draft;
+            done = true;
+            source = "live";
+        } else if self.prefix_enabled && split > 0 {
             if let Some(i) = self.prefix.iter().position(|s| {
                 s.anchor
                     && s.ablated == self.ablation_on

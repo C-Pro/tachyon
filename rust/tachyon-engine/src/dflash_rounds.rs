@@ -567,6 +567,24 @@ impl DflashRounds {
         self.ready
     }
 
+    /// The draft's context over the first `at` positions for a prefill that
+    /// goes on from the live cache after a request: the rows still deferred
+    /// taken in, positions past `at` (verified rows the caller never passed)
+    /// dropped. `None` when it does not cover exactly `at` positions.
+    pub fn live_context(&mut self, at: usize) -> R<Option<DflashCache>> {
+        if !self.pending.is_empty() {
+            let rows: Vec<&tachyon_mlx::MlxArray> = self.pending.iter().collect();
+            let all = tachyon_mlx::concatenate(&rows, 1)?;
+            self.pending.clear();
+            self.pending_rows = 0;
+            self.draft.append_context(&mut self.cache, &all)?;
+        }
+        if self.cache.truncate(at).is_err() {
+            return Ok(None);
+        }
+        Ok((self.cache.len == at).then(|| self.cache.clone()))
+    }
+
     /// The draft's context (a cheap clone), for a prefix snapshot taken
     /// between prefill pieces, when it covers the target's positions.
     pub fn context(&self) -> &DflashCache {

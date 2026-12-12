@@ -60,6 +60,9 @@ pub enum HitKind {
     Crossing,
     /// Restored from the SSD store.
     Disk,
+    /// The live cache of the previous request, which the prompt extends
+    /// (`TACHYON_PREFIX_LIVE`).
+    Live,
 }
 
 impl HitKind {
@@ -70,6 +73,7 @@ impl HitKind {
             Self::Tip => "tip",
             Self::Crossing => "crossing",
             Self::Disk => "disk",
+            Self::Live => "live",
         }
     }
 }
