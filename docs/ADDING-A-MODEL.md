@@ -101,7 +101,7 @@ records the measurements they come from.
 
 | family | load | argmax margin | expert agreement | greedy | top-k logit drift |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4 | 4-bit affine checkpoint (the oracle) | 0.0 | — | 1.0 | <= 1e-3 |
+| Qwen4 | 4-bit affine checkpoint (the oracle) | 0.0 | n/a | 1.0 | <= 1e-3 |
 | ZAYA | bf16 | 0.0 | >= 0.98 | 1.0 | logged, not gated |
 | ZAYA | 8-bit | 0.5 | >= 0.95 | >= 0.9 | logged, not gated |
 | ZAYA | 4-bit | 1.5 | >= 0.85 | >= 0.75 | logged, not gated |
