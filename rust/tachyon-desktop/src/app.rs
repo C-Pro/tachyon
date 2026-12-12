@@ -1473,6 +1473,27 @@ pub struct LaunchOutcome {
     pub confirm: Option<String>,
 }
 
+fn foreign_confirm(state: &App, cfg: &Config) -> String {
+    format!(
+        "The server at {} was not started by Tachyon. The agent will send your prompts and code to it. Open the agent anyway?",
+        state.base_url(cfg)
+    )
+}
+
+/// The folder an agent starts in: the one asked for, else the Agents page's
+/// working folder, else home.
+fn agent_cwd(cfg: &Config, cwd: Option<String>) -> Res<PathBuf> {
+    let cwd = cwd
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| Some(cfg.agent_cwd.clone()).filter(|c| !c.trim().is_empty()))
+        .map(|c| config::expand_home(c.trim()))
+        .unwrap_or_else(config::home);
+    if !cwd.is_dir() {
+        return Err(format!("{} is not a folder.", cwd.display()));
+    }
+    Ok(cwd)
+}
+
 /// Opens an agent in a terminal. A stopped local server is started first,
 /// and the terminal opens once it is ready.
 pub fn launch_agent(
@@ -1490,10 +1511,7 @@ pub fn launch_agent(
     if foreign_server(&state, &cfg) && !trust_foreign {
         return Ok(LaunchOutcome {
             message: String::new(),
-            confirm: Some(format!(
-                "The server at {} was not started by Tachyon. The agent will send your prompts and code to it. Open the agent anyway?",
-                state.base_url(&cfg)
-            )),
+            confirm: Some(foreign_confirm(&state, &cfg)),
         });
     }
     let agent = agent_list(&state)
@@ -1517,14 +1535,7 @@ pub fn launch_agent(
         )
         .map_err(|e| format!("cannot write the omp profile: {e}"))?;
     }
-    let cwd = cwd
-        .filter(|c| !c.trim().is_empty())
-        .or_else(|| Some(cfg.agent_cwd.clone()).filter(|c| !c.trim().is_empty()))
-        .map(|c| config::expand_home(c.trim()))
-        .unwrap_or_else(config::home);
-    if !cwd.is_dir() {
-        return Err(format!("{} is not a folder.", cwd.display()));
-    }
+    let cwd = agent_cwd(&cfg, cwd)?;
     let scripts = state.data_dir.join("launch");
     let path = state.path_env();
     let remote = !remote_base(&cfg.remote_url).is_empty();
@@ -1599,15 +1610,9 @@ pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json:
             state.base_url(&cfg)
         ));
     }
-    let path = state.path_env();
     let t = agent_target(state, &cfg);
     let omp_dir = state.data_dir.join("agents/omp");
-    let found = acp::Found {
-        omp: sys::which("omp", &path),
-        claude_acp: sys::which("claude-agent-acp", &path),
-        tern_claude: tern::dir().and_then(|d| tern::claude_adapter(&d)),
-        node: sys::which("node", &path),
-    };
+    let found = acp_found(&state.path_env());
     if found.omp.is_some() {
         agents::omp_profile(&omp_dir, &t)
             .map_err(|e| format!("cannot write the omp profile: {e}"))?;
@@ -1616,6 +1621,196 @@ pub fn agent_descriptors(state: &App, trust_foreign: bool) -> Result<serde_json:
     acp::write_launchers(&state.data_dir.join("agents/acp"), &mut doc)
         .map_err(|e| format!("cannot write the agent launchers: {e}"))?;
     Ok(doc)
+}
+
+fn acp_found(path: &str) -> acp::Found {
+    acp::Found {
+        omp: sys::which("omp", path),
+        claude_acp: sys::which("claude-agent-acp", path),
+        tern_claude: tern::dir().and_then(|d| tern::claude_adapter(&d)),
+        node: sys::which("node", path),
+    }
+}
+
+/// The ACP agents the Agent page can run, and why others cannot. Writes
+/// nothing; opening one writes its profile.
+#[tauri::command]
+pub async fn acp_agents(state: State<'_, App>) -> Res<serde_json::Value> {
+    let cfg = state.store.get();
+    let t = agent_target(&state, &cfg);
+    let found = acp_found(&state.path_env());
+    let doc = acp::document(&t, &state.data_dir.join("agents/omp"), &found);
+    let agents: Vec<serde_json::Value> = doc["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"] }))
+        .collect();
+    Ok(serde_json::json!({ "agents": agents, "missing": doc["missing"], "cwd": cfg.agent_cwd }))
+}
+
+#[derive(Serialize)]
+pub struct AcpOpened {
+    /// The session, once its agent runs.
+    key: Option<u32>,
+    /// As for [`LaunchOutcome::confirm`]: nothing started.
+    confirm: Option<String>,
+    /// The agent's `agentInfo` and the session it opened.
+    info: serde_json::Value,
+    cwd: String,
+}
+
+/// Starts ACP agent `agent` (an id from [`acp_agents`]) in `cwd` and opens a
+/// session. Its events arrive on `on` ([`crate::acp_host`]), starting with
+/// `status` while a stopped local server loads the model.
+#[tauri::command]
+pub async fn acp_open(
+    app: AppHandle,
+    agent: String,
+    cwd: Option<String>,
+    trust_foreign: Option<bool>,
+    on: tauri::ipc::Channel<serde_json::Value>,
+) -> Res<AcpOpened> {
+    let state = app.state::<App>();
+    let cfg = state.store.get();
+    if foreign_server(&state, &cfg) && !trust_foreign.unwrap_or(false) {
+        return Ok(AcpOpened {
+            key: None,
+            confirm: Some(foreign_confirm(&state, &cfg)),
+            info: serde_json::Value::Null,
+            cwd: String::new(),
+        });
+    }
+    let cwd = agent_cwd(&cfg, cwd)?;
+    let sink: crate::acp_host::Sink = Arc::new(move |v| {
+        let _ = on.send(v);
+    });
+    let status = {
+        let sink = sink.clone();
+        move |text: &str| sink(serde_json::json!({ "kind": "status", "text": text }))
+    };
+    wait_for_server(&state, &cfg, &status).await?;
+    let doc = agent_descriptors(&state, true)?;
+    let entry = doc["agents"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == agent.as_str()))
+        .cloned()
+        .ok_or_else(|| {
+            let missing: Vec<&str> = doc["missing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str())
+                .collect();
+            format!("{agent} cannot run here. {}", missing.join(" "))
+        })?;
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(String::from))
+            .collect()
+    };
+    let spec = crate::acp_host::Spec {
+        program: entry["command"].as_str().unwrap_or_default().to_string(),
+        args: strings(&entry["args"]),
+        env: entry["env"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+            .collect(),
+        cwd: cwd.clone(),
+        path: state.path_env(),
+    };
+    let handle = app.clone();
+    let (key, info) = tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<crate::acp_host::Host>().start(&spec, sink)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(AcpOpened {
+        key: Some(key),
+        confirm: None,
+        info,
+        cwd: cwd.display().to_string(),
+    })
+}
+
+/// Starts a stopped local server for an agent and waits until it is ready,
+/// saying so through `status`.
+async fn wait_for_server(
+    state: &App,
+    cfg: &Config,
+    status: &(dyn Fn(&str) + Send + Sync),
+) -> Res<()> {
+    let remote = !remote_base(&cfg.remote_url).is_empty();
+    match state.server.phase() {
+        Phase::Ready | Phase::External => return Ok(()),
+        _ if remote => return Err("The remote server does not answer.".into()),
+        Phase::Starting => {}
+        _ => {
+            let out = start_server(state, false)?;
+            if !out.started {
+                return Err(format!(
+                    "{} Start the server from the window first.",
+                    out.warnings.join(" ")
+                ));
+            }
+        }
+    }
+    status("Starting the server; the agent starts when the model is loaded.");
+    let deadline = Instant::now() + Duration::from_secs(900);
+    while Instant::now() < deadline {
+        match state.server.phase() {
+            Phase::Ready => return Ok(()),
+            Phase::Starting => tokio::time::sleep(Duration::from_millis(300)).await,
+            _ => return Err("The server stopped before the agent could start.".into()),
+        }
+    }
+    Err("The model did not load in 15 minutes.".into())
+}
+
+#[tauri::command]
+pub async fn acp_prompt(app: AppHandle, key: u32, text: String) -> Res<()> {
+    app.state::<crate::acp_host::Host>().prompt(key, &text)
+}
+
+#[tauri::command]
+pub async fn acp_answer(
+    app: AppHandle,
+    key: u32,
+    id: serde_json::Value,
+    option: Option<String>,
+) -> Res<()> {
+    app.state::<crate::acp_host::Host>()
+        .answer(key, &id, option.as_deref())
+}
+
+#[tauri::command]
+pub async fn acp_cancel(app: AppHandle, key: u32) -> Res<()> {
+    app.state::<crate::acp_host::Host>().cancel(key)
+}
+
+#[tauri::command]
+pub async fn acp_option(
+    app: AppHandle,
+    key: u32,
+    option: String,
+    value: String,
+) -> Res<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<crate::acp_host::Host>()
+            .set_option(key, &option, &value)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn acp_close(app: AppHandle, key: u32) -> Res<()> {
+    app.state::<crate::acp_host::Host>().close(key);
+    Ok(())
 }
 
 #[derive(Serialize)]

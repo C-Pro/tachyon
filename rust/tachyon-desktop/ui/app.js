@@ -158,8 +158,8 @@ async function run(fn, ok) {
 }
 
 /* ---------- chrome ---------- */
-const TITLES = { server: "Server", chat: "Chat", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
-const ORDER = ["server", "chat", "models", "settings", "agents", "logs"];
+const TITLES = { server: "Server", chat: "Chat", agent: "Agent", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
+const ORDER = ["server", "chat", "agent", "models", "settings", "agents", "logs"];
 function go(page) {
   S.page = page;
   $$(".nav").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
@@ -1294,6 +1294,204 @@ $("#page-agents").addEventListener("change", async (e) => {
   agentsPage.terminals();
 });
 
+/* ---------- agent page: ACP agents (omp, Claude Code) in the window ---------- */
+const AC = window.agentCore;
+const agentPage = {
+  el: $("#page-agent"),
+  ready: false,
+  list: [],
+  active: null,
+  kinds: null,
+  frame: 0,
+  async show() {
+    if (!this.ready) {
+      this.ready = true;
+      this.el.innerHTML = `<div class="chat">
+        <aside class="chat-list"><button class="btn" data-act="acp-new">New session</button><div id="acp-items" class="stack"></div></aside>
+        <section class="chat-main">
+          <div class="chat-head row" id="acp-head"></div>
+          <div class="chat-log" id="acp-log"></div>
+          <div class="chat-hint small faint" id="acp-hint"></div>
+          <form class="chat-input" id="acp-form">
+            <textarea id="acp-text" rows="1" placeholder="Ask the agent. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button class="btn primary big" id="acp-go">Send</button>
+          </form>
+        </section></div>`;
+      const ta = $("#acp-text");
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#acp-form").requestSubmit(); }
+      });
+      $("#acp-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const s = this.current();
+        if (s?.st.busy && s.key) return invoke("acp_cancel", { key: s.key }).catch((err) => toast("error", errText(err)));
+        const text = ta.value.trim();
+        if (!text) return;
+        ta.value = "";
+        ta.style.height = "auto";
+        this.send(text);
+      });
+      // A tool the user folded stays folded.
+      this.el.addEventListener("toggle", (e) => {
+        const k = e.target.dataset?.key;
+        const s = this.current();
+        if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = e.target.open;
+      }, true);
+    }
+    if (!this.kinds) {
+      try { this.kinds = await invoke("acp_agents"); } catch (e) { this.kinds = { agents: [], missing: [errText(e)], cwd: "" }; }
+    }
+    this.renderAll();
+    $("#acp-text").focus();
+  },
+  tick() { this.hint(); },
+  current() { return this.list.find((s) => s.id === this.active) || null; },
+  hint() {
+    const s = this.current();
+    const go = $("#acp-go");
+    if (!go) return;
+    const busy = !!(s?.st.busy && s.key);
+    const label = busy ? "Stop" : "Send";
+    if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !busy); }
+    const t = s?.st.ended ? "The agent stopped. Start a new session to go on." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "";
+    if ($("#acp-hint").textContent !== t) $("#acp-hint").textContent = t;
+  },
+  renderAll() {
+    morph($("#acp-items"), this.list.map((s) => `<button class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${s.id}" data-act="acp-open" data-id="${s.id}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span>${esc(s.title)}</button>`).join("") || `<div class="small faint">No sessions yet.</div>`);
+    this.renderHead();
+    this.renderLog();
+    this.hint();
+  },
+  renderHead() {
+    const s = this.current();
+    const head = $("#acp-head");
+    if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs.</span>`; return; }
+    const selects = (s.st.options || []).filter((o) => o.type === "select" && (o.options || []).length > 1).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("");
+    morph(head, `<b class="chat-title" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b>${selects}<span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
+  },
+  renderLog() {
+    const log = $("#acp-log");
+    const s = this.current();
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 60;
+    if (!s) {
+      const k = this.kinds || { agents: [], missing: [] };
+      const pick = S.acpAgent || k.agents[0]?.id || "";
+      morph(log, `<div class="agent-start" data-key="start">
+        <h3>Start a coding agent</h3>
+        <div class="small muted">It reads and edits files in the folder you pick and runs commands there, with the model this server runs. It asks before a shell command; file edits show up below as diffs.</div>
+        <div class="row wrap">
+          <label class="small muted row">Agent <select id="acp-agent" ${k.agents.length ? "" : "disabled"}>${k.agents.map((a) => `<option value="${esc(a.id)}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option>None found</option>`}</select></label>
+          <label class="small muted row" style="flex:1">Folder <input type="text" id="acp-cwd" style="flex:1" placeholder="home folder" spellcheck="false" value="${esc(S.acpCwd ?? k.cwd ?? "")}"></label>
+        </div>
+        ${(k.missing || []).map((m) => `<div class="small faint">${esc(m)}</div>`).join("")}
+        <div class="small faint">Type below to start.</div>
+      </div>`);
+      return;
+    }
+    morph(log, AC.planHtml(s.st.plan) + AC.html(s.st, s.cwd));
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  },
+  schedule() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      if (S.page !== "agent") return;
+      this.renderAll();
+    });
+  },
+  /* Opens a session of the agent and folder picked on the start card. */
+  async open() {
+    const agent = $("#acp-agent")?.value || this.kinds?.agents[0]?.id;
+    const cwd = $("#acp-cwd")?.value.trim() || "";
+    if (!agent) throw new Error("No agent to run.");
+    S.acpAgent = agent;
+    S.acpCwd = cwd;
+    const name = this.kinds.agents.find((a) => a.id === agent)?.name || agent;
+    const s = { id: Date.now(), key: null, name, cwd: cwd || "~", title: "New session", st: AC.session() };
+    s.st.busy = true;
+    s.st.status = `Starting ${name}`;
+    this.list.unshift(s);
+    this.active = s.id;
+    this.renderAll();
+    const on = new window.__TAURI__.core.Channel();
+    on.onmessage = (ev) => { AC.apply(s.st, ev); this.schedule(); };
+    const start = (trustForeign) => invoke("acp_open", { agent, cwd: cwd || null, trustForeign, on });
+    try {
+      let out = await start(false);
+      if (out.confirm) {
+        if (!(await ask({ title: "Server not started by Tachyon", body: esc(out.confirm), ok: "Start anyway" }))) throw new Error("Not started.");
+        out = await start(true);
+      }
+      s.key = out.key;
+      s.cwd = out.cwd;
+      s.st.options = out.info?.session?.configOptions || [];
+      s.st.busy = false;
+      s.st.status = "";
+      return s;
+    } catch (e) {
+      s.st.busy = false;
+      s.st.ended = { code: null, stderr: "" };
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      throw e;
+    } finally {
+      this.renderAll();
+    }
+  },
+  async send(text) {
+    let s = this.current();
+    try {
+      if (!s || s.st.ended) s = await this.open();
+    } catch { return; }
+    if (s.title === "New session") s.title = text.replace(/\s+/g, " ").slice(0, 48);
+    AC.userMessage(s.st, text);
+    this.renderAll();
+    try {
+      await invoke("acp_prompt", { key: s.key, text });
+    } catch (e) {
+      s.st.busy = false;
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      this.renderAll();
+    }
+  },
+};
+agentPage.el.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b || b.disabled) return;
+  const s = agentPage.current();
+  if (b.dataset.act === "acp-new") { agentPage.active = null; return agentPage.renderAll(); }
+  if (b.dataset.act === "acp-open") { agentPage.active = Number(b.dataset.id); return agentPage.renderAll(); }
+  if (!s) return;
+  if (b.dataset.act === "acp-answer") {
+    const id = JSON.parse(b.dataset.ask);
+    for (const t of Object.values(s.st.tools)) if (t.ask && JSON.stringify(t.ask.id) === JSON.stringify(id)) t.ask = null;
+    agentPage.renderAll();
+    return invoke("acp_answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast("error", errText(err)));
+  }
+  if (b.dataset.act === "acp-close") {
+    if (s.key && !s.st.ended) {
+      if (s.st.busy && !(await ask({ title: `End ${s.name}?`, body: "It is still working; ending stops it.", ok: "End", danger: true }))) return;
+      invoke("acp_close", { key: s.key }).catch(() => {});
+      s.st.ended = { code: null, stderr: "" };
+      s.st.busy = false;
+    } else {
+      agentPage.list = agentPage.list.filter((x) => x !== s);
+      agentPage.active = agentPage.list[0]?.id ?? null;
+    }
+    agentPage.renderAll();
+  }
+});
+agentPage.el.addEventListener("change", async (e) => {
+  const s = agentPage.current();
+  const opt = e.target.dataset?.opt;
+  if (!s || !opt || !s.key) return;
+  try {
+    const opts = await invoke("acp_option", { key: s.key, option: opt, value: e.target.value });
+    if (Array.isArray(opts)) s.st.options = opts;
+  } catch (err) { toast("error", errText(err)); }
+  agentPage.renderAll();
+});
+
 /* ---------- chat page ---------- */
 const { render: mdRender, splitThink, chatStream } = window.chatCore;
 const chatPage = {
@@ -1678,10 +1876,10 @@ prefsPage.el.addEventListener("click", async (e) => {
   }
 });
 
-const PAGES = { server: serverPage, chat: chatPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
+const PAGES = { server: serverPage, chat: chatPage, agent: agentPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && /^[1-6]$/.test(e.key)) {
+  if ((e.metaKey || e.ctrlKey) && /^[1-7]$/.test(e.key)) {
     go(ORDER[Number(e.key) - 1]);
     e.preventDefault();
   }

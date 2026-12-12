@@ -6,6 +6,8 @@
 #[cfg(desktop)]
 mod acp;
 #[cfg(desktop)]
+mod acp_host;
+#[cfg(desktop)]
 mod agents;
 #[cfg(desktop)]
 mod app;
@@ -202,6 +204,13 @@ pub fn run() {
             app::model_forget,
             app::agents_list,
             app::agent_launch,
+            app::acp_agents,
+            app::acp_open,
+            app::acp_prompt,
+            app::acp_answer,
+            app::acp_cancel,
+            app::acp_option,
+            app::acp_close,
             app::tern_state,
             app::tern_apply,
             app::connect_list,
@@ -250,6 +259,7 @@ pub fn run() {
             let state = App::new(config_dir, data_dir);
             app.manage(state);
             app.manage(tray::TrayState::new());
+            app.manage(acp_host::Host::default());
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let state = handle.state::<App>();
@@ -320,6 +330,7 @@ pub fn run() {
             if state.worker.owns_process() {
                 state.worker.stop_and_wait(Duration::from_secs(5));
             }
+            app.state::<acp_host::Host>().close_all();
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main(app),

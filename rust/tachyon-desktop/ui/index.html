@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="app.css">
   <script src="chat-core.js" defer></script>
+  <script src="agent-core.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -23,6 +24,7 @@
     <nav>
       <button class="nav" data-page="server"><svg viewBox="0 0 20 20"><path d="M10 3v6"/><path d="M6.2 5.6a6 6 0 1 0 7.6 0"/></svg>Server</button>
       <button class="nav" data-page="chat"><svg viewBox="0 0 20 20"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.5z"/></svg>Chat</button>
+      <button class="nav" data-page="agent"><svg viewBox="0 0 20 20"><path d="M10 3.5v2M6.5 7.5h7a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM8 11v.5M12 11v.5M2.5 11v2M17.5 11v2"/></svg>Agent</button>
       <button class="nav" data-page="models"><svg viewBox="0 0 20 20"><path d="M10 3 3 6.5 10 10l7-3.5z"/><path d="m3 10 7 3.5 7-3.5"/><path d="m3 13.5 7 3.5 7-3.5"/></svg>Models<span class="nav-badge" id="nav-dl"></span></button>
       <button class="nav" data-page="settings"><svg viewBox="0 0 20 20"><path d="M4 5h7M15 5h1M4 10h2M10 10h6M4 15h9M17 15h-1"/><circle cx="13" cy="5" r="2"/><circle cx="8" cy="10" r="2"/><circle cx="15" cy="15" r="2"/></svg>Settings</button>
       <button class="nav" data-page="agents"><svg viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="m6.5 8.5 2.5 2-2.5 2M10.5 12.5h3"/></svg>Agents</button>
@@ -46,6 +48,7 @@
     <div class="banner" id="banner" hidden></div>
     <section class="page" id="page-server"></section>
     <section class="page" id="page-chat" hidden></section>
+    <section class="page" id="page-agent" hidden></section>
     <section class="page" id="page-models" hidden></section>
     <section class="page" id="page-settings" hidden></section>
     <section class="page" id="page-agents" hidden></section>
