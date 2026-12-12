@@ -18,8 +18,13 @@ import json
 import os
 import re
 import statistics
+import sys
 import time
+import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import bench_guard  # the one host preflight, shared with the other bench entry points
 
 
 def loop_flag(text, n=8, times=4):
@@ -94,7 +99,22 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--label", default="")
     ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--plan-mb", type=int, default=int(os.environ.get("GUARD_PLAN_MB", "0")),
+                    help="free memory the run needs in MiB; 0 because this client loads no model")
+    ap.add_argument("--force", action="store_true",
+                    help="start despite a busy host; the override is printed in GUARD_JSON")
     a = ap.parse_args()
+    # The server under test is allowed; any other model process is refused.
+    port = urllib.parse.urlparse(a.url).port
+    try:
+        preflight = bench_guard.check(a.plan_mb, a.force, allow_ports=[port] if port else [])
+    except bench_guard.GuardRefused as exc:
+        print(f"guard: refusing: {exc}", file=sys.stderr)
+        sys.exit(3)
+    if preflight["forced"]:
+        print(f"guard: FORCED: {'; '.join(preflight['refusals'])}", file=sys.stderr)
+    sampler = bench_guard.Sampler(5.0)
+    sampler.start()
     recs = [json.load(open(f)) for f in sorted(glob.glob(os.path.join(a.dir, "[0-9]*.json")))]
     rows = []
     t0 = time.perf_counter()
@@ -118,6 +138,11 @@ def main():
         "decode_median_tok_s": round(statistics.median(dec), 2) if dec else None,
         "loops": sum(1 for r in ok if r.get("loop")),
     }), flush=True)
+    # stderr, so the JSONL on stdout stays one record per request.
+    guard = bench_guard.record(True, preflight, sampler.stop())
+    print("GUARD_JSON " + json.dumps(guard), file=sys.stderr)
+    if guard["invalid"]:
+        sys.exit(4)
 
 
 if __name__ == "__main__":

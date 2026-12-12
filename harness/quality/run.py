@@ -16,7 +16,10 @@ never loaded by this harness. A real run is a gate only on a quiet host
 A real run also takes the shared bench preflight (``--plan-mb``, ``--force``):
 it refuses while another model process holds the host or free memory is below
 the plan, records the override, and samples host swap-outs and GPU
-utilization; a swap marks the run invalid.
+utilization; a swap marks the run invalid. This harness is a client: the
+server it measures (the port in the runner command's ``--base-url``, or
+``--server-port``) is allowed, and the default plan is 0 because it loads no
+model.
 """
 
 from __future__ import annotations
@@ -193,6 +196,10 @@ def env_block(args: argparse.Namespace, info: dict[str, Any],
         "wired_limit_bytes": limits["wired_limit_bytes"],
         "memory_cap_gb": args.cap_gb,
         "limits_applied": bool(info.get("limits_applied", simulated)),
+        "self_attested": [] if simulated else [
+            "env.model", "env.model_sha256", "env.limits_applied",
+            "config.kv_quant",
+        ],
         "limits_source": info.get("limits_source", "synthetic" if simulated
                                   else "runner-hello"),
         "quiet_host": bool(quiet),
@@ -302,7 +309,9 @@ def kld_threshold(context_tokens: int, threshold_64k: float) -> float:
 
 
 def score_kld(context_tokens: int, samples: Sequence[float],
-              threshold_64k: float) -> dict[str, Any]:
+              threshold_64k: float, requested: int | None = None,
+              dropped: int = 0, diverged_at: int | None = None,
+              prompt_tokens: int | None = None) -> dict[str, Any]:
     stats = summary_stats(samples)
     threshold = kld_threshold(context_tokens, threshold_64k)
     ok = stats["mean"] <= threshold + 1e-12
@@ -316,6 +325,10 @@ def score_kld(context_tokens: int, samples: Sequence[float],
         "ci95": stats["ci95"],
         "p95": round(percentile(samples, 95.0), 6),
         "threshold": round(threshold, 6),
+        "requested": int(requested) if requested is not None else stats["n"],
+        "dropped": int(dropped),
+        "diverged_at": diverged_at,
+        "prompt_tokens": prompt_tokens,
         "ok": bool(ok),
     }
 
@@ -328,7 +341,8 @@ def score_ruler_context(context_tokens: int, scores: dict[str, float],
         accuracy = float(scores[task])
         base = baseline.get(task)
         drop = None
-        ok = True
+        # A comparison without a baseline is not a pass.
+        ok = False
         if isinstance(base, (int, float)):
             drop = round((float(base) - accuracy) * 100.0, 4)
             ok = drop <= max_drop_points + 1e-9
@@ -376,7 +390,7 @@ def score_task(name: str, data: dict[str, Any], baseline: dict[str, Any] | None,
     if isinstance(baseline, dict) and isinstance(baseline.get("score"), (int, float)):
         base = float(baseline["score"])
     drop = round((base - score) * 100.0, 4) if base is not None else None
-    ok = True if drop is None else drop <= max_drop_points + 1e-9
+    ok = False if drop is None else drop <= max_drop_points + 1e-9
     return {
         "name": name,
         "n": n,
@@ -430,16 +444,26 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- contexts: {', '.join(str(c) for c in cfg['contexts'])}; "
                  f"seed: {cfg['seed']}; kv_quant: {cfg['kv_quant']}; "
                  f"quant: {cfg['quant']}")
+    if env.get("self_attested"):
+        lines.append("- self-attested by the runner, not verified by the "
+                     f"harness: {', '.join(f'`{n}`' for n in env['self_attested'])}")
     lines.append("")
 
     lines += ["## KLD", "",
-              "KLD in nats/token against the fp16-KV reference; the threshold "
-              "scales linearly from 64k.", ""]
+              "KLD in nats/token against the fp16-KV reference, over the "
+              "renormalized shared top-5 support; the threshold scales "
+              "linearly from 64k. `n` counts consecutive positions of one "
+              "prompt, not independent samples, so `ci95` understates the "
+              "uncertainty.", ""]
     lines += _md_table(
-        ("context", "mean", "threshold", "p95", "max", "n", "ok"),
+        ("context", "mean", "threshold", "p95", "max", "n", "requested",
+         "dropped", "diverged at", "prompt tokens", "ok"),
         [(f"{row['context_tokens'] // 1024}k", _fmt(row["mean"]),
           _fmt(row["threshold"]), _fmt(row["p95"]), _fmt(row["max"]),
-          row["n"], row["ok"]) for row in report["kld"]["contexts"]],
+          row["n"], row["requested"], row["dropped"],
+          "none" if row["diverged_at"] is None else row["diverged_at"],
+          "n/a" if row["prompt_tokens"] is None else row["prompt_tokens"],
+          row["ok"]) for row in report["kld"]["contexts"]],
     )
     lines.append("")
 
@@ -468,12 +492,13 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     det = report["determinism"]
     lines += ["## Determinism", "",
-              f"{det['unique']} unique token hash(es) over "
-              f"{len(det['token_hashes'])} checks; stable: **{det['stable']}**.",
+              f"{len(det['groups'])} repeated request(s); most distinct hashes "
+              f"in one group: {det['unique']}; stable: **{det['stable']}**.",
               ""]
-    if det["token_hashes"]:
+    if det["groups"]:
         lines.append("```")
-        lines += [str(h) for h in det["token_hashes"]]
+        lines += [f"{name}: " + " ".join(str(h) for h in group)
+                  for name, group in det["groups"].items()]
         lines += ["```", ""]
 
     lines += ["## Assertions", ""]
@@ -509,6 +534,8 @@ def evaluator_config(args: argparse.Namespace, contexts: Sequence[int],
         "task_n": args.task_n,
         "max_drop_points": args.max_drop_points,
         "task_max_drop_points": args.task_max_drop_points,
+        "kld_max_dropped_fraction": args.kld_max_dropped_fraction,
+        "determinism_repeats": args.determinism_repeats,
         "seed": args.seed,
         "max_mb_per_buffer": args.max_mb_per_buffer,
         "runner_timeout_s": args.runner_timeout_s,
@@ -534,7 +561,11 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
     effective_threshold = config["kld_threshold_64k"]
 
     kld_rows = [
-        score_kld(ctx, data["kld"][str(ctx)]["samples"], effective_threshold)
+        score_kld(ctx, data["kld"][str(ctx)]["samples"], effective_threshold,
+                  requested=data["kld"][str(ctx)].get("requested"),
+                  dropped=data["kld"][str(ctx)].get("dropped", 0),
+                  diverged_at=data["kld"][str(ctx)].get("diverged_at"),
+                  prompt_tokens=data["kld"][str(ctx)].get("prompt_tokens"))
         for ctx in contexts
     ]
     ruler_rows = [
@@ -554,9 +585,33 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
         for name in args.tasks
     }
 
-    hashes = [int(h) for h in data.get("token_hashes", [])]
-    unique_hashes = sorted(set(hashes))
-    stable = len(unique_hashes) <= 1 and bool(hashes)
+    # Determinism is per request: the same request repeated must give the
+    # same hash. Hashes of different prompts are never compared.
+    groups = {str(key): [int(h) for h in value]
+              for key, value in data.get("determinism_groups", {}).items()}
+    hashes = [h for group in groups.values() for h in group]
+    mismatched = sorted(key for key, group in groups.items() if len(set(group)) > 1)
+    unique = max((len(set(group)) for group in groups.values()), default=0)
+    stable = bool(groups) and not mismatched
+
+    baseline_complete = (
+        all(row["baseline"] is not None
+            for block in ruler_rows for row in block["tasks"])
+        and all(row["baseline"] is not None for row in task_rows.values())
+    )
+    # prompt_tokens is the server's own count; a label like "64k" is only
+    # believed when the prompt it measured is within 5% of that length.
+    prompt_bad = [
+        row["context_tokens"] for row in kld_rows
+        if row["prompt_tokens"] is not None and abs(
+            row["prompt_tokens"] - row["context_tokens"]) > 0.05 * row["context_tokens"]
+    ]
+    prompt_unknown = [row["context_tokens"] for row in kld_rows
+                      if row["prompt_tokens"] is None and not simulated]
+    coverage_bad = [
+        row["context_tokens"] for row in kld_rows
+        if row["dropped"] > args.kld_max_dropped_fraction * (row["n"] + row["dropped"])
+    ]
 
     kld_ok = all(row["ok"] for row in kld_rows)
     ruler_ok = all(row["ok"] for row in ruler_rows)
@@ -603,9 +658,33 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
             ),
         },
         {
+            "name": "kld_prompt_tokens",
+            "ok": not prompt_bad and not prompt_unknown,
+            "detail": ("; ".join(
+                f"{row['context_tokens'] // 1024}k saw {row['prompt_tokens']}"
+                for row in kld_rows) + (
+                    f"; outside 5% of the label: {prompt_bad}" if prompt_bad else "")
+                + (f"; not reported: {prompt_unknown}" if prompt_unknown else "")),
+        },
+        {
+            "name": "kld_support",
+            "ok": not coverage_bad,
+            "detail": "; ".join(
+                f"{row['context_tokens'] // 1024}k scored={row['n']} "
+                f"dropped={row['dropped']} diverged_at={row['diverged_at']}"
+                for row in kld_rows),
+        },
+        {
+            "name": "baselines_present",
+            "ok": baseline_complete,
+            "detail": ("every RULER and task row has a baseline" if baseline_complete
+                       else "a RULER or task row has no baseline (pass --baseline)"),
+        },
+        {
             "name": "token_hash_stable",
             "ok": stable,
-            "detail": f"{len(unique_hashes)} unique hash(es) over {len(hashes)} checks",
+            "detail": (f"{len(groups)} repeated request(s), {len(hashes)} hashes; "
+                       + (f"differing: {mismatched}" if mismatched else "each repeat agrees")),
         },
         {
             "name": "finite_metrics",
@@ -630,7 +709,8 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
         None, "fake", "fixture",
     )
     gate = ((not simulated) and real_model and env["limits_applied"]
-            and env["quiet_host"] and not guard["forced"])
+            and env["quiet_host"] and baseline_complete
+            and not guard["forced"])
 
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -655,8 +735,10 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
         },
         "tasks": task_rows,
         "determinism": {
+            "groups": groups,
             "token_hashes": hashes,
-            "unique": len(unique_hashes),
+            "unique": unique,
+            "mismatched": mismatched,
             "stable": stable,
             "ok": stable,
         },
@@ -697,7 +779,7 @@ def collect_dry_run(args: argparse.Namespace, fixture: dict[str, Any],
             }
             for task in args.tasks
         },
-        "token_hashes": [int(h) for h in hashes],
+        "determinism_groups": {"fixture": [int(h) for h in hashes]},
     }
     for name, block in data["tasks"].items():
         if block["score"] is None:
@@ -818,7 +900,7 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
                    ruler_tasks: Sequence[str],
                    limits: dict[str, int | None]) -> tuple[dict[str, Any], dict[str, Any]]:
     client = RunnerClient(args.runner_cmd, args.runner_timeout_s)
-    hashes: list[int] = []
+    groups: dict[str, list[int]] = {}
     try:
         ready = client.call({
             "type": "hello",
@@ -827,6 +909,10 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             "config": {"contexts": list(contexts), "ruler_tasks": list(ruler_tasks),
                        "tasks": list(args.tasks), "kv_quant": args.kv_quant},
         }, "ready")
+        served = ready.get("kv_quant")
+        if served is not None and served != args.kv_quant:
+            raise RunnerError(f"runner serves kv_quant={served}, "
+                              f"asked for {args.kv_quant}")
         info = {
             "backend": ready.get("backend", "runner"),
             "model": ready.get("model"),
@@ -844,8 +930,15 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
                 "seed": args.seed, "stream": f"kld:{ctx}",
             }, "kld")
             samples = _number_list(reply.get("samples"), f"kld {ctx}")
-            data["kld"][str(ctx)] = {"samples": samples}
-            hashes.extend(int(h) for h in reply.get("token_hashes", []))
+            diverged = reply.get("diverged_at")
+            data["kld"][str(ctx)] = {
+                "samples": samples,
+                "requested": int(reply.get("requested", args.kld_samples)),
+                "dropped": int(reply.get("dropped", 0)),
+                "diverged_at": int(diverged) if diverged is not None else None,
+                "prompt_tokens": (int(reply["prompt_tokens"])
+                                  if reply.get("prompt_tokens") else None),
+            }
         for ctx in contexts:
             reply = client.call({
                 "type": "ruler", "context_tokens": ctx,
@@ -866,7 +959,6 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
                 clean[task] = value
             data["ruler"][str(ctx)] = {"n": int(reply.get("n", args.ruler_n)),
                                        "scores": clean}
-            hashes.extend(int(h) for h in reply.get("token_hashes", []))
         for task in args.tasks:
             reply = client.call({
                 "type": "task", "task": task, "n": args.task_n,
@@ -877,9 +969,18 @@ def collect_runner(args: argparse.Namespace, contexts: Sequence[int],
             correct = int(reply.get("correct", 0))
             score = float(reply.get("score", correct / n if n else 0.0))
             data["tasks"][task] = {"n": n, "correct": correct, "score": score}
-            if "token_hash" in reply:
-                hashes.append(int(reply["token_hash"]))
-        data["token_hashes"] = hashes
+        for ctx in contexts:
+            reply = client.call({
+                "type": "determinism", "context_tokens": ctx,
+                "repeats": args.determinism_repeats, "seed": args.seed,
+                "stream": f"determinism:{ctx}",
+            }, "determinism")
+            repeated = [int(h) for h in reply.get("token_hashes", [])]
+            if len(repeated) != args.determinism_repeats:
+                raise RunnerError(f"determinism {ctx}: expected "
+                                  f"{args.determinism_repeats} hashes, got {len(repeated)}")
+            groups[f"canary:{ctx}"] = repeated
+        data["determinism_groups"] = groups
         return data, info
     finally:
         client.close()
@@ -929,6 +1030,7 @@ def validate_report(report: Any) -> list[str]:
         ("physical_memory_bytes", int), ("max_mb_per_buffer", int),
         ("limits_applied", bool), ("limits_source", str), ("quiet_host", bool),
         ("swapouts_before", int), ("swap_used_bytes_before", int),
+        ("self_attested", list),
     ):
         require("report.env", report["env"], key, kind)
     for key in ("model", "model_sha256", "mlx_version", "runner_cmd",
@@ -961,6 +1063,7 @@ def validate_report(report: Any) -> list[str]:
         ("kv_quant", str), ("quant", str), ("ruler_tasks", list),
         ("ruler_n", int), ("task_names", list), ("task_n", int),
         ("max_drop_points", (int, float)), ("task_max_drop_points", (int, float)),
+        ("kld_max_dropped_fraction", (int, float)), ("determinism_repeats", int),
         ("seed", int), ("max_mb_per_buffer", int), ("runner_timeout_s", (int, float)),
         ("suite_sha256", str),
     ):
@@ -984,8 +1087,11 @@ def validate_report(report: Any) -> list[str]:
                               ("mean", (int, float)), ("median", (int, float)),
                               ("max", (int, float)), ("sd", (int, float)),
                               ("ci95", (int, float)), ("p95", (int, float)),
-                              ("threshold", (int, float)), ("ok", bool)):
-                require(where, row, key, kind)
+                              ("threshold", (int, float)), ("requested", int),
+                              ("dropped", int), ("diverged_at", int),
+                              ("prompt_tokens", int), ("ok", bool)):
+                require(where, row, key, kind,
+                        nullable=key in ("diverged_at", "prompt_tokens"))
             if isinstance(row.get("mean"), (int, float)) and isinstance(
                 row.get("threshold"), (int, float)
             ):
@@ -1047,9 +1153,19 @@ def validate_report(report: Any) -> list[str]:
                 errors.append(f"{where}.score: outside 0..1")
 
     det = report["determinism"]
-    for key, kind in (("token_hashes", list), ("unique", int),
-                      ("stable", bool), ("ok", bool)):
+    for key, kind in (("groups", dict), ("token_hashes", list), ("unique", int),
+                      ("mismatched", list), ("stable", bool), ("ok", bool)):
         require("report.determinism", det, key, kind)
+    if isinstance(det.get("groups"), dict):
+        for name, group in det["groups"].items():
+            if not isinstance(group, list) or not group:
+                errors.append(f"report.determinism.groups.{name}: empty")
+        expect = sorted(k for k, g in det["groups"].items()
+                        if isinstance(g, list) and len(set(g)) > 1)
+        if det.get("mismatched") != expect:
+            errors.append("report.determinism.mismatched: does not match groups")
+        if det.get("stable") != (bool(det["groups"]) and not expect):
+            errors.append("report.determinism.stable: does not match groups")
     for i, value in enumerate(det.get("token_hashes") or []):
         if not isinstance(value, int) or not (0 <= value <= MASK64):
             errors.append(f"report.determinism.token_hashes[{i}]: outside u64")
@@ -1110,6 +1226,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         default=DEFAULT_CONTEXTS,
                         help="comma-separated context lengths")
     parser.add_argument("--kld-samples", type=int, default=8)
+    parser.add_argument("--kld-max-dropped-fraction", type=float, default=0.25,
+                        help="most KLD positions that may lack a shared top-k "
+                             "support before the run fails")
+    parser.add_argument("--determinism-repeats", type=int, default=2,
+                        help="times the canary request is repeated per context")
     parser.add_argument("--kld-threshold-64k", type=float, default=0.02,
                         help="q8 KV KLD gate at 64k (scaled linearly to 16/32k)")
     parser.add_argument("--kld-q4-threshold-64k", type=float, default=0.04,
@@ -1133,9 +1254,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="opt in to a runner that names qwen4; also needs "
                              "TACHYON_RUN_QWEN4=1")
     parser.add_argument("--plan-mb", type=int,
-                        default=int(os.environ.get("GUARD_PLAN_MB", "32768")),
-                        help="free memory the runner's model needs in MiB; "
-                             "0 disables the memory preflight")
+                        default=int(os.environ.get("GUARD_PLAN_MB", "0")),
+                        help="free memory the run needs in MiB; the default 0 "
+                             "is for this client-only harness, which loads no "
+                             "model (the server it measures is already up)")
+    parser.add_argument("--server-port", type=int, action="append", default=[],
+                        help="local port of a server under test, which the "
+                             "preflight must not refuse; repeatable. Ports in "
+                             "the runner command's --base-url/--url are added")
     parser.add_argument("--force", action="store_true",
                         help="start despite a busy host or low free memory; "
                              "the override is recorded in the JSON")
@@ -1200,6 +1326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for name, value, minimum, strict in (
         ("--kld-samples", args.kld_samples, 1, False),
+        ("--determinism-repeats", args.determinism_repeats, 2, False),
+        ("--kld-max-dropped-fraction", args.kld_max_dropped_fraction, 0.0, False),
         ("--kld-threshold-64k", args.kld_threshold_64k, 0.0, True),
         ("--kld-q4-threshold-64k", args.kld_q4_threshold_64k, 0.0, True),
         ("--ruler-n", args.ruler_n, 1, False),
@@ -1223,7 +1351,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         guard = bench_guard.record(False)
     else:
         try:
-            preflight = bench_guard.check(args.plan_mb, args.force)
+            preflight = bench_guard.check(
+                args.plan_mb, args.force,
+                allow_ports=bench_guard.server_ports(args.runner_cmd,
+                                                     args.server_port))
         except bench_guard.GuardRefused as exc:
             print(f"quality: guard: refusing: {exc}", file=sys.stderr)
             return 3

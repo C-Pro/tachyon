@@ -93,6 +93,16 @@ plan, unless `--force` is given; the override is recorded in the result's
 `guard` block. During the run it samples swap-outs and GPU utilization, and
 more than 256 MiB of swap-outs marks the run invalid.
 
+Start a bench that loads a model with `tools/bench-guard.sh run -- COMMAND`.
+`run` holds the model lock for the whole command, so a second guarded start is
+refused while the first loads; the bench's own preflight (`check`, which takes
+no lock) recognises the wrapper as the lock owner and passes. Without `run`,
+two benches started within the same model-load window can both pass. A
+`--force` run never takes over or removes a lock held by another live process.
+A client-side harness (quality, soak, http_bench) names the server it measures
+(`--server-port`, or the port in its `--base-url`) so the preflight does not
+refuse that server.
+
 ## Style
 
 Run `cargo fmt`; new code adds no compiler or clippy warnings. Commit

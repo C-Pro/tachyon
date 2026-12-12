@@ -12,9 +12,11 @@ CONTRIBUTING.md ("Performance claims").
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -41,6 +43,36 @@ def _json_line(text: str) -> dict[str, Any] | None:
             if isinstance(value, dict):
                 return value
     return None
+
+
+def server_ports(command: str | None, explicit: Iterable[int] = ()) -> list[int]:
+    """Local ports of the servers a client-side harness measures.
+
+    `explicit` ports come first; then every `--base-url URL` or `--url URL`
+    in `command` (a runner command line) adds its port. A harness that only
+    talks to a server must pass these to `check`, or the preflight refuses the
+    very server under test.
+    """
+    ports = [int(port) for port in explicit]
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        words = (command or "").split()
+    for index, word in enumerate(words):
+        value = None
+        for flag in ("--base-url", "--url"):
+            if word == flag and index + 1 < len(words):
+                value = words[index + 1]
+            elif word.startswith(flag + "="):
+                value = word.split("=", 1)[1]
+        if value:
+            try:
+                port = urllib.parse.urlparse(value).port
+            except ValueError:
+                port = None
+            if port and port not in ports:
+                ports.append(port)
+    return ports
 
 
 def check(plan_mb: int, force: bool = False,

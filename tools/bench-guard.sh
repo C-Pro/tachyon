@@ -2,11 +2,20 @@
 # One shared preflight for every host benchmark entry point.
 #
 # `run` refuses to start while another model process holds the host (the model
-# lock, an ondemand backend on :9011, `tachyon-cli`, or a `qwen4_*` probe) or
-# while free memory is below GUARD_PLAN_MB; `--force` (GUARD_FORCE=1) starts
-# anyway and records every overridden reason in JSON. A run takes the model
-# lock, samples swap-outs and GPU utilization until it exits, and exits 4 when
-# it swapped more than 256 MiB.
+# lock, an ondemand backend on :9011, `tachyon-cli`, a `qwen4_*` probe,
+# `llama-server`, or a Python `mlx_lm` server or generator) or while free
+# memory is below GUARD_PLAN_MB; `--force` (GUARD_FORCE=1) starts anyway and
+# records every overridden reason in JSON. A run takes the model lock, samples
+# swap-outs and GPU utilization until it exits, and exits 4 when it swapped
+# more than 256 MiB.
+#
+# `run` is the race-free path: it holds the lock for the whole command, so a
+# second guarded start is refused while the first loads. `check` (what the
+# Rust probes and the Python harnesses call from inside) only looks at the
+# host and takes no lock, so two unwrapped starts inside the same model-load
+# window can both pass; start model-loading benches through `run`. A command
+# started by `run` is recognised as the lock owner's child, so its own
+# `check` does not refuse it.
 #
 #   tools/bench-guard.sh [--plan-mb MB] [--force] [--] COMMAND...
 #   tools/bench-guard.sh check [--json] [--plan-mb MB] [--force]
@@ -21,9 +30,14 @@
 # (its server and its launcher), so a client-side bench is not refused by the
 # model it is talking to. GUARD_WAIT=<seconds> queues for the lock instead of
 # refusing; GUARD_TAG names the caller; GUARD_SAMPLE_S sets the sample period.
+# GUARD_LOCK_DIR, GUARD_PROC_NAMES (space-separated process names) and
+# GUARD_PY_MODULE (the Python module whose servers count) replace the defaults;
+# tests use them to stay independent of whatever else runs on the host.
 set -euo pipefail
 
-LOCK=/tmp/tachyon-qwen4.lock
+LOCK="${GUARD_LOCK_DIR:-/tmp/tachyon-qwen4.lock}"
+PROC_NAMES="${GUARD_PROC_NAMES-tachyon-cli qwen4_[A-Za-z0-9_]+ llama-server}"
+PY_MODULE="${GUARD_PY_MODULE:-mlx_lm}"
 MODE=run
 WAIT="${GUARD_WAIT:-0}"
 TAG="${GUARD_TAG:-bench}"
@@ -103,18 +117,26 @@ gpu_util() {
   echo null
 }
 
-# PIDs a bench is allowed to measure: its own caller ($PPID), --allow-pid and
-# the listeners of --allow-port. tree_of prints a pid with its ancestors and
-# descendants, so a server and the launcher that started it both count.
+# PIDs a bench is allowed to measure: its own caller ($PPID) and that caller's
+# ancestors, --allow-pid and the listeners of --allow-port. tree_of prints a
+# pid with its ancestors and descendants, so a server and the launcher that
+# started it both count. The caller's ancestors matter for `run`: it owns the
+# lock under its own pid and starts the bench as a child, whose `check` sees
+# the wrapper as the lock holder. The caller's descendants are not allowed: a
+# shell that started a server must not hide it from a bench started there.
 PS_TABLE=$(ps -axo pid=,ppid= 2>/dev/null) || PS_TABLE=
-tree_of() {
-  local root="$1" p q
-  echo "$root"
-  p=$(echo "$PS_TABLE" | awk -v q="$root" '$1==q{print $2; exit}') || p=
+ancestors_of() {
+  local p
+  p=$(echo "$PS_TABLE" | awk -v q="$1" '$1==q{print $2; exit}') || p=
   while [ -n "$p" ] && [ "$p" != "0" ] && [ "$p" != "1" ]; do
     echo "$p"
     p=$(echo "$PS_TABLE" | awk -v q="$p" '$1==q{print $2; exit}') || p=
   done
+}
+tree_of() {
+  local root="$1"
+  echo "$root"
+  ancestors_of "$root"
   echo "$PS_TABLE" | awk -v r="$root" '
     { ppid[$1]=$2 }
     END {
@@ -128,7 +150,7 @@ tree_of() {
       }
     }'
 }
-ALLOWED=" $$ $PPID "
+ALLOWED=" $$ $PPID $(ancestors_of "$PPID" | tr '\n' ' ')"
 for p in $ALLOW_PIDS; do ALLOWED="$ALLOWED $(tree_of "$p" | tr '\n' ' ')"; done
 for port in $ALLOW_PORTS; do
   for p in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true); do
@@ -140,6 +162,28 @@ allowed() {
   return 1
 }
 
+# Python model servers and generators have the interpreter as their process
+# name, so the name check cannot see them: `python -m mlx_lm.server`,
+# `python .../mlx_lm.server` and the `mlx_lm.*` console scripts. Matched on the
+# command line's first word and its module or script arguments, not on any
+# text, so a shell that merely mentions the name is not a model process.
+python_servers() {
+  ps -axo pid=,command= 2>/dev/null | awk -v mod="$PY_MODULE" '
+    function base(path,   a, n) { n = split(path, a, "/"); return a[n] }
+    {
+      b = base($2); hit = 0
+      if (b ~ /^[Pp]ython[0-9.]*$/) {
+        for (i = 3; i <= NF; i++) {
+          if ($i == "-m" && ($(i + 1) == mod || index($(i + 1), mod ".") == 1)) hit = 1
+          if (base($i) ~ ("^" mod "\\.(server|generate|chat|lora)$")) hit = 1
+        }
+      } else if (b ~ ("^" mod "\\.(server|generate|chat|lora)$")) {
+        hit = 1
+      }
+      if (hit) print $1
+    }' || true
+}
+
 busy() {
   if [ -f "$LOCK/owner" ]; then
     local pid tag
@@ -148,11 +192,17 @@ busy() {
       echo "model lock held by ${tag:-?} (pid $pid)"; return 0
     fi
   fi
-  local p
-  for p in $(pgrep -x tachyon-cli 2>/dev/null || true) \
-           $(pgrep -x 'qwen4_[A-Za-z0-9_]+' 2>/dev/null || true); do
+  local p name
+  for name in $PROC_NAMES; do
+    for p in $(pgrep -x "$name" 2>/dev/null || true); do
+      if ! allowed "$p"; then
+        echo "model process ${p} is running"; return 0
+      fi
+    done
+  done
+  for p in $(python_servers); do
     if ! allowed "$p"; then
-      echo "model process ${p} is running"; return 0
+      echo "python model process ${p} is running"; return 0
     fi
   done
   for p in $(lsof -nP -iTCP:9011 -sTCP:LISTEN -t 2>/dev/null || true); do
@@ -255,23 +305,31 @@ take() {
   mkdir "$LOCK" 2>/dev/null
 }
 deadline=$(( $(date +%s) + WAIT ))
+# OWN_LOCK is 1 only when this run created the lock directory. A forced run
+# that finds the lock held by a live owner runs without it and never writes to
+# or removes the other owner's lock.
+OWN_LOCK=0
 while :; do
   why=$(busy || true)
-  if [ -z "$why" ] && take; then break; fi
+  if [ -z "$why" ] && take; then OWN_LOCK=1; break; fi
   if [ "$FORCE" = 1 ]; then
     if [ -n "$why" ]; then
       REFUSALS="${REFUSALS:+$REFUSALS
 }$why"
       echo "guard: FORCED past: $why" >&2
     fi
-    mkdir "$LOCK" 2>/dev/null || true
+    if mkdir "$LOCK" 2>/dev/null; then
+      OWN_LOCK=1
+    else
+      echo "guard: FORCED without the model lock (held elsewhere)" >&2
+    fi
     break
   fi
   [ -z "$why" ] && why="lock held by $(cat "$LOCK/owner" 2>/dev/null || echo ondemand)"
   if [ "$(date +%s)" -ge "$deadline" ]; then echo "guard: $why; refusing" >&2; exit 3; fi
   sleep 15
 done
-echo "$$ $TAG $(date +%T)" > "$LOCK/owner"
+if [ "$OWN_LOCK" = 1 ]; then echo "$$ $TAG $(date +%T)" > "$LOCK/owner"; fi
 
 export MLX_MAX_MB_PER_BUFFER="${MLX_MAX_MB_PER_BUFFER:-2048}"
 export MLX_MAX_OPS_PER_BUFFER="${MLX_MAX_OPS_PER_BUFFER:-60}"
@@ -284,7 +342,9 @@ cleanup() {
     kill "$SAMPLER" 2>/dev/null || true
     wait "$SAMPLER" 2>/dev/null || true
   fi
-  rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null || true
+  if [ "$OWN_LOCK" = 1 ]; then
+    rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM

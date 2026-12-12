@@ -423,6 +423,12 @@ pub fn footprint() -> (u64, u64) {
 ///
 /// `TACHYON_BENCH_GUARD` points at the script when the checkout is not the
 /// crate's parent; `TACHYON_BENCH_PLAN_MB` sets the plan.
+///
+/// The preflight only looks (`bench-guard.sh check` takes no lock), so it does
+/// not by itself stop a second probe started in the same model-load window.
+/// Start a probe through `tools/bench-guard.sh run -- PROBE`, which holds the
+/// lock for the whole run; the probe's own check recognises that wrapper as
+/// the owner. A probe accepts `--force` on its command line for this guard.
 pub mod guard {
     use serde::{Deserialize, Serialize};
     use std::path::PathBuf;

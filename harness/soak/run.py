@@ -17,7 +17,9 @@ not quotable results.
 A real run takes the shared bench preflight (``--plan-mb``, ``--force``): it
 refuses while another model process holds the host or free memory is below the
 plan, records the override, and samples host swap-outs and GPU utilization; a
-swap marks the run invalid.
+swap marks the run invalid. This harness is a client: the server it measures
+(the port in the runner command's ``--base-url``, or ``--server-port``) is
+allowed, and the default plan is 0 because it loads no model.
 """
 
 from __future__ import annotations
@@ -1209,9 +1211,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="opt in to a runner that names qwen4; also needs "
                              "TACHYON_RUN_QWEN4=1")
     parser.add_argument("--plan-mb", type=int,
-                        default=int(os.environ.get("GUARD_PLAN_MB", "32768")),
-                        help="free memory the runner's model needs in MiB; "
-                             "0 disables the memory preflight")
+                        default=int(os.environ.get("GUARD_PLAN_MB", "0")),
+                        help="free memory the run needs in MiB; the default 0 "
+                             "is for this client-only harness, which loads no "
+                             "model (the server it measures is already up)")
+    parser.add_argument("--server-port", type=int, action="append", default=[],
+                        help="local port of a server under test, which the "
+                             "preflight must not refuse; repeatable. Ports in "
+                             "the runner command's --base-url/--url are added")
     parser.add_argument("--force", action="store_true",
                         help="start despite a busy host or low free memory; "
                              "the override is recorded in the JSON")
@@ -1302,7 +1309,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         preflight = None
     else:
         try:
-            preflight = bench_guard.check(args.plan_mb, args.force)
+            preflight = bench_guard.check(
+                args.plan_mb, args.force,
+                allow_ports=bench_guard.server_ports(args.runner_cmd,
+                                                     args.server_port))
         except bench_guard.GuardRefused as exc:
             print(f"soak: guard: refusing: {exc}", file=sys.stderr)
             return 3

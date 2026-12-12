@@ -16,6 +16,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_guard import _isolated_env, fake_server
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN_PATH = ROOT / "run.py"
 SCHEMA_PATH = ROOT / "schema.json"
@@ -179,6 +181,27 @@ class SoakDryRun(unittest.TestCase):
             self.assertEqual(soak.render_markdown(report), text)
             self.assertEqual(soak.render_markdown(report),
                              soak.render_markdown(report))
+
+    def test_runner_passes_the_guard_without_force_when_the_server_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server, port = fake_server(tmp)
+            try:
+                env = _isolated_env(tmp)
+                cmd = f"{sys.executable} {FAKE_RUNNER} --base-url http://127.0.0.1:{port}"
+                named = _cli("--runner-cmd", cmd, env=env)
+                unnamed = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", env=env)
+            finally:
+                server.kill()
+                server.wait()
+                server.stdout.close()
+        # The host may swap under an unrelated process (exit 1); the guard
+        # itself must not refuse (exit 3) and must not be forced.
+        self.assertIn(named.returncode, (0, 1), named.stderr)
+        report = json.loads(named.stdout)
+        self.assertTrue(report["guard"]["checked"])
+        self.assertFalse(report["guard"]["forced"])
+        self.assertEqual(report["guard"]["plan_mb"], 0)
+        self.assertEqual(unnamed.returncode, 3, unnamed.stderr)
 
     def test_runner_protocol_with_fake_child(self):
         # The fake child owns no model; --force keeps the test independent of

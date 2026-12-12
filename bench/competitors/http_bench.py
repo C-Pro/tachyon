@@ -96,6 +96,11 @@ class Abort(Exception):
     pass
 
 
+def swapouts():
+    """Cumulative swap-outs (0 when the host cannot say); the guard owns the read."""
+    return bench_guard.sample()["swapouts"] or 0
+
+
 class SwapWatch(threading.Thread):
     """Abort on sustained swap-out and keep every sample for the guard record."""
 
@@ -107,11 +112,13 @@ class SwapWatch(threading.Thread):
         self._first = bench_guard.sample()
         self.samples = [{"t_s": 0.0, "swapouts": self._first["swapouts"],
                          "gpu_util": self._first["gpu_util"]}]
-        self._stop = threading.Event()
+        # Not `_stop`: Thread.join() calls its own `_stop()` on Python 3.12 and
+        # earlier, so an Event under that name makes join() raise TypeError.
+        self._halt = threading.Event()
 
     def run(self):
         last, hot = self._first["swapouts"] or 0, 0
-        while not self._stop.wait(self.period):
+        while not self._halt.wait(self.period):
             cur = bench_guard.sample()
             self.samples.append({"t_s": round(time.monotonic() - self._start, 3),
                                  "swapouts": cur["swapouts"],
@@ -126,7 +133,7 @@ class SwapWatch(threading.Thread):
                 return
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self.join(timeout=2.0)
 
 
@@ -134,10 +141,10 @@ class RssPeak(threading.Thread):
     def __init__(self, pid, period=0.5):
         super().__init__(daemon=True)
         self.pid, self.period, self.peak = pid, period, 0
-        self._stop = threading.Event()
+        self._halt = threading.Event()
 
     def run(self):
-        while not self._stop.wait(self.period):
+        while not self._halt.wait(self.period):
             self.peak = max(self.peak, rss_kb(self.pid))
 
     def take(self):
@@ -145,7 +152,7 @@ class RssPeak(threading.Thread):
         return p
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
 
 
 def rss_kb(pid):

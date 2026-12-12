@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tachyon.local/harness/quality/schema.json",
   "title": "tachyon-quality/1 report",
-  "description": "Quality report emitted by harness/quality/run.py. KLD is in nats/token against the fp16-KV reference; the in-tree runner compares top-k next-token distributions, while a full-vocabulary KLD needs an engine-side logits dump. RULER and task scores are fractions in 0..1; drop_points are percentage points.",
+  "description": "Quality report emitted by harness/quality/run.py. KLD is in nats/token against the fp16-KV reference; the in-tree runner compares top-k next-token distributions against a reference recorded by an earlier pass (renormalized shared top-5 support, with dropped and diverged positions reported), while a full-vocabulary KLD needs an engine-side logits dump. Determinism compares repeats of the same request only. limits_applied, model_sha256 and kv_quant are attested by the runner (env.self_attested). RULER and task scores are fractions in 0..1; drop_points are percentage points.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,7 +24,7 @@
         "backend", "model", "model_sha256", "mlx_version", "runner_cmd",
         "max_mb_per_buffer", "memory_limit_bytes", "cache_limit_bytes",
         "wired_limit_bytes", "memory_cap_gb", "limits_applied", "limits_source",
-        "quiet_host", "swapouts_before", "swap_used_bytes_before"
+        "quiet_host", "swapouts_before", "swap_used_bytes_before", "self_attested"
       ],
       "properties": {
         "python": { "type": "string" },
@@ -46,7 +46,8 @@
         "limits_source": { "type": "string" },
         "quiet_host": { "type": "boolean" },
         "swapouts_before": { "type": "integer", "minimum": 0 },
-        "swap_used_bytes_before": { "type": "integer", "minimum": 0 }
+        "swap_used_bytes_before": { "type": "integer", "minimum": 0 },
+        "self_attested": { "type": "array", "items": { "type": "string" } }
       }
     },
     "guard": {
@@ -91,8 +92,8 @@
       "required": [
         "contexts", "kld_samples", "kld_threshold_64k", "kv_quant", "quant",
         "ruler_tasks", "ruler_n", "task_names", "task_n", "max_drop_points",
-        "task_max_drop_points", "seed", "max_mb_per_buffer", "runner_timeout_s",
-        "suite_sha256"
+        "task_max_drop_points", "kld_max_dropped_fraction", "determinism_repeats",
+        "seed", "max_mb_per_buffer", "runner_timeout_s", "suite_sha256"
       ],
       "properties": {
         "contexts": {
@@ -115,6 +116,8 @@
         "task_n": { "type": "integer", "minimum": 1 },
         "max_drop_points": { "type": "number", "minimum": 0 },
         "task_max_drop_points": { "type": "number", "minimum": 0 },
+        "kld_max_dropped_fraction": { "type": "number", "minimum": 0 },
+        "determinism_repeats": { "type": "integer", "minimum": 2 },
         "seed": { "type": "integer" },
         "max_mb_per_buffer": { "type": "integer", "minimum": 1 },
         "runner_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
@@ -136,7 +139,8 @@
             "additionalProperties": false,
             "required": [
               "context_tokens", "n", "mean", "median", "max", "sd", "ci95",
-              "p95", "threshold", "ok"
+              "p95", "threshold", "requested", "dropped", "diverged_at",
+              "prompt_tokens", "ok"
             ],
             "properties": {
               "context_tokens": { "type": "integer", "minimum": 1 },
@@ -148,6 +152,10 @@
               "ci95": { "type": "number", "minimum": 0 },
               "p95": { "type": "number", "minimum": 0 },
               "threshold": { "type": "number", "exclusiveMinimum": 0 },
+              "requested": { "type": "integer", "minimum": 1 },
+              "dropped": { "type": "integer", "minimum": 0 },
+              "diverged_at": { "type": ["integer", "null"], "minimum": 0 },
+              "prompt_tokens": { "type": ["integer", "null"], "minimum": 0 },
               "ok": { "type": "boolean" }
             }
           }
@@ -217,8 +225,17 @@
     "determinism": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["token_hashes", "unique", "stable", "ok"],
+      "required": ["groups", "token_hashes", "unique", "mismatched", "stable", "ok"],
       "properties": {
+        "groups": {
+          "type": "object",
+          "description": "Token hashes of one request repeated; each group must hold one distinct hash.",
+          "additionalProperties": {
+            "type": "array", "minItems": 1,
+            "items": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "mismatched": { "type": "array", "items": { "type": "string" } },
         "token_hashes": {
           "type": "array",
           "items": { "type": "integer", "minimum": 0 }

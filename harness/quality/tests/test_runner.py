@@ -9,6 +9,7 @@ Run: python3 -m unittest discover -s harness/quality/tests -p 'test_*.py' -v
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +24,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "runner.py"
 EXPECTED_KLD = (0.005299302557107904, 0.0019609550614103684)
+
+_spec = importlib.util.spec_from_file_location("quality_runner", RUNNER)
+runner = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(runner)
 
 
 def _answer(prompt: str) -> str:
@@ -44,11 +49,22 @@ def _answer(prompt: str) -> str:
     if match:
         found = re.search(rf"observatory was completed in (\d{{4}})\.", prompt)
         return found.group(1) if found else "UNKNOWN"
-    return "#### 42"
+    # A model that does not stop after its answer starts the next example.
+    return "#### 42\n\nQuestion: made up\nAnswer: #### 7"
+
+
+def _truncate(text: str, stop) -> str:
+    for marker in stop or []:
+        cut = text.find(marker)
+        if cut >= 0:
+            text = text[:cut]
+    return text
 
 
 class FakeModel(BaseHTTPRequestHandler):
     role = "candidate"
+    prompt_tokens = 4096
+    payloads: list = []
 
     def log_message(self, *args):
         pass
@@ -63,6 +79,7 @@ class FakeModel(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
+        type(self).payloads.append(payload)
         if payload.get("stream"):
             self._stream(payload)
             return
@@ -70,7 +87,8 @@ class FakeModel(BaseHTTPRequestHandler):
             self._logprobs(payload)
             return
         self._json({
-            "choices": [{"index": 0, "text": _answer(payload.get("prompt", ""))}],
+            "choices": [{"index": 0, "text": _truncate(
+                _answer(payload.get("prompt", "")), payload.get("stop"))}],
             "usage": {"prompt_tokens": 32, "completion_tokens": 3},
         })
 
@@ -84,11 +102,20 @@ class FakeModel(BaseHTTPRequestHandler):
 
     def _logprobs(self, payload):
         positions = int(payload.get("max_tokens", 1))
+        tokens = ["A"] * positions
         if self.role == "reference":
             maps = [
                 {"A": -0.1, "B": -2.0, "C": -3.0},
                 {"A": -0.3, "B": -1.4, "C": -3.0},
             ]
+        elif self.role == "odd":
+            # Position 0 shares no top-k token with the reference; position 1
+            # picks another token, so the greedy streams diverge there.
+            maps = [
+                {"X": -0.1, "Y": -2.0},
+                {"A": -0.25, "B": -1.5, "C": -3.0},
+            ]
+            tokens[1:2] = ["B"]
         else:
             maps = [
                 {"A": -0.2, "B": -1.8, "C": -3.0},
@@ -99,13 +126,14 @@ class FakeModel(BaseHTTPRequestHandler):
                 "index": 0,
                 "text": "AA",
                 "logprobs": {
-                    "tokens": ["A"] * positions,
+                    "tokens": tokens,
                     "token_logprobs": [-0.1] * positions,
                     "top_logprobs": [maps[i % 2] for i in range(positions)],
                     "text_offset": [0] * positions,
                 },
             }],
-            "usage": {"prompt_tokens": 4096, "completion_tokens": positions},
+            "usage": {"prompt_tokens": self.prompt_tokens,
+                      "completion_tokens": positions},
         }
         self._json(body)
 
@@ -125,41 +153,73 @@ class FakeModel(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-def _serve(role: str) -> ThreadingHTTPServer:
-    handler = type(f"Fake{role}", (FakeModel,), {"role": role})
+def _serve(role: str, prompt_tokens: int = 4096) -> ThreadingHTTPServer:
+    handler = type(f"Fake{role}", (FakeModel,),
+                   {"role": role, "prompt_tokens": prompt_tokens, "payloads": []})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
 
 
+def _env():
+    env = os.environ.copy()
+    env.pop("TACHYON_RUN_QWEN4", None)
+    return env
+
+
 class RunnerProtocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
         cls.reference = _serve("reference")
         cls.candidate = _serve("candidate")
+        cls.odd = _serve("odd")
+        cls.short = _serve("candidate", prompt_tokens=4000)
+        cls.ref_file = Path(cls.tmp.name) / "ref.json"
+        done = subprocess.run(
+            [sys.executable, str(RUNNER), "--record-reference", str(cls.ref_file),
+             "--reference-url", f"http://127.0.0.1:{cls.reference.server_port}",
+             "--contexts", "4096", "--kld-samples", "2", "--seed", "1234"],
+            capture_output=True, text=True, env=_env(), timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
 
     @classmethod
     def tearDownClass(cls):
-        cls.reference.shutdown()
-        cls.candidate.shutdown()
+        for server in (cls.reference, cls.candidate, cls.odd, cls.short):
+            server.shutdown()
+        cls.tmp.cleanup()
 
-    def _start(self, *extra):
-        env = os.environ.copy()
-        env.pop("TACHYON_RUN_QWEN4", None)
+    def _start(self, *extra, server=None):
+        server = server or self.candidate
         return subprocess.Popen(
             [sys.executable, str(RUNNER),
-             "--base-url", f"http://127.0.0.1:{self.candidate.server_port}",
-             "--reference-url", f"http://127.0.0.1:{self.reference.server_port}",
+             "--base-url", f"http://127.0.0.1:{server.server_port}",
+             "--reference-file", str(self.ref_file),
              "--backend", "fixture", *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, env=env,
+            stderr=subprocess.PIPE, text=True, env=_env(),
         )
 
     def _call(self, proc, message):
         proc.stdin.write(json.dumps(message) + "\n")
         proc.stdin.flush()
         return json.loads(proc.stdout.readline())
+
+    def _finish(self, proc):
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def test_reference_file_holds_what_kld_needs(self):
+        record = json.loads(self.ref_file.read_text())
+        self.assertEqual(record["schema"], "tachyon-kld-reference/1")
+        entry = record["contexts"]["4096"]
+        self.assertEqual(entry["prompt_tokens"], 4096)
+        self.assertEqual(len(entry["positions"]), 2)
+        self.assertEqual(len(entry["prompt_sha256"]), 64)
 
     def test_kld_ruler_task_and_hello(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,6 +242,8 @@ class RunnerProtocol(unittest.TestCase):
                                         "seed": 1234, "stream": "kld:4096"})
                 self.assertEqual(kld["type"], "kld")
                 self.assertEqual(len(kld["samples"]), 2)
+                self.assertEqual((kld["dropped"], kld["diverged_at"]), (0, None))
+                self.assertEqual(kld["prompt_tokens"], 4096)
                 for got, want in zip(kld["samples"], EXPECTED_KLD):
                     self.assertAlmostEqual(got, want, places=9)
 
@@ -198,25 +260,98 @@ class RunnerProtocol(unittest.TestCase):
                                          "seed": 1234})
                 self.assertEqual(task["type"], "task")
                 self.assertEqual(task["n"], 1)
+                # The fake model goes on with an invented "#### 7" after its
+                # answer; the stop sequence must cut it off before scoring.
                 self.assertEqual(task["correct"], 1)
                 self.assertEqual(task["score"], 1.0)
+                sent = [p for p in self.candidate.RequestHandlerClass.payloads
+                        if "Answer:" in p.get("prompt", "") and "stop" in p]
+                self.assertTrue(sent)
+                self.assertEqual(sent[-1]["stop"], runner.FEWSHOT_STOP)
 
                 bye = self._call(proc, {"type": "shutdown", "id": 5})
                 self.assertEqual(bye["type"], "bye")
             finally:
-                proc.stdin.close()
-                proc.wait(timeout=30)
-                proc.stdout.close()
-                proc.stderr.close()
+                self._finish(proc)
+
+    def test_kld_scores_divergence_and_counts_dropped(self):
+        proc = self._start(server=self.odd)
+        try:
+            reply = self._call(proc, {"type": "kld", "id": 1,
+                                      "context_tokens": 4096, "samples": 2,
+                                      "seed": 1234})
+            self.assertEqual(reply["type"], "kld", reply)
+            # Position 0 has no shared top-k support and is counted, not
+            # hidden; position 1 is where the greedy tokens differ and is
+            # still scored (same prefix), then the sample list ends.
+            self.assertEqual(reply["dropped"], 1)
+            self.assertEqual(reply["diverged_at"], 1)
+            self.assertEqual(len(reply["samples"]), 1)
+            self.assertAlmostEqual(reply["samples"][0], EXPECTED_KLD[1], places=9)
+            self.assertEqual(reply["requested"], 2)
+        finally:
+            self._finish(proc)
+
+    def test_kld_refuses_a_different_prompt_token_count(self):
+        proc = self._start(server=self.short)
+        try:
+            reply = self._call(proc, {"type": "kld", "id": 1,
+                                      "context_tokens": 4096, "samples": 2,
+                                      "seed": 1234})
+            self.assertEqual(reply["type"], "error")
+            self.assertIn("prompt", reply["message"])
+        finally:
+            self._finish(proc)
+
+    def test_kld_refuses_a_reference_for_another_seed(self):
+        proc = self._start()
+        try:
+            reply = self._call(proc, {"type": "kld", "id": 1,
+                                      "context_tokens": 4096, "samples": 2,
+                                      "seed": 99})
+            self.assertEqual(reply["type"], "error")
+            self.assertIn("seed", reply["message"])
+        finally:
+            self._finish(proc)
+
+    def test_determinism_repeats_one_request(self):
+        proc = self._start()
+        try:
+            a = self._call(proc, {"type": "determinism", "id": 1,
+                                  "context_tokens": 512, "repeats": 3,
+                                  "seed": 1234})
+            b = self._call(proc, {"type": "determinism", "id": 2,
+                                  "context_tokens": 1024, "repeats": 2,
+                                  "seed": 1234})
+            self.assertEqual(len(a["token_hashes"]), 3)
+            self.assertEqual(len(set(a["token_hashes"])), 1)
+            self.assertEqual(len(set(b["token_hashes"])), 1)
+            one = self._call(proc, {"type": "determinism", "id": 3,
+                                    "context_tokens": 512, "repeats": 1})
+            self.assertEqual(one["type"], "error")
+        finally:
+            self._finish(proc)
+
+    def test_hello_refuses_a_kv_quant_the_server_does_not_run(self):
+        proc = self._start()
+        try:
+            bad = self._call(proc, {"type": "hello", "id": 1,
+                                    "config": {"kv_quant": "q4"}})
+            self.assertEqual(bad["type"], "error")
+            self.assertIn("kv_quant", bad["message"])
+            good = self._call(proc, {"type": "hello", "id": 2,
+                                     "config": {"kv_quant": "q8"}})
+            self.assertEqual(good["type"], "ready")
+            self.assertEqual(good["kv_quant"], "q8")
+        finally:
+            self._finish(proc)
 
     def test_kld_needs_reference(self):
-        env = os.environ.copy()
-        env.pop("TACHYON_RUN_QWEN4", None)
         proc = subprocess.Popen(
             [sys.executable, str(RUNNER),
              "--base-url", f"http://127.0.0.1:{self.candidate.server_port}"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, env=env,
+            stderr=subprocess.DEVNULL, text=True, env=_env(),
         )
         try:
             self._call(proc, {"type": "hello", "id": 1,
@@ -225,7 +360,7 @@ class RunnerProtocol(unittest.TestCase):
                                       "context_tokens": 1024, "samples": 2,
                                       "seed": 1})
             self.assertEqual(reply["type"], "error")
-            self.assertIn("reference-url", reply["message"])
+            self.assertIn("reference-file", reply["message"])
         finally:
             proc.stdin.close()
             proc.wait(timeout=30)
@@ -263,6 +398,28 @@ class RunnerProtocol(unittest.TestCase):
             proc.stdout.close()
             proc.stderr.close()
 
+
+
+
+class Scoring(unittest.TestCase):
+    def test_gsm8k_takes_the_first_answer(self):
+        text = "so it is #### 42\n\nQuestion: next\nAnswer: #### 7"
+        self.assertEqual(runner.extract_number(text), "42")
+        self.assertEqual(runner.extract_number("#### 1,234"), "1234")
+        self.assertEqual(runner.extract_number("no marker 5 then 6"), "5")
+
+    def test_ruler_siblings_get_different_prompts(self):
+        for family in (("niah_single_1", "niah_single_2", "niah_single_3"),
+                       ("niah_multikey_1", "niah_multikey_2", "niah_multikey_3"),
+                       ("qa_1", "qa_2")):
+            prompts = {runner.build_ruler(task, 2048, 1234, 0, None)[0]
+                       for task in family}
+            self.assertEqual(len(prompts), len(family), family)
+
+    def test_ruler_prompt_is_stable_across_calls(self):
+        a = runner.build_ruler("vt", 2048, 7, 3, None)
+        b = runner.build_ruler("vt", 2048, 7, 3, None)
+        self.assertEqual(a, b)
 
 if __name__ == "__main__":
     unittest.main()

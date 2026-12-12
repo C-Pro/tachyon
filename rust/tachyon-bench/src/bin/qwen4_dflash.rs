@@ -1314,7 +1314,7 @@ fn spec_part(
 
 fn usage() {
     println!(
-        "usage: qwen4_dflash [--cost] [--spec] [--diverge] [--tokens N] [--prompts N] [--arm NAME:KEY=VAL,...]...\n\
+        "usage: qwen4_dflash [--cost] [--spec] [--diverge] [--tokens N] [--prompts N] [--arm NAME:KEY=VAL,...]... [--force]\n\
          see the header of rust/tachyon-bench/src/bin/qwen4_dflash.rs for the environment"
     );
 }
@@ -1402,6 +1402,8 @@ fn main() {
                 arms.push(parse_arm(&text));
             }
             "--no-base" => arms.retain(|a| a.name != "base" || !a.env.is_empty()),
+            // Read by `tachyon_bench::guard` from the command line; nothing to do here.
+            "--force" => {}
             "--help" | "-h" => return usage(),
             other => {
                 usage();
