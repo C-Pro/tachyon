@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import bump
 import summarize
@@ -229,9 +230,14 @@ class GitTest(unittest.TestCase):
         self.base = subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"],
                                    capture_output=True, text=True).stdout.strip()
 
-    def run_cli(self, *argv):
+    def run_cli(self, *argv, actions=False):
+        # Under GitHub Actions bump.py prints `::error::` annotations instead
+        # of `FAIL` lines; pin the mode so the test reads the same anywhere.
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+        if actions:
+            env["GITHUB_ACTIONS"] = "true"
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
             code = bump.main(["check", "--repo", self.repo, "--base", self.base, *argv])
         return code, out.getvalue()
 
@@ -240,6 +246,9 @@ class GitTest(unittest.TestCase):
         code, out = self.run_cli()
         self.assertEqual(code, 1, out)
         self.assertIn("FAIL", out)
+        code, out = self.run_cli(actions=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error::", out)
         d = bump.report_dir("1.0.0", "1.1.0")
         self.write({f"{d}/attest.json": json.dumps(good_attest()), f"{d}/report.md": "1.0.0 1.1.0\n"})
         code, out = self.run_cli()
