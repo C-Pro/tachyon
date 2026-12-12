@@ -97,7 +97,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus); out
 .send .i-stop, .composer.busy .send .i-send { display: none; }
 .composer.busy .send .i-stop { display: block; }
 
-.tabs { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--border); background: var(--surface); padding-bottom: env(safe-area-inset-bottom); }
+.tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: 1px solid var(--border); background: var(--surface); padding-bottom: env(safe-area-inset-bottom); }
 .tab { display: grid; justify-items: center; gap: 2px; padding: 8px 0 6px; border: 0; background: none; color: var(--ink-faint); font: var(--text-label); min-height: 52px; }
 .tab svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .tab.on { color: var(--accent-text); }
@@ -121,5 +121,20 @@ dialog { width: min(92vw, 420px); border: 1px solid var(--border); border-radius
 dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 
 .toast { position: fixed; left: var(--space-4); right: var(--space-4); bottom: calc(72px + env(safe-area-inset-bottom)); padding: 12px 16px; border-radius: var(--radius-md); background: var(--surface-raised); border: 1px solid var(--border); box-shadow: var(--shadow-pop); text-align: center; z-index: 10; }
+
+.model { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
+.model.on { border-color: var(--accent); }
+.model .row { flex-wrap: wrap; gap: var(--space-2); }
+.model small { color: var(--ink-faint); font: var(--text-small); overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag { font: var(--text-label); white-space: nowrap; padding: 2px 8px; border-radius: var(--radius-pill); border: 1px solid var(--border); color: var(--ink-muted); }
+.tag.ok { color: var(--signal-ok); border-color: currentColor; }
+.tag.warn { color: var(--signal-warn); border-color: currentColor; }
+.tag.err { color: var(--signal-err); border-color: currentColor; }
+.tag.accent { color: var(--accent-text); border-color: currentColor; }
+.btn.small { min-height: 36px; padding: 7px 12px; font-size: 14px; }
+.files .row { flex-wrap: wrap; gap: 6px; }
+.files { display: grid; gap: var(--space-2); padding: var(--space-2) 0 0 var(--space-3); border-left: 2px solid var(--border); }
+#hub-form input { flex: 1; min-width: 0; }
 
 .offscreen { position: fixed; left: -9999px; top: 0; }

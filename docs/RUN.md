@@ -151,8 +151,9 @@ Engine).
 The same app shares a running server on the local network behind a token; an
 Android app (built from the same crate) and any phone browser, iPhone Safari
 included, use it as a chat client. Built with the `ondevice` feature, the
-Android app also runs a small model on the phone itself through llama.cpp
-(`rust/tachyon-ggml/README.md`). Build and usage:
+Android app also runs small models on the phone itself through llama.cpp
+(`rust/tachyon-ggml/README.md`): a short list of GGUF models, or any GGUF
+file of a public Hugging Face repo. Build and usage:
 `rust/tachyon-desktop/README.md`; the share listener: `docs/API.md`.
 
 Prebuilt engine and app, and the install script's options

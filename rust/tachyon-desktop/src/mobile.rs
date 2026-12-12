@@ -336,7 +336,7 @@ pub fn run() {
             app.manage(crate::local::Local::new(
                 models,
                 app.path().download_dir().ok(),
-                config.join("local.json"),
+                &config,
             ));
             Ok(())
         })
@@ -353,6 +353,10 @@ pub fn run() {
             crate::local::phone_local_download,
             crate::local::phone_local_cancel,
             crate::local::phone_local_delete,
+            crate::local::phone_local_use,
+            crate::local::phone_local_add,
+            crate::local::phone_hub_search,
+            crate::local::phone_hub_files,
             crate::local::phone_local_chat
         ])
         .run(tauri::generate_context!())

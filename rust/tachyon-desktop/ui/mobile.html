@@ -60,15 +60,12 @@
       <div class="card stack" id="local-card" hidden>
         <h2>Run on this phone</h2>
         <p class="muted" id="local-hint"></p>
-        <label id="local-backend-row" hidden><span class="label">Compute</span>
-          <select id="local-backend"></select>
-        </label>
         <div class="progress" id="local-progress" hidden><span id="local-bar"></span></div>
         <div class="error" id="local-error" role="alert" hidden></div>
         <div class="row">
           <span class="faint small" id="local-note"></span>
           <span class="spacer"></span>
-          <button type="button" class="btn danger" id="local-delete" hidden>Delete</button>
+          <button type="button" class="btn" id="local-models">Models</button>
           <button type="button" class="btn primary" id="local-go">Download</button>
         </div>
       </div>
@@ -83,6 +80,32 @@
           <svg class="i-stop" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
         </button>
       </form>
+    </section>
+
+    <section id="view-models" class="view" hidden>
+      <div class="card stack">
+        <div class="row"><h2>This phone</h2><span class="spacer"></span><button type="button" class="link" id="models-back" hidden>Back</button></div>
+        <div class="kv"><span>Memory</span><b id="ph-memory" class="mono">-</b></div>
+        <div class="kv"><span>Free storage</span><b id="ph-storage" class="mono">-</b></div>
+        <label id="local-backend-row" hidden><span class="label">Compute</span>
+          <select id="local-backend"></select>
+        </label>
+      </div>
+      <div class="card stack">
+        <h2>Models</h2>
+        <p class="muted small" id="models-hint"></p>
+        <div class="error" id="models-error" role="alert" hidden></div>
+        <div id="models-list" class="list"></div>
+      </div>
+      <div class="card stack">
+        <h2>Find on Hugging Face</h2>
+        <p class="muted small">Any public repo with GGUF files. Q4_0 files run fastest here: the phone's CPU, GPU and NPU kernels are made for them; other formats run, mostly on the CPU.</p>
+        <form id="hub-form" class="row" autocomplete="off">
+          <input id="hub-q" type="search" inputmode="search" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="qwen3.5, gemma, owner/repo" enterkeyhint="search">
+          <button type="submit" class="btn">Search</button>
+        </form>
+        <div id="hub-results" class="list"></div>
+      </div>
     </section>
 
     <section id="view-status" class="view" hidden>
@@ -112,6 +135,7 @@
 
   <nav class="tabs" id="tabs" hidden>
     <button data-view="chat" class="tab"><svg viewBox="0 0 20 20"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3A1.5 1.5 0 0 1 4 11.5z"/></svg>Chat</button>
+    <button data-view="models" class="tab" hidden><svg viewBox="0 0 20 20"><path d="M10 3 16.5 6.5v7L10 17l-6.5-3.5v-7z"/><path d="M3.5 6.5 10 10l6.5-3.5M10 10v7"/></svg>Models</button>
     <button data-view="status" class="tab"><svg viewBox="0 0 20 20"><path d="M3 11h3l2-5 3 9 2-4h4"/></svg>Status</button>
   </nav>
 
@@ -127,6 +151,14 @@
           <option value="high">High</option>
         </select>
       </label>
+      <div class="grid">
+        <label><span class="label">Temperature</span>
+          <input id="temperature" type="number" inputmode="decimal" min="0" max="2" step="0.1" placeholder="Default">
+        </label>
+        <label><span class="label">Max tokens</span>
+          <input id="max-tokens" type="number" inputmode="numeric" min="1" step="1" placeholder="Default">
+        </label>
+      </div>
       <label class="check"><input type="checkbox" id="keep"> Keep this chat on the phone</label>
       <button class="btn" id="clear" value="clear">New chat</button>
       <h2 id="menu-server-title">Server</h2>

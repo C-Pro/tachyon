@@ -1,16 +1,19 @@
-//! The phone's own model: downloads it into the app's storage and runs it
-//! with llama.cpp on the phone's GPU (OpenCL) or CPU, without a computer.
-//! The runtime is in builds with the `ondevice` feature; without it the
-//! commands answer that this build has none.
+//! The phone's own models: a short list of GGUF files that run well on a
+//! phone, plus any GGUF file of a public Hugging Face repo. They download
+//! into the app's storage, pinned to a commit and checked against their
+//! SHA-256, and run with llama.cpp on the phone's NPU, GPU or CPU, without a
+//! computer. The runtime is in builds with the `ondevice` feature; without it
+//! the commands answer that this build has none.
 
 #![cfg_attr(desktop, allow(dead_code))]
 
 use crate::chat::Event;
 use crate::config;
+use crate::gguf_hub;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,31 +23,172 @@ use tokio::io::AsyncWriteExt;
 
 type Res<T> = Result<T, String>;
 
-pub struct Spec {
-    pub name: &'static str,
-    pub file: &'static str,
-    pub url: &'static str,
+/// A GGUF file the phone can download and run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Model {
+    /// `repo/path`.
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    /// The commit the file is pinned to.
+    pub revision: String,
+    /// The file's path in the repo.
+    pub path: String,
+    /// The file's name in the app's storage.
+    pub file: String,
     pub bytes: u64,
-    pub sha256: &'static str,
+    pub sha256: String,
+    #[serde(default)]
+    pub quant: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub params: u64,
+    #[serde(default)]
+    pub architecture: String,
 }
 
-pub const MODEL: Spec = Spec {
-    name: "Qwen3.5 2B",
-    file: "Qwen3.5-2B-Q4_0.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_0.gguf",
-    bytes: 1_214_873_856,
-    sha256: "cd70221bebaee0503e0f6717e174250cd7825aa88438b3aabec9ad55731d9bb1",
-};
+struct Known {
+    name: &'static str,
+    repo: &'static str,
+    revision: &'static str,
+    path: &'static str,
+    bytes: u64,
+    sha256: &'static str,
+    license: &'static str,
+    params: u64,
+    architecture: &'static str,
+}
+
+/// Models known to run on phones, all Q4_0: the format the CPU (KleidiAI),
+/// GPU (Adreno OpenCL) and NPU (Hexagon) kernels of the runtime are made
+/// for. Sizes, hashes and commits are Hugging Face's.
+const KNOWN: &[Known] = &[
+    Known {
+        name: "Qwen3.5 2B",
+        repo: "unsloth/Qwen3.5-2B-GGUF",
+        revision: "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+        path: "Qwen3.5-2B-Q4_0.gguf",
+        bytes: 1_214_873_856,
+        sha256: "cd70221bebaee0503e0f6717e174250cd7825aa88438b3aabec9ad55731d9bb1",
+        license: "apache-2.0",
+        params: 1_881_825_088,
+        architecture: "qwen35",
+    },
+    Known {
+        name: "Qwen3.5 0.8B",
+        repo: "unsloth/Qwen3.5-0.8B-GGUF",
+        revision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+        path: "Qwen3.5-0.8B-Q4_0.gguf",
+        bytes: 507_154_688,
+        sha256: "444406ddd926550c724ec18d5120a9d40ded44908a063b0e66e9a7e5464c652c",
+        license: "apache-2.0",
+        params: 752_393_024,
+        architecture: "qwen35",
+    },
+    Known {
+        name: "Qwen3.5 4B",
+        repo: "unsloth/Qwen3.5-4B-GGUF",
+        revision: "e87f176479d0855a907a41277aca2f8ee7a09523",
+        path: "Qwen3.5-4B-Q4_0.gguf",
+        bytes: 2_583_221_408,
+        sha256: "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb",
+        license: "apache-2.0",
+        params: 4_205_751_296,
+        architecture: "qwen35",
+    },
+    Known {
+        name: "Gemma 3 1B",
+        repo: "unsloth/gemma-3-1b-it-GGUF",
+        revision: "f0b45be0aac41bd6a100a4b5734cad5f67255bfb",
+        path: "gemma-3-1b-it-Q4_0.gguf",
+        bytes: 721_918_496,
+        sha256: "27ee88e03be02e9ba73def9a819d570d8ad73716e50769e87f374ae394b0276e",
+        license: "gemma",
+        params: 999_885_952,
+        architecture: "gemma3",
+    },
+    Known {
+        name: "LFM2 1.2B",
+        repo: "LiquidAI/LFM2-1.2B-GGUF",
+        revision: "5399e76c648f4eb8c053feb1ab747277dea5bf8b",
+        path: "LFM2-1.2B-Q4_0.gguf",
+        bytes: 695_749_568,
+        sha256: "2cd9650c6ca71dca428cccb552b65ebc027f6c86c48e530a9d414fd67b33530b",
+        license: "lfm1.0",
+        params: 1_170_340_608,
+        architecture: "lfm2",
+    },
+    Known {
+        name: "Llama 3.2 3B",
+        repo: "unsloth/Llama-3.2-3B-Instruct-GGUF",
+        revision: "e7d0997e49c9cb00d88b4c1a6a16aa894b0bbc31",
+        path: "Llama-3.2-3B-Instruct-Q4_0.gguf",
+        bytes: 1_921_909_184,
+        sha256: "18eafaccbd0a63d9f2f5bd9d76e718ff57d8fc6e147d1f753f3975ac4a8938f0",
+        license: "llama3.2",
+        params: 3_212_749_888,
+        architecture: "llama",
+    },
+];
+
+/// The model a phone uses until another is chosen.
+pub const DEFAULT: &str = "unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_0.gguf";
+
+fn known() -> Vec<Model> {
+    KNOWN
+        .iter()
+        .map(|k| Model {
+            id: format!("{}/{}", k.repo, k.path),
+            name: k.name.into(),
+            repo: k.repo.into(),
+            revision: k.revision.into(),
+            path: k.path.into(),
+            file: gguf_hub::base_name(k.path).into(),
+            bytes: k.bytes,
+            sha256: k.sha256.into(),
+            quant: gguf_hub::quant_of(k.path),
+            license: k.license.into(),
+            params: k.params,
+            architecture: k.architecture.into(),
+        })
+        .collect()
+}
+
+/// A readable name from a file name: `Qwen3.5-9B-Q4_K_M.gguf` is
+/// `Qwen3.5-9B`.
+fn name_of(path: &str, quant: &str) -> String {
+    let base = gguf_hub::base_name(path);
+    let stem = base.strip_suffix(".gguf").unwrap_or(base);
+    let lower = stem.to_ascii_lowercase();
+    let q = quant.to_ascii_lowercase();
+    let cut = (!q.is_empty())
+        .then(|| lower.rfind(&q))
+        .flatten()
+        .unwrap_or(stem.len());
+    let name = stem[..cut].trim_end_matches(['-', '_', '.']);
+    let name = name
+        .strip_suffix("-UD")
+        .or_else(|| name.strip_suffix("-ud"))
+        .unwrap_or(name);
+    if name.is_empty() { stem } else { name }.to_string()
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Prefs {
     /// `auto`, or a ggml device name such as `GPUOpenCL`, `HTP0` or `CPU`.
     backend: String,
+    /// The id of the model chats run on; empty is [`DEFAULT`].
+    #[serde(default)]
+    model: String,
 }
 
 /// Prompts that add at least this many tokens go to the GPU in `auto`.
 #[cfg(feature = "ondevice")]
 const PREFILL_MIN_TOKENS: usize = 96;
+
+/// Space a download leaves free on the phone.
+const FREE_SPACE_MARGIN: u64 = 256 << 20;
 
 #[derive(Clone, Serialize)]
 pub struct Run {
@@ -68,14 +212,38 @@ pub struct DeviceView {
 }
 
 #[derive(Serialize)]
-pub struct View {
-    built: bool,
-    problem: Option<String>,
-    model: &'static str,
+pub struct ModelView {
+    id: String,
+    name: String,
+    repo: String,
+    quant: String,
+    license: String,
+    params: u64,
+    architecture: String,
     bytes: u64,
     have: u64,
     ready: bool,
-    downloading: bool,
+    builtin: bool,
+    /// `fits`, `tight`, `too_big`, or empty when the phone's memory is
+    /// unknown.
+    fit: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct View {
+    built: bool,
+    problem: Option<String>,
+    /// The id, name and state of the model chats run on.
+    active: String,
+    model: String,
+    bytes: u64,
+    have: u64,
+    ready: bool,
+    /// The model that is downloading, if one is.
+    download: Option<String>,
+    models: Vec<ModelView>,
+    memory: Option<u64>,
+    storage_free: Option<u64>,
     backend: String,
     devices: Vec<DeviceView>,
     loaded: Option<String>,
@@ -89,6 +257,7 @@ pub struct View {
 
 #[derive(Clone, Serialize)]
 pub struct Progress {
+    id: String,
     have: u64,
     total: u64,
 }
@@ -96,6 +265,8 @@ pub struct Progress {
 #[cfg(feature = "ondevice")]
 struct Loaded {
     engine: tachyon_ggml::Engine,
+    /// The id of the model it holds.
+    model: String,
     backend: String,
     load_ms: u64,
     prefill_ms: Option<u64>,
@@ -112,13 +283,16 @@ impl std::ops::Deref for Local {
 }
 
 pub struct Inner {
-    /// Where the downloaded model lives (app storage).
+    /// Where downloaded models live (app storage).
     store: PathBuf,
     /// Where a model pushed over adb is picked up (the app's external files).
     pushed: Option<PathBuf>,
     prefs_path: PathBuf,
     prefs: Mutex<Prefs>,
-    download: Mutex<Option<Arc<AtomicBool>>>,
+    /// Models added from Hugging Face, besides [`KNOWN`].
+    added_path: PathBuf,
+    added: Mutex<Vec<Model>>,
+    download: Mutex<Option<(String, Arc<AtomicBool>)>>,
     running: Mutex<Option<(u64, Arc<AtomicI32>)>>,
     last: Mutex<Option<Run>>,
     /// Changes whenever the loaded engine is dropped, so a GPU copy that
@@ -126,26 +300,37 @@ pub struct Inner {
     #[cfg_attr(not(feature = "ondevice"), allow(dead_code))]
     epoch: AtomicU64,
     prefill_problem: Mutex<Option<String>>,
+    http: reqwest::Client,
     #[cfg(feature = "ondevice")]
     engine: Mutex<Option<Loaded>>,
 }
 
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 impl Local {
-    pub fn new(store: PathBuf, pushed: Option<PathBuf>, prefs_path: PathBuf) -> Self {
-        let prefs = std::fs::read(&prefs_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+    /// `config` holds the settings (`local.json`) and the added models
+    /// (`models.json`).
+    pub fn new(store: PathBuf, pushed: Option<PathBuf>, config: &Path) -> Self {
+        let prefs_path = config.join("local.json");
+        let added_path = config.join("models.json");
         Self(Arc::new(Inner {
             store,
             pushed,
+            prefs: Mutex::new(read_json(&prefs_path)),
             prefs_path,
-            prefs: Mutex::new(prefs),
+            added: Mutex::new(read_json(&added_path)),
+            added_path,
             download: Mutex::new(None),
             running: Mutex::new(None),
             last: Mutex::new(None),
             epoch: AtomicU64::new(0),
             prefill_problem: Mutex::new(None),
+            http: gguf_hub::client(),
             #[cfg(feature = "ondevice")]
             engine: Mutex::new(None),
         }))
@@ -160,51 +345,98 @@ impl Inner {
         *self.engine.lock().unwrap() = None;
     }
 
-    fn target(&self) -> PathBuf {
-        self.store.join(MODEL.file)
+    fn models(&self) -> Vec<Model> {
+        let mut all = known();
+        all.extend(self.added.lock().unwrap().iter().cloned());
+        all
     }
 
-    fn partial(&self) -> PathBuf {
-        self.store.join(format!("{}.part", MODEL.file))
+    fn find(&self, id: &str) -> Res<Model> {
+        self.models()
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| "That model is not in the list.".to_string())
     }
 
-    fn importing(&self) -> PathBuf {
-        self.store.join(format!("{}.import", MODEL.file))
+    /// The model chats run on: the chosen one while it is in the list.
+    fn active(&self) -> Model {
+        let id = self.prefs.lock().unwrap().model.clone();
+        let all = self.models();
+        all.iter()
+            .find(|m| m.id == id)
+            .or_else(|| all.iter().find(|m| m.id == DEFAULT))
+            .cloned()
+            .expect("the default model is known")
+    }
+
+    fn save_prefs(&self, prefs: Prefs) -> Res<()> {
+        config::write_private(&self.prefs_path, &serde_json::to_vec(&prefs).unwrap())
+            .map_err(|e| format!("cannot save the setting: {e}"))?;
+        *self.prefs.lock().unwrap() = prefs;
+        Ok(())
+    }
+
+    fn save_added(&self, added: Vec<Model>) -> Res<()> {
+        config::write_private(&self.added_path, &serde_json::to_vec(&added).unwrap())
+            .map_err(|e| format!("cannot save the model list: {e}"))?;
+        *self.added.lock().unwrap() = added;
+        Ok(())
+    }
+
+    fn target(&self, m: &Model) -> PathBuf {
+        self.store.join(&m.file)
+    }
+
+    fn partial(&self, m: &Model) -> PathBuf {
+        self.store.join(format!("{}.part", m.file))
+    }
+
+    fn importing(&self, m: &Model) -> PathBuf {
+        self.store.join(format!("{}.import", m.file))
+    }
+
+    /// A file pushed over adb keeps its name on Hugging Face.
+    fn pushed_file(&self, m: &Model) -> Option<PathBuf> {
+        self.pushed
+            .as_ref()
+            .map(|p| p.join(gguf_hub::base_name(&m.path)))
     }
 
     /// The complete model file, downloaded or pushed. A pushed file is only
     /// a candidate: [`Inner::adopt`] checks it before anything reads it.
-    fn model(&self) -> Option<PathBuf> {
-        let mut places = vec![self.target()];
-        if let Some(p) = &self.pushed {
-            places.push(p.join(MODEL.file));
+    fn present(&self, m: &Model) -> Option<PathBuf> {
+        std::iter::once(self.target(m))
+            .chain(self.pushed_file(m))
+            .find(|p| std::fs::metadata(p).is_ok_and(|f| f.len() == m.bytes))
+    }
+
+    fn have(&self, m: &Model) -> u64 {
+        if self.present(m).is_some() {
+            m.bytes
+        } else {
+            std::fs::metadata(self.partial(m)).map_or(0, |f| f.len())
         }
-        places
-            .into_iter()
-            .find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
     }
 
     /// The model file to load, always in the app's private storage: a file
     /// pushed into the external folder is copied in while its SHA-256 is
     /// checked, so nothing else can change it between the check and the load.
     #[cfg(feature = "ondevice")]
-    fn adopt(&self, send: &dyn Fn(Event)) -> Res<PathBuf> {
-        let target = self.target();
-        if std::fs::metadata(&target).is_ok_and(|m| m.len() == MODEL.bytes) {
+    fn adopt(&self, m: &Model, send: &dyn Fn(Event)) -> Res<PathBuf> {
+        let target = self.target(m);
+        if std::fs::metadata(&target).is_ok_and(|f| f.len() == m.bytes) {
             return Ok(target);
         }
         let src = self
-            .pushed
-            .as_ref()
-            .map(|p| p.join(MODEL.file))
-            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == MODEL.bytes))
+            .pushed_file(m)
+            .filter(|p| std::fs::metadata(p).is_ok_and(|f| f.len() == m.bytes))
             .ok_or("Download the model first.")?;
         send(Event::Status {
             text: "Checking the copied model file...".into(),
         });
         std::fs::create_dir_all(&self.store)
             .map_err(|e| format!("cannot create {}: {e}", self.store.display()))?;
-        import(&src, &self.importing(), &target, MODEL.sha256)?;
+        import(&src, &self.importing(m), &target, &m.sha256)?;
         Ok(target)
     }
 
@@ -277,19 +509,75 @@ fn devices() -> Vec<DeviceView> {
     Vec::new()
 }
 
+/// Free bytes on the file system that holds `path`.
+#[cfg(unix)]
+// The `statvfs` fields are u32 on some targets and u64 on others.
+#[allow(clippy::useless_conversion)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    Some(u64::from(s.f_bavail).saturating_mul(u64::from(s.f_frsize)))
+}
+
+#[cfg(not(unix))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether a model of `bytes` fits a phone with `memory` bytes of RAM. An
+/// estimate: the weights, the context's cache and the runtime's buffers
+/// (about 15% and 300 MB at the app's context of 8192 tokens), against the
+/// share of the RAM Android leaves an app in the foreground before it starts
+/// to close others.
+fn fit(bytes: u64, memory: Option<u64>) -> &'static str {
+    let Some(memory) = memory else { return "" };
+    let need = bytes as f64 * 1.15 + 300e6;
+    let memory = memory as f64;
+    if need <= memory * 0.40 {
+        "fits"
+    } else if need <= memory * 0.60 {
+        "tight"
+    } else {
+        "too_big"
+    }
+}
+
 #[tauri::command]
 pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
     let devices = tauri::async_runtime::spawn_blocking(devices)
         .await
         .map_err(|e| e.to_string())?;
-    let ready = local.model().is_some();
-    let have = if ready {
-        MODEL.bytes
-    } else {
-        std::fs::metadata(local.partial())
-            .map(|m| m.len())
-            .unwrap_or(0)
-    };
+    let memory = crate::work::phone_memory().map(|(_, total)| total);
+    let active = local.active();
+    let models: Vec<ModelView> = local
+        .models()
+        .into_iter()
+        .map(|m| {
+            let have = local.have(&m);
+            ModelView {
+                builtin: KNOWN.iter().any(|k| m.repo == k.repo && m.path == k.path),
+                ready: have == m.bytes,
+                fit: fit(m.bytes, memory),
+                have,
+                id: m.id,
+                name: m.name,
+                repo: m.repo,
+                quant: m.quant,
+                license: m.license,
+                params: m.params,
+                architecture: m.architecture,
+                bytes: m.bytes,
+            }
+        })
+        .collect();
     #[cfg(feature = "ondevice")]
     let (loaded, load_ms, prefill, prefill_ms) = match local.engine.try_lock() {
         Ok(g) => match g.as_ref() {
@@ -305,14 +593,24 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
     };
     #[cfg(not(feature = "ondevice"))]
     let (loaded, load_ms, prefill, prefill_ms) = (None, None, None, None);
+    let have = local.have(&active);
     Ok(View {
         built: cfg!(feature = "ondevice"),
         problem: problem(),
-        model: MODEL.name,
-        bytes: MODEL.bytes,
+        ready: have == active.bytes,
         have,
-        ready,
-        downloading: local.download.lock().unwrap().is_some(),
+        bytes: active.bytes,
+        model: active.name,
+        active: active.id,
+        download: local
+            .download
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(id, _)| id.clone()),
+        models,
+        memory,
+        storage_free: free_space(&local.store),
         backend: local.backend(),
         devices,
         loaded,
@@ -326,12 +624,31 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
 
 #[tauri::command]
 pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Res<()> {
-    let prefs = Prefs { backend };
-    config::write_private(&local.prefs_path, &serde_json::to_vec(&prefs).unwrap())
-        .map_err(|e| format!("cannot save the setting: {e}"))?;
-    *local.prefs.lock().unwrap() = prefs;
+    let prefs = Prefs {
+        backend,
+        ..local.prefs.lock().unwrap().clone()
+    };
+    local.save_prefs(prefs)?;
     #[cfg(feature = "ondevice")]
     local.unload();
+    Ok(())
+}
+
+/// Chats run on model `id` from the next message on.
+#[tauri::command]
+pub async fn phone_local_use(local: State<'_, Local>, id: String) -> Res<()> {
+    let m = local.find(&id)?;
+    if local.running.lock().unwrap().is_some() {
+        return Err("Stop the answer first.".into());
+    }
+    let prefs = Prefs {
+        model: m.id,
+        ..local.prefs.lock().unwrap().clone()
+    };
+    local.save_prefs(prefs)?;
+    #[cfg(feature = "ondevice")]
+    local.unload();
+    *local.last.lock().unwrap() = None;
     Ok(())
 }
 
@@ -339,12 +656,7 @@ pub async fn phone_local_backend(local: State<'_, Local>, backend: String) -> Re
 /// removes `src` if the hash is `sha256`; a file that does not match is
 /// removed.
 #[cfg(any(feature = "ondevice", test))]
-fn import(
-    src: &std::path::Path,
-    tmp: &std::path::Path,
-    dst: &std::path::Path,
-    sha256: &str,
-) -> Res<()> {
+fn import(src: &Path, tmp: &Path, dst: &Path, sha256: &str) -> Res<()> {
     use std::io::{Read, Write};
     let mut from = std::fs::File::open(src).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => format!(
@@ -406,24 +718,30 @@ async fn sha256_of(path: PathBuf) -> Res<String> {
     .map_err(|e| e.to_string())?
 }
 
-async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Res<()> {
+async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progress>) -> Res<()> {
     tokio::fs::create_dir_all(&local.store)
         .await
         .map_err(|e| format!("cannot create {}: {e}", local.store.display()))?;
-    let part = local.partial();
+    let part = local.partial(m);
     let mut have = tokio::fs::metadata(&part)
         .await
-        .map(|m| m.len())
+        .map(|f| f.len())
         .unwrap_or(0);
-    if have > MODEL.bytes {
+    if have > m.bytes {
         have = 0;
     }
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = http.get(MODEL.url);
+    let need = m.bytes - have + FREE_SPACE_MARGIN;
+    if let Some(free) = free_space(&local.store)
+        && free < need
+    {
+        return Err(format!(
+            "The phone has {:.1} GB free; the download needs {:.1} GB.",
+            free as f64 / 1e9,
+            need as f64 / 1e9
+        ));
+    }
+    let url = gguf_hub::file_url(&m.repo, &m.revision, &m.path);
+    let mut req = local.http.get(url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
@@ -451,6 +769,13 @@ async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Re
     if !resumed {
         have = 0;
     }
+    let tell = |have| {
+        let _ = on.send(Progress {
+            id: m.id.clone(),
+            have,
+            total: m.bytes,
+        });
+    };
     let mut stream = resp.bytes_stream();
     let mut told = Instant::now();
     while let Some(chunk) = stream.next().await {
@@ -459,84 +784,168 @@ async fn fetch(local: &Local, cancel: &AtomicBool, on: &Channel<Progress>) -> Re
             return Err("Download paused.".into());
         }
         let chunk = chunk.map_err(|e| format!("The download broke off: {}", e.without_url()))?;
+        if have + chunk.len() as u64 > m.bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err("Hugging Face sent more than the file's size; download it again.".into());
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("cannot write the model: {e}"))?;
         have += chunk.len() as u64;
         if told.elapsed() > Duration::from_millis(400) {
             told = Instant::now();
-            let _ = on.send(Progress {
-                have,
-                total: MODEL.bytes,
-            });
+            tell(have);
         }
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
-    if have != MODEL.bytes {
+    if have != m.bytes {
         return Err(format!(
             "The download ended at {have} of {} bytes; try again to resume.",
-            MODEL.bytes
+            m.bytes
         ));
     }
-    let _ = on.send(Progress {
-        have,
-        total: MODEL.bytes,
-    });
+    tell(have);
     let sum = sha256_of(part.clone()).await?;
-    if sum != MODEL.sha256 {
+    if sum != m.sha256 {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(
             "The downloaded file is damaged (checksum mismatch); download it again.".into(),
         );
     }
-    tokio::fs::rename(&part, local.target())
+    tokio::fs::rename(&part, local.target(m))
         .await
         .map_err(|e| format!("cannot finish the download: {e}"))
 }
 
+/// Downloads model `id`, resuming a partial file. One model downloads at a
+/// time.
 #[tauri::command]
-pub async fn phone_local_download(local: State<'_, Local>, on_event: Channel<Progress>) -> Res<()> {
-    if local.model().is_some() {
+pub async fn phone_local_download(
+    local: State<'_, Local>,
+    id: String,
+    on_event: Channel<Progress>,
+) -> Res<()> {
+    let m = local.find(&id)?;
+    if local.present(&m).is_some() {
         return Ok(());
     }
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut d = local.download.lock().unwrap();
-        if d.is_some() {
-            return Err("The model is already downloading.".into());
+        if let Some((other, _)) = d.as_ref() {
+            return Err(if *other == m.id {
+                "The model is already downloading.".into()
+            } else {
+                "Another model is downloading; pause it first.".into()
+            });
         }
-        *d = Some(cancel.clone());
+        *d = Some((m.id.clone(), cancel.clone()));
     }
-    let out = fetch(&local, &cancel, &on_event).await;
+    let out = fetch(&local, &m, &cancel, &on_event).await;
     *local.download.lock().unwrap() = None;
     out
 }
 
 #[tauri::command]
 pub async fn phone_local_cancel(local: State<'_, Local>) -> Res<()> {
-    if let Some(c) = local.download.lock().unwrap().as_ref() {
+    if let Some((_, c)) = local.download.lock().unwrap().as_ref() {
         c.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
 
+/// Deletes model `id`'s files; a model added from Hugging Face also leaves
+/// the list.
 #[tauri::command]
-pub async fn phone_local_delete(local: State<'_, Local>) -> Res<()> {
+pub async fn phone_local_delete(local: State<'_, Local>, id: String) -> Res<()> {
+    let m = local.find(&id)?;
     if local.running.lock().unwrap().is_some() {
         return Err("Stop the answer first.".into());
     }
-    #[cfg(feature = "ondevice")]
-    local.unload();
-    let mut files = vec![local.target(), local.partial(), local.importing()];
-    if let Some(p) = &local.pushed {
-        files.push(p.join(MODEL.file));
+    if local
+        .download
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(d, _)| *d == m.id)
+    {
+        return Err("Pause the download first.".into());
     }
+    if local.active().id == m.id {
+        #[cfg(feature = "ondevice")]
+        local.unload();
+        *local.last.lock().unwrap() = None;
+    }
+    let mut files = vec![local.target(&m), local.partial(&m), local.importing(&m)];
+    files.extend(local.pushed_file(&m));
     for f in files {
         let _ = std::fs::remove_file(f);
     }
-    *local.last.lock().unwrap() = None;
+    let added = local.added.lock().unwrap().clone();
+    if added.iter().any(|a| a.id == m.id) {
+        local.save_added(added.into_iter().filter(|a| a.id != m.id).collect())?;
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn phone_hub_search(local: State<'_, Local>, query: String) -> Res<Vec<gguf_hub::Found>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    gguf_hub::search(&local.http, q).await
+}
+
+#[tauri::command]
+pub async fn phone_hub_files(local: State<'_, Local>, repo: String) -> Res<gguf_hub::Repo> {
+    let mut r = gguf_hub::repo(&local.http, repo.trim()).await?;
+    let memory = crate::work::phone_memory().map(|(_, total)| total);
+    for f in &mut r.files {
+        f.fit = fit(f.bytes, memory);
+    }
+    Ok(r)
+}
+
+/// Adds the GGUF file `path` of `repo` to the list, pinned to the repo's
+/// current commit, and returns its id. The size and hash come from Hugging
+/// Face here, not from the page.
+#[tauri::command]
+pub async fn phone_local_add(local: State<'_, Local>, repo: String, path: String) -> Res<String> {
+    let id = format!("{repo}/{path}");
+    if local.find(&id).is_ok() {
+        return Ok(id);
+    }
+    let info = gguf_hub::repo(&local.http, &repo).await?;
+    let f = info
+        .files
+        .into_iter()
+        .find(|f| f.path == path)
+        .ok_or_else(|| format!("{repo} has no runnable GGUF file {path}."))?;
+    let base = gguf_hub::base_name(&f.path);
+    if base.starts_with('.') || base.contains('\\') {
+        return Err(format!("{path} is not a file the phone can run."));
+    }
+    let m = Model {
+        id: id.clone(),
+        name: name_of(&f.path, &f.quant),
+        file: format!("{}--{base}", repo.replace('/', "--")),
+        repo,
+        revision: info.revision,
+        path: f.path,
+        bytes: f.bytes,
+        sha256: f.sha256,
+        quant: f.quant,
+        license: info.license,
+        params: info.params,
+        architecture: info.architecture,
+    };
+    let mut added = local.added.lock().unwrap().clone();
+    added.push(m);
+    local.save_added(added)?;
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -562,6 +971,13 @@ fn text_of(v: &serde_json::Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// A Qwen-style ChatML template with `<think>` blocks, which the app renders
+/// itself so a chat's turns extend each other. Other templates, ChatML ones
+/// without thinking included, go through llama.cpp.
+fn thinks(chat_template: &str) -> bool {
+    chat_template.contains("<|im_start|>") && chat_template.contains("<think>")
 }
 
 #[cfg(feature = "ondevice")]
@@ -598,7 +1014,13 @@ fn label(device: &str) -> &'static str {
 /// gives long prompts to the GPU once its copy has loaded in the background.
 /// A named device runs everything there.
 #[cfg(feature = "ondevice")]
-fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Event)) -> Res<Loaded> {
+fn load(
+    local: &Local,
+    model: &Model,
+    path: &Path,
+    backend: &str,
+    send: &dyn Fn(Event),
+) -> Res<Loaded> {
     use tachyon_ggml::{Engine, Prefill};
     let gpu = gpu();
     #[cfg(feature = "npu")]
@@ -613,7 +1035,7 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
     };
     let on = label(&wanted);
     send(Event::Status {
-        text: format!("Loading {} on the {on}...", MODEL.name),
+        text: format!("Loading {} on the {on}...", model.name),
     });
     let t0 = Instant::now();
     let engine = {
@@ -630,6 +1052,7 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
     let loaded = match engine {
         Ok(engine) => Loaded {
             engine,
+            model: model.id.clone(),
             backend: wanted,
             load_ms: t0.elapsed().as_millis() as u64,
             prefill_ms: None,
@@ -642,6 +1065,7 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
             let engine = Engine::load(path, &options("CPU"))?;
             Loaded {
                 engine,
+                model: model.id.clone(),
                 backend: "CPU".into(),
                 load_ms: t0.elapsed().as_millis() as u64,
                 prefill_ms: None,
@@ -676,8 +1100,10 @@ fn load(local: &Local, path: &std::path::Path, backend: &str, send: &dyn Fn(Even
 }
 
 #[cfg(feature = "ondevice")]
+#[allow(clippy::too_many_arguments)]
 fn answer(
     local: &Local,
+    model: &Model,
     path: PathBuf,
     backend: String,
     req: LocalChat,
@@ -686,10 +1112,19 @@ fn answer(
     progress: &crate::work::Progress,
 ) -> Res<Run> {
     use tachyon_ggml::{Message, Sampling, Split, chatml};
+    if local
+        .engine
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|l| l.model != model.id)
+    {
+        local.unload();
+    }
     let mut slot = local.engine.lock().unwrap();
     if slot.is_none() {
         local.epoch.fetch_add(1, Ordering::SeqCst);
-        *slot = Some(load(local, &path, &backend, send)?);
+        *slot = Some(load(local, model, &path, &backend, send)?);
     }
     let loaded = slot.as_mut().unwrap();
     let engine = &mut loaded.engine;
@@ -701,11 +1136,9 @@ fn answer(
     if !messages.iter().any(|m| m.role == "user") {
         return Err("There is no question to answer.".into());
     }
-    let thinking = matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
-    let prompt = if tachyon_ggml::probe(&path)
-        .map(|p| p.chatml())
-        .unwrap_or(true)
-    {
+    let qwen = tachyon_ggml::probe(&path).map_or(true, |p| thinks(&p.chat_template));
+    let thinking = qwen && matches!(req.reasoning.as_deref(), Some("low" | "medium" | "high"));
+    let prompt = if qwen {
         chatml(&messages, thinking, true)
     } else {
         engine.template(&messages, true)?
@@ -728,6 +1161,9 @@ fn answer(
         ("CPU", Some(_)) => "CPU, GPU for long prompts",
         (b, _) => label(b),
     });
+    // A prompt from the model's own template opens no `<think>` block; a
+    // model that thinks anyway starts its answer with one, which `Split`
+    // finds.
     let mut split = Split::new(thinking);
     let result = engine.generate(&prompt, max, &sampling, |piece| {
         progress.token();
@@ -772,9 +1208,10 @@ pub async fn phone_local_chat(
         send(Event::Error { message: p });
         return Ok(());
     }
-    if local.model().is_none() {
+    let model = local.active();
+    if local.present(&model).is_none() {
         send(Event::Error {
-            message: "Download the model first.".into(),
+            message: format!("Download {} first.", model.name),
         });
         return Ok(());
     }
@@ -803,8 +1240,8 @@ pub async fn phone_local_chat(
                 }
                 send(e)
             };
-            let path = local.adopt(&send)?;
-            answer(&local, path, backend, req, stop, &send, &progress)
+            let path = local.adopt(&model, &send)?;
+            answer(&local, &model, path, backend, req, stop, &send, &progress)
         })
         .await
         .map_err(|e| e.to_string())
@@ -812,7 +1249,7 @@ pub async fn phone_local_chat(
     };
     #[cfg(not(feature = "ondevice"))]
     let out: Res<Run> = {
-        let _ = (backend, req, stop);
+        let _ = (backend, req, stop, model);
         Err("This build of the app has no on-device runtime.".into())
     };
     *local.running.lock().unwrap() = None;
@@ -835,33 +1272,125 @@ pub async fn phone_local_chat(
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tachyon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn a_pushed_or_downloaded_model_counts_only_when_complete() {
-        let dir = std::env::temp_dir().join(format!("tachyon-local-{}", std::process::id()));
+        let dir = scratch("local");
         let store = dir.join("store");
         let pushed = dir.join("pushed");
         std::fs::create_dir_all(&store).unwrap();
         std::fs::create_dir_all(&pushed).unwrap();
-        let local = Local::new(store.clone(), Some(pushed.clone()), dir.join("local.json"));
-        assert!(local.model().is_none());
-        std::fs::File::create(pushed.join(MODEL.file))
+        let local = Local::new(store.clone(), Some(pushed.clone()), &dir);
+        let m = local.active();
+        assert_eq!(m.id, DEFAULT);
+        assert_eq!(m.file, "Qwen3.5-2B-Q4_0.gguf");
+        assert!(local.present(&m).is_none());
+        std::fs::File::create(pushed.join(&m.file))
             .unwrap()
-            .set_len(MODEL.bytes - 1)
+            .set_len(m.bytes - 1)
             .unwrap();
-        assert!(local.model().is_none());
-        std::fs::File::create(pushed.join(MODEL.file))
+        assert!(local.present(&m).is_none());
+        std::fs::File::create(pushed.join(&m.file))
             .unwrap()
-            .set_len(MODEL.bytes)
+            .set_len(m.bytes)
             .unwrap();
-        assert_eq!(local.model(), Some(pushed.join(MODEL.file)));
+        assert_eq!(local.present(&m), Some(pushed.join(&m.file)));
+        assert_eq!(local.have(&m), m.bytes);
         assert_eq!(local.backend(), "auto");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
+    fn the_chosen_model_and_added_models_survive_a_restart() {
+        let dir = scratch("models");
+        let local = Local::new(dir.join("store"), None, &dir);
+        let added = Model {
+            id: "o/r/x/M-Q4_K_M.gguf".into(),
+            name: "M".into(),
+            repo: "o/r".into(),
+            revision: "abc".into(),
+            path: "x/M-Q4_K_M.gguf".into(),
+            file: "o--r--M-Q4_K_M.gguf".into(),
+            bytes: 10,
+            sha256: "00".into(),
+            quant: "Q4_K_M".into(),
+            license: String::new(),
+            params: 0,
+            architecture: "llama".into(),
+        };
+        local.save_added(vec![added.clone()]).unwrap();
+        local
+            .save_prefs(Prefs {
+                backend: "CPU".into(),
+                model: added.id.clone(),
+            })
+            .unwrap();
+        let again = Local::new(dir.join("store"), None, &dir);
+        assert_eq!(again.active(), added);
+        assert_eq!(again.backend(), "CPU");
+        assert_eq!(again.models().len(), KNOWN.len() + 1);
+        // A chosen model that left the list falls back to the default.
+        again.save_added(Vec::new()).unwrap();
+        assert_eq!(again.active().id, DEFAULT);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_from_before_the_model_list_still_load() {
+        let dir = scratch("prefs");
+        std::fs::write(dir.join("local.json"), br#"{"backend":"GPUOpenCL"}"#).unwrap();
+        let local = Local::new(dir.join("store"), None, &dir);
+        assert_eq!(local.backend(), "GPUOpenCL");
+        assert_eq!(local.active().id, DEFAULT);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn known_models_are_q4_0_with_distinct_files() {
+        let all = known();
+        assert!(all.iter().any(|m| m.id == DEFAULT));
+        for m in &all {
+            assert_eq!(m.quant, "Q4_0", "{}", m.id);
+            assert_eq!(m.sha256.len(), 64, "{}", m.id);
+            assert_eq!(m.revision.len(), 40, "{}", m.id);
+            assert!(gguf_hub::valid_repo(&m.repo), "{}", m.id);
+            assert!(gguf_hub::runnable(&m.path), "{}", m.id);
+            assert_eq!(all.iter().filter(|o| o.file == m.file).count(), 1);
+        }
+    }
+
+    #[test]
+    fn names_and_fit() {
+        assert_eq!(name_of("Qwen3.5-9B-Q4_K_M.gguf", "Q4_K_M"), "Qwen3.5-9B");
+        assert_eq!(
+            name_of("sub/Qwen3.5-4B-UD-Q4_K_XL.gguf", "Q4_K_XL"),
+            "Qwen3.5-4B"
+        );
+        assert_eq!(name_of("model.q8_0.gguf", "Q8_0"), "model");
+        assert_eq!(name_of("plain.gguf", ""), "plain");
+        let gb = 1_000_000_000;
+        assert_eq!(fit(gb, None), "");
+        assert_eq!(fit(gb, Some(12 * gb)), "fits");
+        assert_eq!(fit(2 * gb + gb / 2, Some(6 * gb)), "tight");
+        assert_eq!(fit(4 * gb, Some(6 * gb)), "too_big");
+    }
+
+    #[test]
+    fn only_qwen_style_templates_get_the_apps_chatml() {
+        assert!(thinks("<|im_start|>assistant\n<think>\n"));
+        assert!(!thinks("<|im_start|>user\n{{ content }}<|im_end|>"));
+        assert!(!thinks("<start_of_turn>user\n"));
+    }
+
+    #[test]
     fn a_pushed_file_is_kept_only_when_its_hash_matches() {
-        let dir = std::env::temp_dir().join(format!("tachyon-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("import");
         let (src, tmp, dst) = (dir.join("src"), dir.join("tmp"), dir.join("dst"));
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         std::fs::write(&src, b"abc").unwrap();

@@ -180,7 +180,7 @@
     msgs: [],
     busy: false,
     chatId: 0,
-    prefs: { effort: "", keep: false, mode: "" },
+    prefs: { effort: "", keep: false, mode: "", temperature: "", maxTokens: "" },
     pick: null,
     health: "checking",
     metrics: {},
@@ -190,7 +190,7 @@
 
   /* ---- shell ---- */
 
-  const views = { connect: $("#view-connect"), chat: $("#view-chat"), status: $("#view-status") };
+  const views = { connect: $("#view-connect"), chat: $("#view-chat"), models: $("#view-models"), status: $("#view-status") };
   let toastTimer = 0;
   function toast(text) {
     const t = $("#toast");
@@ -210,14 +210,17 @@
   function show(view) {
     S.view = view;
     for (const [k, el] of Object.entries(views)) el.hidden = k !== view;
-    const linked = view !== "connect";
+    const linked = view !== "connect" && !!S.link;
     $("#tabs").hidden = !linked;
     document.body.classList.toggle("no-tabs", !linked);
     $("#menu-btn").hidden = !linked;
     $("#chip").hidden = !linked;
-    $("#subtitle").textContent = linked && S.link ? S.link.name : "";
+    $("#models-back").hidden = linked;
+    $("#subtitle").textContent = linked ? S.link.name : "";
+    document.querySelector(".tab[data-view='models']").hidden = S.mode !== "local";
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
+    if (view === "models") { paintModels(); localRefresh(); }
     schedule(0);
   }
 
@@ -372,6 +375,15 @@
     });
   }
 
+  function temperature() {
+    const t = S.prefs.temperature === "" ? NaN : Number(S.prefs.temperature);
+    return Number.isFinite(t) ? Math.min(2, Math.max(0, t)) : undefined;
+  }
+  function maxTokens() {
+    const n = Math.floor(Number(S.prefs.maxTokens));
+    return S.prefs.maxTokens !== "" && n > 0 ? n : undefined;
+  }
+
   function persist() {
     if (S.prefs.keep) store.set(CHAT, JSON.stringify(S.msgs.slice(-60)));
     else store.del(CHAT);
@@ -393,7 +405,7 @@
     renderLog();
     scrollEnd(true);
     const wire = S.msgs.slice(0, -1).map((m) => ({ role: m.role, content: m.role === "user" ? m.content : splitThink(m.content).answer })).filter((m) => m.content);
-    const req = { id, model: S.model || undefined, messages: wire, reasoning: S.prefs.effort || undefined };
+    const req = { id, model: S.model || undefined, messages: wire, reasoning: S.prefs.effort || undefined, temperature: temperature(), max_tokens: maxTokens() };
     try {
       await api.chat(req, (e) => {
         if (e.kind === "delta") { bot.content += e.content || ""; bot.reasoning += e.reasoning || ""; paintLast(); }
@@ -536,6 +548,8 @@
   let armed = false;
   $("#menu-btn").addEventListener("click", () => {
     $("#effort").value = S.prefs.effort;
+    $("#temperature").value = S.prefs.temperature;
+    $("#max-tokens").value = S.prefs.maxTokens;
     $("#keep").checked = S.prefs.keep;
     const isLocal = S.mode === "local";
     $("#menu-server-title").textContent = isLocal ? "This phone" : "Server";
@@ -553,6 +567,8 @@
   const savePrefs = () => store.set(PREFS, JSON.stringify(S.prefs));
   $("#effort").addEventListener("change", () => { S.prefs.effort = $("#effort").value; savePrefs(); });
   $("#keep").addEventListener("change", () => { S.prefs.keep = $("#keep").checked; savePrefs(); persist(); });
+  $("#temperature").addEventListener("change", () => { S.prefs.temperature = $("#temperature").value.trim(); savePrefs(); });
+  $("#max-tokens").addEventListener("change", () => { S.prefs.maxTokens = $("#max-tokens").value.trim(); savePrefs(); });
   menu.addEventListener("close", () => {
     if (menu.returnValue === "clear" && !S.busy) { S.msgs = []; persist(); renderLog(); }
     menu.returnValue = "";
@@ -581,8 +597,9 @@
 
   /* ---- this phone ---- */
 
-  const L = { state: null, armed: false, remote: null };
+  const L = { state: null, remote: null };
   const gb = (b) => (b / 1e9).toFixed(1);
+  const share = (have, bytes) => `${Math.floor((have / bytes) * 100)}% of ${gb(bytes)} GB`;
 
   function localError(text) {
     const e = $("#local-error");
@@ -620,8 +637,13 @@
   async function localRefresh() {
     if (!native) return null;
     try { L.state = await core.invoke("phone_local_state"); } catch { L.state = null; }
-    paintLocalCard();
+    paintLocal();
     return L.state;
+  }
+
+  function paintLocal() {
+    paintLocalCard();
+    if (S.view === "models") paintModels();
   }
 
   function paintLocalCard() {
@@ -630,52 +652,237 @@
     card.hidden = !st || !st.built;
     if (card.hidden) return;
     $("#local-hint").textContent = st.problem
-      || `${st.model} answers on the phone's ${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU, without a computer and, once downloaded, without a network. The model takes ${gb(st.bytes)} GB.`;
-    const sel = $("#local-backend");
-    const opts = ["auto", ...st.devices.map((d) => d.name)];
-    sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
-    sel.value = opts.includes(st.backend) ? st.backend : "auto";
-    $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2;
+      || `${st.model} answers on the phone's ${st.devices.some((d) => d.kind === "npu") ? "NPU, GPU" : "GPU"} or CPU, without a computer and, once downloaded, without a network. It takes ${gb(st.bytes)} GB; Models has others.`;
+    const downloading = st.download === st.active;
     const partial = st.have > 0 && !st.ready;
-    $("#local-progress").hidden = !(st.downloading || partial);
+    $("#local-progress").hidden = !(downloading || partial);
     $("#local-bar").style.width = `${Math.min(100, (st.have / st.bytes) * 100).toFixed(1)}%`;
     $("#local-note").textContent = st.ready ? "Downloaded"
-      : st.downloading ? `${gb(st.have)} of ${gb(st.bytes)} GB`
-      : partial ? `Paused at ${gb(st.have)} of ${gb(st.bytes)} GB` : "";
+      : downloading ? share(st.have, st.bytes)
+      : partial ? `Paused at ${share(st.have, st.bytes)}`
+      : st.download ? "Another model is downloading" : "";
     const go = $("#local-go");
-    go.disabled = !!st.problem;
-    go.textContent = st.ready ? "Start" : st.downloading ? "Pause" : partial ? "Resume" : "Download";
-    const del = $("#local-delete");
-    del.hidden = st.downloading || !(st.ready || partial);
-    if (del.hidden) L.armed = false;
-    del.textContent = L.armed ? "Tap again to delete" : "Delete";
+    go.disabled = !!st.problem || (!!st.download && !downloading && !st.ready);
+    go.textContent = st.ready ? "Start" : downloading ? "Pause" : partial ? "Resume" : "Download";
   }
 
   $("#local-go").addEventListener("click", async () => {
     const st = L.state;
     if (!st) return;
     if (st.ready) { enterLocal(); return; }
-    if (st.downloading) { await core.invoke("phone_local_cancel").catch(() => {}); return; }
+    if (st.download === st.active) { await core.invoke("phone_local_cancel").catch(() => {}); return; }
     localError("");
-    const ch = new core.Channel();
-    ch.onmessage = (p) => { if (L.state) { L.state.have = p.have; L.state.downloading = true; paintLocalCard(); } };
-    st.downloading = true;
-    paintLocalCard();
-    try { await core.invoke("phone_local_download", { onEvent: ch }); } catch (e) {
-      const t = errText(e);
-      if (!/paused/i.test(t)) localError(t);
-    }
-    await localRefresh();
+    const err = await download(st.active);
+    if (err) localError(err);
   });
-  $("#local-delete").addEventListener("click", async () => {
-    if (!L.armed) { L.armed = true; paintLocalCard(); return; }
-    L.armed = false;
-    try { await core.invoke("phone_local_delete"); } catch (e) { localError(errText(e)); }
-    await localRefresh();
-  });
+  $("#local-models").addEventListener("click", () => show("models"));
+  $("#models-back").addEventListener("click", () => show("connect"));
   $("#local-backend").addEventListener("change", async () => {
-    try { await core.invoke("phone_local_backend", { backend: $("#local-backend").value }); } catch (e) { localError(errText(e)); }
+    try { await core.invoke("phone_local_backend", { backend: $("#local-backend").value }); } catch (e) { modelsError(errText(e)); }
     await localRefresh();
+  });
+
+  /* ---- models on this phone ---- */
+
+  const M = { armed: "", errors: {}, results: null, open: "", files: {} };
+  const FIT = { fits: ["ok", "Fits"], tight: ["warn", "Tight fit"], too_big: ["err", "Too big for this phone"] };
+  const tag = (text, kind) => `<span class="tag ${kind || ""}">${esc(text)}</span>`;
+  const baseName = (p) => p.split("/").pop();
+
+  function modelsError(text) {
+    const e = $("#models-error");
+    e.textContent = text || "";
+    e.hidden = !text;
+  }
+
+  /* Downloads model `id`; resolves with an error text, or "" when it
+     finished or was paused. */
+  async function download(id) {
+    M.errors[id] = "";
+    const ch = new core.Channel();
+    ch.onmessage = (p) => {
+      const st = L.state;
+      if (!st) return;
+      st.download = p.id;
+      const m = st.models.find((x) => x.id === p.id);
+      if (m) m.have = p.have;
+      if (p.id === st.active) st.have = p.have;
+      paintLocal();
+    };
+    if (L.state) { L.state.download = id; paintLocal(); }
+    let err = "";
+    try { await core.invoke("phone_local_download", { id, onEvent: ch }); } catch (e) {
+      const t = errText(e);
+      if (!/paused/i.test(t)) err = t;
+    }
+    M.errors[id] = err;
+    await localRefresh();
+    return err;
+  }
+
+  function modelRow(m) {
+    const st = L.state;
+    const active = m.id === st.active;
+    const loading = st.download === m.id;
+    const partial = m.have > 0 && !m.ready;
+    const fit = FIT[m.fit];
+    const tags = [
+      m.quant ? tag(m.quant, m.quant === "Q4_0" ? "ok" : "") : "",
+      tag(`${gb(m.bytes)} GB`),
+      fit && !m.ready ? tag(fit[1], fit[0]) : "",
+      active ? tag("Active", "accent") : "",
+    ].join("");
+    const meta = [m.repo, m.params ? `${(m.params / 1e9).toFixed(1)}B parameters` : "", m.architecture, m.license ? `license: ${m.license}` : ""].filter(Boolean).join(" - ");
+    const act = (label, what, primary, disabled) => `<button type="button" class="btn small${primary ? " primary" : ""}" data-act="${what}"${disabled ? " disabled" : ""}>${label}</button>`;
+    let main;
+    if (loading) main = act("Pause", "pause");
+    else if (m.ready) main = active ? act("Active", "", false, true) : act("Use", "use", true, !!st.problem);
+    else main = act(partial ? "Resume" : "Download", "download", true, !!st.problem || !!st.download);
+    const removable = !loading && (m.ready || partial || !m.builtin);
+    const del = removable ? act(M.armed === m.id ? "Tap again" : m.builtin ? "Delete" : "Remove", "delete", false) : "";
+    const note = m.ready ? "On the phone"
+      : loading ? share(m.have, m.bytes)
+      : partial ? `Paused at ${share(m.have, m.bytes)}` : "";
+    const bar = loading || partial ? `<div class="progress"><span style="width:${Math.min(100, (m.have / m.bytes) * 100).toFixed(1)}%"></span></div>` : "";
+    const err = M.errors[m.id] ? `<div class="error">${esc(M.errors[m.id])}</div>` : "";
+    return `<div class="model${active ? " on" : ""}" data-id="${esc(m.id)}">
+      <div class="row"><b>${esc(m.name)}</b><span class="spacer"></span><span class="tags">${tags}</span></div>
+      <small>${esc(meta)}</small>${bar}${err}
+      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${del}${main}</div>
+    </div>`;
+  }
+
+  function paintModels() {
+    const st = L.state;
+    if (!st) return;
+    $("#ph-memory").textContent = st.memory ? `${gb(st.memory)} GB` : "-";
+    $("#ph-storage").textContent = st.storage_free != null ? `${gb(st.storage_free)} GB` : "-";
+    const sel = $("#local-backend");
+    const opts = ["auto", ...st.devices.map((d) => d.name)];
+    sel.innerHTML = opts.map((v) => `<option value="${esc(v)}">${esc(deviceLabel(v))}</option>`).join("");
+    sel.value = opts.includes(st.backend) ? st.backend : "auto";
+    $("#local-backend-row").hidden = !!st.problem || st.devices.length < 2;
+    $("#models-hint").textContent = st.problem
+      || "Chats on this phone run on the active model. The fit is an estimate against the phone's memory; a model that does not fit makes Android close other apps, or this one.";
+    $("#models-list").innerHTML = st.models.map(modelRow).join("");
+  }
+
+  $("#models-list").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-act]");
+    const row = e.target.closest(".model");
+    if (!b || !row || b.disabled) return;
+    const id = row.dataset.id;
+    const act = b.dataset.act;
+    modelsError("");
+    if (act !== "delete") M.armed = "";
+    if (act === "download") { await download(id); return; }
+    if (act === "pause") { await core.invoke("phone_local_cancel").catch(() => {}); return; }
+    if (act === "use") {
+      try { await core.invoke("phone_local_use", { id }); } catch (err) { modelsError(errText(err)); return; }
+      await localRefresh();
+      if (S.mode === "local" && L.state) {
+        S.model = L.state.model;
+        if (!S.msgs.length) renderLog();
+      }
+      toast(`Chats run on ${L.state ? L.state.model : "the new model"}`);
+      return;
+    }
+    if (act === "delete") {
+      if (M.armed !== id) { M.armed = id; paintModels(); return; }
+      M.armed = "";
+      try { await core.invoke("phone_local_delete", { id }); } catch (err) { modelsError(errText(err)); }
+      delete M.errors[id];
+      await localRefresh();
+      paintHub();
+    }
+  });
+
+  function fileRow(r, f) {
+    const id = `${r.repo}/${f.path}`;
+    const listed = L.state && L.state.models.some((m) => m.id === id);
+    const fit = FIT[f.fit];
+    return `<div class="stack">
+      <div class="row"><b class="mono">${esc(f.quant || "GGUF")}</b>${f.quant === "Q4_0" ? tag("Fastest here", "ok") : ""}${tag(`${gb(f.bytes)} GB`)}${fit ? tag(fit[1], fit[0]) : ""}<span class="spacer"></span>${listed
+        ? `<button type="button" class="btn small" disabled>In the list</button>`
+        : `<button type="button" class="btn small primary" data-act="add" data-repo="${esc(r.repo)}" data-path="${esc(f.path)}">Download</button>`}</div>
+      <small class="faint">${esc(f.path)}</small>
+    </div>`;
+  }
+
+  function paintHub() {
+    const box = $("#hub-results");
+    if (!M.results) { box.innerHTML = ""; return; }
+    box.innerHTML = M.results.map((r) => {
+      const open = M.open === r.id;
+      const f = M.files[r.id];
+      let inner = "";
+      if (open) {
+        if (!f) inner = `<div class="muted small">Listing files...</div>`;
+        else if (f.error) inner = `<div class="error">${esc(f.error)}</div>`;
+        else {
+          const meta = [f.architecture, f.params ? `${(f.params / 1e9).toFixed(1)}B parameters` : "", f.license ? `license: ${f.license}` : ""].filter(Boolean).join(" - ");
+          inner = (meta ? `<small class="faint">${esc(meta)}</small>` : "")
+            + (f.files.map((x) => fileRow(f, x)).join("") || `<div class="muted small">No GGUF file here that the phone can run.</div>`);
+        }
+      }
+      return `<div class="stack">
+        <button type="button" class="item" data-repo="${esc(r.id)}"><span><b>${esc(r.id)}</b><small>${r.downloads != null ? `${Number(r.downloads).toLocaleString()} downloads` : "Repo"}</small></span></button>
+        ${open ? `<div class="files">${inner}</div>` : ""}
+      </div>`;
+    }).join("") || `<div class="muted small">Nothing found.</div>`;
+  }
+
+  async function openRepo(repo) {
+    M.open = M.open === repo ? "" : repo;
+    paintHub();
+    if (!M.open || (M.files[repo] && !M.files[repo].error)) return;
+    delete M.files[repo];
+    try { M.files[repo] = await core.invoke("phone_hub_files", { repo }); } catch (e) { M.files[repo] = { error: errText(e) }; }
+    paintHub();
+  }
+
+  $("#hub-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = $("#hub-q").value.trim();
+    if (!q) return;
+    $("#hub-q").blur();
+    const box = $("#hub-results");
+    box.innerHTML = `<div class="muted small">Searching...</div>`;
+    let found;
+    try { found = await core.invoke("phone_hub_search", { query: q }); } catch (err) {
+      box.innerHTML = `<div class="error">${esc(errText(err))}</div>`;
+      return;
+    }
+    if (/^[\w.-]+\/[\w.-]+$/.test(q) && !found.some((f) => f.id === q)) found.unshift({ id: q, downloads: null });
+    M.results = found;
+    M.open = "";
+    M.files = {};
+    paintHub();
+    if (found.length === 1) openRepo(found[0].id);
+  });
+
+  $("#hub-results").addEventListener("click", async (e) => {
+    const add = e.target.closest("[data-act='add']");
+    if (add) {
+      if (add.disabled) return;
+      add.disabled = true;
+      add.textContent = "Adding...";
+      let id;
+      try { id = await core.invoke("phone_local_add", { repo: add.dataset.repo, path: add.dataset.path }); } catch (err) {
+        add.disabled = false;
+        add.textContent = "Download";
+        toast(errText(err));
+        return;
+      }
+      await localRefresh();
+      paintHub();
+      $("#models-list").scrollIntoView({ behavior: "smooth", block: "start" });
+      if (L.state && L.state.download) { toast("Added. Download it when the other model is done."); return; }
+      download(id);
+      return;
+    }
+    const item = e.target.closest(".item[data-repo]");
+    if (item) openRepo(item.dataset.repo);
   });
 
   function enterLocal() {

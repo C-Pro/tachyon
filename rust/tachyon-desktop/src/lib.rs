@@ -34,6 +34,7 @@ mod engine;
 mod front;
 #[cfg_attr(mobile, allow(dead_code))]
 mod gate;
+mod gguf_hub;
 #[cfg(desktop)]
 mod hf;
 mod local;
