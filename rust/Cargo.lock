@@ -2231,6 +2231,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachyon-core",
+ "tachyon-formats",
  "tachyon-io",
  "tachyon-mlx",
  "tokenizers",
