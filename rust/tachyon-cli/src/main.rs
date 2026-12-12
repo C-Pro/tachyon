@@ -18,6 +18,7 @@ use tachyon_serve::{
     Health, McpConfig, MockBackend, ReasoningOutput, ServerConfig,
 };
 
+mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
 mod report;
@@ -66,6 +67,7 @@ fn main() {
         "knobs" => knobs(),
         "serve" => serve(),
         "report" => report::run(),
+        "doctor" => doctor::run(),
         #[cfg(feature = "mlx")]
         "ablate" => ablate(),
         #[cfg(feature = "mesh")]
@@ -77,7 +79,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -187,6 +189,7 @@ fn usage() {
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
+         \x20      tachyon-cli doctor [--json] [--model DIR]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
          \x20                        [--sustain SECS] [--no-profile] [--sample-ms MS]\n\
@@ -224,6 +227,12 @@ fn usage() {
          serve --mcp exposes the MCP endpoint at /mcp on the same listener (read-only tools;\n\
          --mcp-control adds sampling defaults, cache, toggles and steering). `tachyon-cli mcp`\n\
          bridges MCP stdio to that endpoint; it never loads a model.\n\
+         \n\
+         doctor checks this machine with the probe `report` uses and loads no model:\n\
+         OS, chip, total and free memory, swap, free disk in the checkpoint directory\n\
+         (--model DIR, as serve) and in the prefix-snapshot directory, portable CPU\n\
+         features, MLX and Metal. One ok/warn/fail line per check with a fix, `skip`\n\
+         where the OS has no probe; exits 1 when any check fails (--json for tools).\n\
          \n\
          report runs a fixed workload on this machine (warmup, prefill at several lengths with\n\
          decode at that depth, a long decode, optionally a sustained run and an op profile) and\n\

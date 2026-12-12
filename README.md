@@ -106,6 +106,9 @@ It takes a few minutes and ends with a link to a pre-filled
 issue: attach the `.json` and submit. Every report helps, an already listed
 machine included. Presets, fields and privacy: `docs/REPORT.md`.
 
+`tachyon-cli doctor` checks the machine with the same probe and prints a fix
+for every problem; it exits 1 when a check fails.
+
 ## Requirements
 
 - For the MLX backend: macOS on Apple Silicon, with 48 GB of unified memory

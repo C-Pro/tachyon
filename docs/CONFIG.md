@@ -51,6 +51,20 @@ it they accept inline vectors only.
 running server's `/mcp`; it never loads a model. The token defaults to
 `$TACHYON_MCP_TOKEN`, else `$TACHYON_API_TOKEN`.
 
+## `doctor`
+
+`tachyon-cli doctor [--json] [--model DIR]` checks the machine with the same
+probe as `report`, without loading a model: OS, chip, total and free memory,
+swap, free disk in the checkpoint directory (`--model` as in `serve`, default
+`TACHYON_QWEN4_DIR` or `~/.cache/qwen4-35b`), free disk in the prefix-snapshot
+directory against `TACHYON_PREFIX_DISK_RESERVE_GB` (skipped with
+`TACHYON_PREFIX_DISK=0`), the CPU features the portable kernels use, and MLX
+and Metal. One `ok`, `warn` or `fail` line per check with a fix; a check the
+OS has no probe for is `skip` (not checked), not `warn`. It exits 1 when any
+check fails. Low free memory is only a warning: a running `serve` holds its
+weights, so the figure is low while it is up. `--json` prints the checks for
+tools (`{"schema": 1, "status": ..., "checks": [...]}`).
+
 ## `report` flags
 
 `tachyon-cli report` runs a fixed workload and writes a device report
