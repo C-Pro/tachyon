@@ -258,19 +258,35 @@ impl Model {
         }
     }
 
-    /// Admit the experts the last prefill routed to most, per layer up to its
-    /// cache share, so the first decode step does not read them. Returns how
-    /// many experts were admitted.
+    /// Admit the experts the last prefill routed to most into the free slots
+    /// of each layer's cache share, so the first decode step does not read
+    /// them; nothing resident is evicted. Returns how many were admitted.
+    ///
+    /// Warming is an optimisation: a read error is logged once and the
+    /// request goes on, as decode would read the same experts anyway.
     pub fn warm_prefill_routing(&self) -> Result<usize, Error> {
+        static WARMED: std::sync::Once = std::sync::Once::new();
+        static FAILED: std::sync::Once = std::sync::Once::new();
         let Some(cache) = &self.moe_cache else {
             return Ok(0);
         };
-        let warmed = cache.borrow_mut().warm_prefill()?;
+        let warmed = match cache.borrow_mut().warm_prefill() {
+            Ok(n) => n,
+            Err(e) => {
+                FAILED.call_once(|| {
+                    eprintln!("tachyon: expert cache warm from prefill routing failed: {e}");
+                });
+                return Ok(0);
+            }
+        };
         if warmed > 0 {
-            eprintln!(
-                "tachyon: expert cache warmed {warmed} experts from prefill routing \
-                 (TACHYON_MOE_PREFILL_WARM=0 turns this off)"
-            );
+            // Once per process: the hook runs on every prefill.
+            WARMED.call_once(|| {
+                eprintln!(
+                    "tachyon: expert cache warmed {warmed} experts from prefill routing \
+                     (TACHYON_MOE_PREFILL_WARM=0 turns this off)"
+                );
+            });
         }
         Ok(warmed)
     }

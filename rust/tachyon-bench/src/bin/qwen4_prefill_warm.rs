@@ -5,6 +5,11 @@
 //! prefill and greedy decode. `TACHYON_MOE_PREFILL_WARM` is switched between
 //! arms only, and the arms must keep one token hash.
 //!
+//! The warm reads happen inside the prefill, so decode speed alone favours
+//! the warm arm: `ttft_ms` (prefill to the first token, warm reads included)
+//! and `total_ms` (prefill and all `TACHYON_TOKENS` tokens) are the numbers
+//! to compare.
+//!
 //!     TACHYON_MEM_BUDGET=12 cargo run --release -p tachyon-bench \
 //!       --bin qwen4_prefill_warm
 //!
@@ -112,7 +117,8 @@ fn main() {
     let _ = run(&mut graph, &prompt, 2, false);
 
     let mut hashes = Vec::new();
-    let (mut cold, mut warm) = (Vec::new(), Vec::new());
+    // Per arm: decode tok/s, time to the first token, prefill plus decode.
+    let (mut cold, mut warm) = ((vec![], vec![], vec![]), (vec![], vec![], vec![]));
     for rep in 0..reps {
         // Interleave the arms so thermal drift hits both.
         let order = if rep % 2 == 0 {
@@ -124,26 +130,29 @@ fn main() {
             let arm = run(&mut graph, &prompt, n, on);
             let tok_s = (n - 1) as f64 / (arm.decode_ms / 1e3).max(1e-9);
             println!(
-                "METRIC rep={rep} arm={} decode_tok_s={:.3} prefill_ms={:.2} \
+                "METRIC rep={rep} arm={} decode_tok_s={:.3} ttft_ms={:.2} total_ms={:.2} \
                  decode_misses={} decode_mb={:.2} decode_stall_ms={:.2} token_hash={}",
                 arm.label,
                 tok_s,
                 arm.prefill_ms,
+                arm.prefill_ms + arm.decode_ms,
                 arm.misses,
                 arm.bytes as f64 / 1e6,
                 arm.stall_ms,
                 token_hash(&arm.tokens),
             );
             hashes.push(token_hash(&arm.tokens));
-            if on {
-                warm.push(tok_s);
-            } else {
-                cold.push(tok_s);
-            }
+            let side = if on { &mut warm } else { &mut cold };
+            side.0.push(tok_s);
+            side.1.push(arm.prefill_ms);
+            side.2.push(arm.prefill_ms + arm.decode_ms);
         }
     }
-    println!("METRIC cold_decode_tok_s={:.3}", median(cold));
-    println!("METRIC warm_decode_tok_s={:.3}", median(warm));
+    for (label, arm) in [("cold", cold), ("warm", warm)] {
+        println!("METRIC {label}_decode_tok_s={:.3}", median(arm.0));
+        println!("METRIC {label}_ttft_ms={:.2}", median(arm.1));
+        println!("METRIC {label}_total_ms={:.2}", median(arm.2));
+    }
     let equal = hashes.windows(2).all(|w| w[0] == w[1]);
     println!("METRIC token_hash_equal={}", u8::from(equal));
     if !equal {

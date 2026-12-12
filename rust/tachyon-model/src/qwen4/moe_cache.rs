@@ -1679,22 +1679,26 @@ impl ExpertCache {
     }
 
     /// Admit each layer's most-routed experts of the prefill that
-    /// [`Self::begin_prefill`] counted, up to the layer's quota, so the first
-    /// decode step does not read them. Returns the experts admitted; a second
-    /// call without a new prefill admits none, and with warming off it does
-    /// nothing. The replacement policy's counts stay as they are.
+    /// [`Self::begin_prefill`] counted into the layer's free slots, so the
+    /// first decode step does not read them. Warming never evicts: a resident
+    /// expert was chosen by decode, and a short suffix prefill (a prefix-cache
+    /// hit) says little about what decode needs, so a full layer is left
+    /// alone. Returns the experts admitted; a second call without a new
+    /// prefill admits none, and with warming off it does nothing. The
+    /// replacement policy's counts stay as they are.
     pub fn warm_prefill(&mut self) -> R<usize> {
         let Some(counts) = self.prefill_counts.take() else {
             return Ok(0);
         };
         let mut warmed = 0;
         for layer in 0..self.layers {
-            let quota = self.slots[layer].quota;
-            if quota == 0 {
+            let s = &self.slots[layer];
+            let free = s.quota.saturating_sub(s.occupied());
+            if free == 0 {
                 continue;
             }
             let mut order: Vec<usize> = (0..self.experts)
-                .filter(|&e| counts[layer][e] > 0)
+                .filter(|&e| counts[layer][e] > 0 && !s.resident(e))
                 .collect();
             if order.is_empty() {
                 continue;
@@ -1704,21 +1708,15 @@ impl ExpertCache {
                     .cmp(&counts[layer][a])
                     .then_with(|| a.cmp(&b))
             });
-            order.truncate(quota);
+            // As many as there are free slots, so `admit` finds a slot for
+            // each of them and has no victim to choose.
+            order.truncate(free);
             // `admit` binary-searches the union, so it takes ids sorted.
             order.sort_unstable();
-            let missing: Vec<usize> = order
-                .iter()
-                .copied()
-                .filter(|&e| !self.slots[layer].resident(e))
-                .collect();
-            if missing.is_empty() {
-                continue;
-            }
             self.ensure_side(layer)?;
-            let transient = self.admit(layer, &order, true)?;
+            let transient = self.admit(layer, &order, false)?;
             debug_assert!(transient.is_empty());
-            warmed += missing.len();
+            warmed += order.len();
         }
         Ok(warmed)
     }
@@ -3087,6 +3085,44 @@ pub(crate) mod tests {
         assert!(c.slots[0].resident(7) && c.slots[0].resident(5) && c.slots[0].resident(1));
         assert!(!c.slots[0].resident(3), "the quota takes the three hottest");
         assert_eq!(c.warm_prefill().expect("second warm"), 0);
+    }
+
+    #[test]
+    fn prefill_warming_never_evicts_a_resident_expert() {
+        let resident = resident(8);
+        let layout = file_layout(&[&resident], "prefill-warm-keep");
+        let record = layout.record_bytes(0, SideMode::Expert).unwrap();
+        let mut c = ExpertCache::from_layout(layout, 3 * record, SideMode::Expert).unwrap();
+        c.set_prefill_warm(true);
+        // Decode made 0, 1 and 2 resident: the layer is full.
+        for e in 0..3 {
+            c.admit(0, &[e], true).expect("decode admit");
+        }
+        assert_eq!(c.slots[0].occupied(), 3);
+        // A short prefill that routed elsewhere must leave them alone.
+        c.begin_prefill();
+        for ids in [vec![7], vec![7, 5], vec![5, 6]] {
+            c.count_step(0, &ids, 1, false);
+        }
+        assert_eq!(c.warm_prefill().expect("warm"), 0);
+        assert!(
+            (0..3).all(|e| c.slots[0].resident(e)),
+            "a resident was evicted"
+        );
+        assert!(!c.slots[0].resident(7));
+
+        // With one free slot, only the hottest routed expert takes it.
+        c.resize(0, 2).expect("shrink");
+        let kept: Vec<usize> = (0..3).filter(|&e| c.slots[0].resident(e)).collect();
+        assert_eq!(kept.len(), 2);
+        c.begin_prefill();
+        for ids in [vec![7], vec![7, 5], vec![5, 6], vec![7]] {
+            c.count_step(0, &ids, 1, false);
+        }
+        assert_eq!(c.warm_prefill().expect("warm"), 1);
+        assert!(c.slots[0].resident(7), "the hottest expert takes the slot");
+        assert!(!c.slots[0].resident(5));
+        assert!(kept.iter().all(|&e| c.slots[0].resident(e)));
     }
 
     #[test]
