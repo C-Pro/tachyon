@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -9,10 +10,18 @@ use crate::kernels::{Kernels, Linear, LinearJob, Weights};
 use crate::reference;
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    bank: u32,
+    index: u32,
+}
+
+#[repr(C)]
 struct Product {
     weights: *const u8,
     x: *const f32,
     y: *mut f32,
+    slot: Slot,
 }
 
 unsafe extern "C" {
@@ -24,6 +33,13 @@ unsafe extern "C" {
         err: *mut c_char,
         cap: usize,
     ) -> *mut c_void;
+    fn tv_upload_experts(
+        ctx: *mut c_void,
+        id: u32,
+        weights: *const *const u8,
+        bytes: usize,
+        count: u32,
+    ) -> bool;
     fn tv_destroy(ctx: *mut c_void);
     fn tv_linear(
         ctx: *mut c_void,
@@ -55,6 +71,7 @@ impl Drop for Context {
 pub(crate) struct Vulkan {
     ctx: Mutex<Context>,
     name: String,
+    experts: Option<HashMap<usize, Slot>>,
 }
 
 fn message(bytes: &[u8]) -> String {
@@ -82,7 +99,14 @@ impl Vulkan {
         Ok(Self {
             ctx: Mutex::new(Context(ctx)),
             name: message(&name),
+            experts: None,
         })
+    }
+
+    pub(crate) fn resident() -> Result<Self, Error> {
+        let mut gpu = Self::new()?;
+        gpu.experts = Some(HashMap::new());
+        Ok(gpu)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,8 +163,12 @@ impl Vulkan {
             let mut err = [0u8; 512];
             // The loader assigns stable matrix IDs. Above 512 inputs the output
             // buffer limit can change chunk boundaries, so use staging instead.
+            let slot = id
+                .and_then(|id| self.experts.as_ref()?.get(&(id as usize)))
+                .copied()
+                .unwrap_or_default();
             let key = match (id, u32::try_from(start)) {
-                (Some(id), Ok(start)) if batch <= 512 && id < u32::MAX => {
+                (Some(id), Ok(start)) if slot.bank == 0 && batch <= 512 && id < u32::MAX => {
                     ((id as u64 + 1) << 32) | start as u64
                 }
                 _ => 0,
@@ -153,6 +181,7 @@ impl Vulkan {
                         weights: w.as_ptr(),
                         x: x.as_ptr(),
                         y: dst.as_mut_ptr(),
+                        slot: if n == rows { slot } else { Slot::default() },
                     },
                     w.len(),
                     1,
@@ -228,10 +257,81 @@ impl Vulkan {
 
 impl Kernels for Vulkan {
     fn name(&self) -> &str {
-        "vulkan"
+        if self.experts.is_some() {
+            "vulkan-resident"
+        } else {
+            "vulkan"
+        }
     }
+
+    fn prepare_experts(&mut self, bank: &crate::device::ExpertBank) -> Result<(), Error> {
+        let Some(slots) = &mut self.experts else {
+            return Ok(());
+        };
+        // Gate and up products share a dispatch. Down products use a separate bank.
+        for (left, right) in [
+            (bank.gate.as_slice(), bank.up.as_slice()),
+            (bank.down.as_slice(), &[][..]),
+        ] {
+            let matrices = left.iter().chain(right);
+            let Some(first) = matrices.clone().next() else {
+                continue;
+            };
+            let Weights::Gguf(g) = &first.weights else {
+                continue;
+            };
+            let Ok(capacity) = u32::try_from(matrices.clone().count()) else {
+                continue;
+            };
+            let Some(id) = u32::try_from(first.id).ok().and_then(|v| v.checked_add(1)) else {
+                continue;
+            };
+            let Some(ptrs) = matrices
+                .clone()
+                .map(|w| match &w.weights {
+                    Weights::Gguf(other)
+                        if other.ty == g.ty && other.bytes.len() == g.bytes.len() =>
+                    {
+                        Some(other.bytes.as_slice().as_ptr())
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let ctx = self
+                .ctx
+                .get_mut()
+                .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
+            // SAFETY: the mapped matrices have equal byte lengths and stay live
+            // through the synchronous copy. No host pointers are retained.
+            if !unsafe {
+                tv_upload_experts(ctx.0.as_ptr(), id, ptrs.as_ptr(), g.bytes.len(), capacity)
+            } {
+                continue;
+            }
+            for (index, w) in matrices.enumerate() {
+                slots.insert(
+                    w.id,
+                    Slot {
+                        bank: id,
+                        index: index as u32,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+    fn expert_resident(&self, id: usize) -> bool {
+        self.experts.as_ref().is_some_and(|m| m.contains_key(&id))
+    }
+
     fn device(&self) -> String {
-        self.name.clone()
+        match &self.experts {
+            Some(slots) => format!("{}, {} resident expert matrices", self.name, slots.len()),
+            None => self.name.clone(),
+        }
     }
 
     fn linear(&self, w: &Linear, x: &[f32], batch: usize, y: &mut [f32]) -> Result<(), Error> {
@@ -288,7 +388,10 @@ impl Kernels for Vulkan {
             remaining = rest;
             if count < 2 {
                 let job = &mut group[0];
-                self.product(None, job.w, job.x, job.rows, job.y)?;
+                let id = u32::try_from(job.w.id)
+                    .ok()
+                    .filter(|_| self.expert_resident(job.w.id));
+                self.product(id, job.w, job.x, job.rows, job.y)?;
                 continue;
             }
             let Weights::Gguf(g) = &group[0].w.weights else {
@@ -305,6 +408,12 @@ impl Kernels for Vulkan {
                         weights: g.bytes.as_slice().as_ptr(),
                         x: j.x.as_ptr(),
                         y: j.y.as_mut_ptr(),
+                        slot: self
+                            .experts
+                            .as_ref()
+                            .and_then(|m| m.get(&j.w.id))
+                            .copied()
+                            .unwrap_or_default(),
                     }
                 })
                 .collect();

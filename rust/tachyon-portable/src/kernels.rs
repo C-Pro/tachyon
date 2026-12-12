@@ -168,6 +168,11 @@ pub trait Kernels: Send + Sync {
         Ok(())
     }
 
+    /// True when routed products can use a device copy without reading the mapping.
+    fn expert_resident(&self, _id: usize) -> bool {
+        false
+    }
+
     /// `y[r] = W x[r]` for `rows` rows: `x: [rows, w.cols]`, `y: [rows, w.rows]`.
     fn linear(&self, w: &Linear, x: &[f32], rows: usize, y: &mut [f32]) -> Result<(), Error> {
         reference::linear(w, x, rows, y);
@@ -208,7 +213,7 @@ pub fn available() -> Vec<&'static str> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut sets = vec!["cpu"];
     #[cfg(feature = "vulkan")]
-    sets.push("vulkan");
+    sets.extend(["vulkan", "vulkan-resident"]);
     #[cfg(target_arch = "aarch64")]
     if crate::neon::supported() {
         sets.push("neon-i8");
@@ -221,6 +226,8 @@ pub fn create(name: &str) -> Result<Box<dyn Kernels>, Error> {
         "cpu" => Ok(Box::new(Cpu)),
         #[cfg(feature = "vulkan")]
         "vulkan" => Ok(Box::new(crate::vulkan::Vulkan::new()?)),
+        #[cfg(feature = "vulkan")]
+        "vulkan-resident" => Ok(Box::new(crate::vulkan::Vulkan::resident()?)),
         #[cfg(target_arch = "aarch64")]
         "neon-i8" => Ok(Box::new(crate::neon::NeonI8::new()?)),
         other => Err(Error::InvalidConfig(format!(

@@ -39,6 +39,15 @@ cargo build --release -p tachyon-cli --no-default-features --features vulkan
 ./target/release/tachyon-cli serve --backend vulkan --addr 127.0.0.1:9000
 ```
 
+For an integrated GPU with ample shared memory, select `--backend vulkan-resident`
+to reuse expert weights across decode steps. At load time the backend copies
+compatible banks into GPU memory and reports the resident matrix count.
+This increases startup time and avoids repeated copies during generation.
+The extra allocation limit is the smaller of 17 GiB and 75% of the device-local
+heap, in addition to the standard weight cache. Standard staging handles
+unsupported devices, banks that do not fit and calls that mix banks.
+On systems with limited RAM or signs of swapping, use `--backend vulkan`.
+
 The probe lists compiled backends. Loading a model verifies device access.
 Stop the server before running the checkpoint checks or measuring decode.
 

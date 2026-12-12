@@ -106,7 +106,7 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint batch = gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x;
-    uint offset = p.indexed_rows == 0 ? 0 : p.offsets[batch];
+    uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
     float sum = 0.0;
     uint base = batch * p.cols;
     if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {

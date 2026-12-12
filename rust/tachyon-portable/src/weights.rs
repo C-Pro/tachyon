@@ -672,18 +672,16 @@ mod tests {
     }
 
     #[cfg(feature = "vulkan")]
-    #[test]
-    fn vulkan_batches_distinct_experts_with_unaligned_weights() {
-        use crate::kernels::{Linear, LinearJob, create};
+    fn expert_matrices(count: usize) -> Vec<crate::kernels::Linear> {
+        use crate::kernels::Linear;
 
-        let gpu = create("vulkan").unwrap();
-        let mut map = memmap2::MmapMut::map_anon(3 * 34).unwrap();
+        let mut map = memmap2::MmapMut::map_anon(count * 34).unwrap();
         for (i, block) in map.as_chunks_mut::<34>().0.iter_mut().enumerate() {
             block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
             block[2..].fill((i + 1) as u8);
         }
         let map = Arc::new(map.make_read_only().unwrap());
-        let matrices: Vec<_> = (0..3)
+        (0..count)
             .map(|id| Linear {
                 id,
                 rows: 1,
@@ -693,7 +691,16 @@ mod tests {
                     bytes: range(&map, id * 34, 34),
                 }),
             })
-            .collect();
+            .collect()
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_batches_distinct_experts_with_unaligned_weights() {
+        use crate::kernels::{LinearJob, create};
+
+        let gpu = create("vulkan").unwrap();
+        let matrices = expert_matrices(3);
         let inputs = [[1.; 32], [2.; 32], [-3.; 32]];
         for count in [3, 28, 29, 57] {
             let mut outputs = vec![[0.]; count];
@@ -707,6 +714,60 @@ mod tests {
             gpu.linears(&mut jobs).unwrap();
             for (i, output) in outputs.iter().enumerate() {
                 assert_eq!(output[0], [32., 128., -288.][i % 3]);
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn resident_experts_follow_routes_across_banks_and_repeated_ids() {
+        use crate::device::ExpertBank;
+        use crate::kernels::{LinearJob, create};
+
+        let matrices = expert_matrices(9);
+        let mut gpu = create("vulkan-resident").unwrap();
+        gpu.prepare_experts(&ExpertBank {
+            layer: 0,
+            router: vec![0.; 96],
+            gate: matrices[..3].to_vec(),
+            up: matrices[3..6].to_vec(),
+            down: matrices[6..].to_vec(),
+            top_k: 2,
+        })
+        .unwrap();
+        let mut single = [0.; 3];
+        gpu.linears(&mut [LinearJob {
+            w: &matrices[8],
+            x: &[1.; 96],
+            rows: 3,
+            y: &mut single,
+        }])
+        .unwrap();
+        assert_eq!(single, [288.; 3]);
+        // Include a mixed-bank call that must fall back to staging.
+        for route in [
+            [2, 5, 0, 3],
+            [7, 6, 8, 7],
+            [4, 1, 3, 0],
+            [0, 7, 4, 6],
+            [3, 0, 5, 2],
+        ] {
+            let inputs = [[1.; 32], [2.; 32], [-3.; 32], [4.; 32]];
+            let mut outputs = [[0.]; 4];
+            let mut jobs: Vec<_> = route
+                .iter()
+                .zip(&inputs)
+                .zip(&mut outputs)
+                .map(|((&id, x), y)| LinearJob {
+                    w: &matrices[id],
+                    x,
+                    rows: 1,
+                    y,
+                })
+                .collect();
+            gpu.linears(&mut jobs).unwrap();
+            for (i, id) in route.iter().enumerate() {
+                assert_eq!(outputs[i][0], 32. * (id + 1) as f32 * inputs[i][0]);
             }
         }
     }

@@ -29,6 +29,20 @@ struct Buffer {
     VkDeviceSize size = 0;
     VkDeviceSize allocated = 0;
 };
+struct Slot {
+    uint32_t bank, index;
+};
+struct Product {
+    const unsigned char *weights;
+    const float *x;
+    float *y;
+    Slot slot;
+};
+struct ExpertBank {
+    Buffer buffer;
+    uint32_t count = 0;
+    size_t stride = 0;
+};
 struct Runtime {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -47,27 +61,26 @@ struct Runtime {
     Buffer buffers[3];
     std::unordered_map<uint64_t, Buffer> cache;
     VkDeviceSize cache_bytes = 0;
+    std::unordered_map<uint32_t, ExpertBank> experts;
+    VkDeviceSize expert_bytes = 0;
     bool poisoned = false;
+    void release(Buffer &b) {
+        if (b.mapped)
+            vkUnmapMemory(device, b.memory);
+        if (b.buffer)
+            vkDestroyBuffer(device, b.buffer, nullptr);
+        if (b.memory)
+            vkFreeMemory(device, b.memory, nullptr);
+    }
     ~Runtime() {
         if (device) {
             vkDeviceWaitIdle(device);
-            for (auto &entry : cache) {
-                auto &b = entry.second;
-                if (b.mapped)
-                    vkUnmapMemory(device, b.memory);
-                if (b.buffer)
-                    vkDestroyBuffer(device, b.buffer, nullptr);
-                if (b.memory)
-                    vkFreeMemory(device, b.memory, nullptr);
-            }
-            for (auto &b : buffers) {
-                if (b.mapped)
-                    vkUnmapMemory(device, b.memory);
-                if (b.buffer)
-                    vkDestroyBuffer(device, b.buffer, nullptr);
-                if (b.memory)
-                    vkFreeMemory(device, b.memory, nullptr);
-            }
+            for (auto &entry : cache)
+                release(entry.second);
+            for (auto &entry : experts)
+                release(entry.second.buffer);
+            for (auto &b : buffers)
+                release(b);
             if (fence)
                 vkDestroyFence(device, fence, nullptr);
             if (command_pool)
@@ -86,7 +99,7 @@ struct Runtime {
         if (instance)
             vkDestroyInstance(instance, nullptr);
     }
-    bool grow(Buffer &b, VkDeviceSize size, VkDeviceSize budget = UINT64_MAX) {
+    bool grow(Buffer &b, VkDeviceSize size, VkDeviceSize budget = UINT64_MAX, bool expert = false) {
         if (b.size >= size)
             return true;
         Buffer next;
@@ -106,6 +119,8 @@ struct Runtime {
         uint32_t index = memory_properties.memoryTypeCount;
         for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
             const auto flags = memory_properties.memoryTypes[i].propertyFlags;
+            if (expert && !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                continue;
             if ((req.memoryTypeBits & (1u << i)) &&
                 (flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
                     (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
@@ -115,6 +130,15 @@ struct Runtime {
                     index = i;
                     break;
                 }
+            }
+        }
+        if (expert && index < memory_properties.memoryTypeCount) {
+            const auto heap = memory_properties.memoryTypes[index].heapIndex;
+            const VkDeviceSize limit = std::min<VkDeviceSize>(
+                VkDeviceSize(17) << 30, memory_properties.memoryHeaps[heap].size / 4 * 3);
+            if (expert_bytes + req.size > limit) {
+                vkDestroyBuffer(device, next.buffer, nullptr);
+                return false;
             }
         }
         VkMemoryAllocateInfo ai{};
@@ -133,14 +157,23 @@ struct Runtime {
         }
         next.size = size;
         next.allocated = req.size;
-        if (b.mapped)
-            vkUnmapMemory(device, b.memory);
-        if (b.buffer)
-            vkDestroyBuffer(device, b.buffer, nullptr);
-        if (b.memory)
-            vkFreeMemory(device, b.memory, nullptr);
+        release(b);
         b = next;
         return true;
+    }
+    Buffer *resident_experts(const Product *jobs, size_t bytes, uint32_t count, Params &params) {
+        const uint32_t id = jobs[0].slot.bank;
+        auto it = experts.find(id);
+        if (it == experts.end() || it->second.stride != bytes)
+            return nullptr;
+        auto &bank = it->second;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (jobs[i].slot.bank != id || jobs[i].slot.index >= bank.count)
+                return nullptr;
+        }
+        for (uint32_t i = 0; i < count; ++i)
+            params.offsets[i] = uint32_t(jobs[i].slot.index * bytes);
+        return &bank.buffer;
     }
 };
 
@@ -308,11 +341,35 @@ extern "C" void *tv_create(const unsigned char *spirv, size_t len, char *name, s
     return nullptr;
 }
 extern "C" void tv_destroy(void *ctx) { delete static_cast<Runtime *>(ctx); }
-struct Product {
-    const unsigned char *weights;
-    const float *x;
-    float *y;
-};
+extern "C" bool tv_upload_experts(void *ctx, uint32_t id, const unsigned char *const *weights, size_t bytes,
+                                  uint32_t count) {
+    auto &r = *static_cast<Runtime *>(ctx);
+    if (!id || !count || !bytes || r.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+        bytes > (r.properties.limits.maxStorageBufferRange - 3) / count)
+        return false;
+    try {
+        auto [it, inserted] = r.experts.try_emplace(id);
+        if (!inserted)
+            return false;
+        auto &bank = it->second;
+        const VkDeviceSize size = (bytes * count + 3) & ~size_t(3);
+        if (!r.grow(bank.buffer, size, UINT64_MAX, true)) {
+            r.experts.erase(it);
+            return false;
+        }
+        r.expert_bytes += bank.buffer.allocated;
+        bank.count = count;
+        bank.stride = bytes;
+        auto *dst = static_cast<unsigned char *>(bank.buffer.mapped);
+        for (uint32_t i = 0; i < count; ++i)
+            std::memcpy(dst + bytes * i, weights[i], bytes);
+        if (size > bytes * count)
+            std::memset(dst + bytes * count, 0, size - bytes * count);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t count, uint32_t cols,
                          uint32_t rows, uint32_t batch, uint32_t ty, uint64_t cache_id, char *error,
@@ -341,8 +398,13 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
                 return 1;
             }
         }
+        Params constants{cols, rows, count > 1, {}};
+        for (uint32_t i = 0; i < count; ++i)
+            constants.offsets[i] = uint32_t(bytes * i);
         Buffer *weight_buffer = nullptr;
-        if (cache_id) {
+        if (jobs[0].slot.bank)
+            weight_buffer = r->resident_experts(jobs, bytes, count, constants);
+        if (!weight_buffer && cache_id) {
             auto found = r->cache.find(cache_id);
             if (found != r->cache.end()) {
                 if (found->second.size != sizes[0]) {
@@ -392,7 +454,7 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         VkWriteDescriptorSet writes[3]{};
         for (uint32_t i = 0; i < 3; ++i) {
             infos[i].buffer = i == 0 ? weight_buffer->buffer : r->buffers[i].buffer;
-            infos[i].range = sizes[i];
+            infos[i].range = i == 0 ? weight_buffer->size : sizes[i];
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = r->descriptor;
             writes[i].dstBinding = i;
@@ -415,9 +477,6 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         vkCmdBindPipeline(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipelines[ty]);
         vkCmdBindDescriptorSets(r->command, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline_layout, 0, 1,
                                 &r->descriptor, 0, nullptr);
-        Params constants{cols, rows, count > 1, {}};
-        for (uint32_t i = 0; i < count; ++i)
-            constants.offsets[i] = uint32_t(bytes * i);
         vkCmdPushConstants(r->command, r->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
                            &constants);
         vkCmdDispatch(r->command, rows, batch, 1);
