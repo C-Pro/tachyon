@@ -19,6 +19,7 @@ impl Architecture {
 
 pub const QWEN4: &[Architecture] = &[Architecture::Qwen4];
 pub const MLX: &[Architecture] = &[Architecture::Qwen4, Architecture::Zaya];
+pub const TORCH: &[Architecture] = &[Architecture::Qwen4, Architecture::Zaya];
 
 pub fn identify<'a>(
     names: impl Iterator<Item = &'a str>,
@@ -71,6 +72,7 @@ mod tests {
         }
         let cfg = json!({"architectures": ["ZayaForCausalLM"]});
         assert_eq!(require(&cfg, MLX).unwrap(), Architecture::Zaya);
+        assert_eq!(require(&cfg, TORCH).unwrap(), Architecture::Zaya);
         let error = require(&cfg, QWEN4).unwrap_err();
         let (_, choices) = error.split_once("supported: ").unwrap();
         assert!(choices.contains("Qwen4MoeForConditionalGeneration"));

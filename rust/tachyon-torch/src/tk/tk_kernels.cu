@@ -25,7 +25,9 @@ constexpr int NH = 16, NKV = 2, HDIM = 256, ROPE = 64;
 constexpr int QW_ROW = 2 * HDIM;            // q and its gate, per head
 constexpr int ATT_K = NH * QW_ROW;          // 8192: the k rows start here
 constexpr int ATT_V = ATT_K + NKV * HDIM;   // 8704
+constexpr int ATT_IN = ATT_V + NKV * HDIM;  // 9216: one row of q | k | v
 constexpr int E = 256, TOPK = 8, FF = 512, SLOTS = TOPK + 1;
+constexpr int REC = NV * DV * DK;           // one deltanet layer's recurrent state
 
 __device__ __forceinline__ float neg_inf() { return bitsf(0xff800000u); }
 
@@ -98,30 +100,39 @@ __device__ __forceinline__ void qmv_acc(
       qv[i] = ld4(q[i] + (size_t)c * 4);
       sv[i] = sb[i][c >> 1];
     }
+    // Word by word, every row: one row's eight x values live at a time, and
+    // each row's sums run in the same order whatever R is.
+    float d[R][NR];
+    float xs[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      float d[NR];
+      xs[r] = 0.0f;
 #pragma unroll
       for (int i = 0; i < NR; ++i) {
-        d[i] = 0.0f;
+        d[r][i] = 0.0f;
       }
-      float xs = 0.0f;
+    }
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
+    for (int e = 0; e < 4; ++e) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
         float xv[8];
         x.load8(r, c * 4 + e, xv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          xs += xv[j];
+          xs[r] += xv[j];
         }
 #pragma unroll
         for (int i = 0; i < NR; ++i) {
-          d[i] += qdot8(word(qv[i], e), xv);
+          d[r][i] += qdot8(word(qv[i], e), xv);
         }
       }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
 #pragma unroll
       for (int i = 0; i < NR; ++i) {
-        acc[r][i] += sb_scale(sv[i]) * d[i] + sb_bias(sv[i]) * xs;
+        acc[r][i] += sb_scale(sv[i]) * d[r][i] + sb_bias(sv[i]) * xs[r];
       }
     }
   }
@@ -167,12 +178,13 @@ __global__ __launch_bounds__(kBlock) void k_embed(
 }
 
 // ---------------------------------------------------------------------------
-// hyper-connection input mix (decode, one row)
+// hyper-connection input mix (grid.y = token row)
 
-// kHcRows rows per block. Thread t owns the 32-value chunk t of the 8192-wide
-// row (HS / 32 == kBlock): it loads its part of h once, takes the stream RMS
-// from one block reduction, normalizes in registers, and adds its chunk's
-// share of every row; the rows' sums then go through the block.
+// kHcRows weight rows per block. Thread t owns the 32-value chunk t of the
+// 8192-wide row (HS / 32 == kBlock): it loads its part of h once, takes the
+// stream RMS from one block reduction, normalizes in registers, and adds its
+// chunk's share of every weight row; the sums then go through the block. The
+// weight is 1 MB, so the token rows after the first read it from L2.
 constexpr int kHcRows = 2;
 
 __global__ __launch_bounds__(kBlock) void k_hc_down(
@@ -184,6 +196,13 @@ __global__ __launch_bounds__(kBlock) void k_hc_down(
   __shared__ float red[kWarps];
   __shared__ float rs[HC];
   __shared__ float part[kWarps][kHcRows];
+  {
+    const int r = bidy();
+    h += (size_t)r * HS;
+    low += (size_t)r * LOWRANK;
+    inject = inject != nullptr ? inject + (size_t)r * HC : nullptr;
+    rstd_out += (size_t)r * HC;
+  }
   const int t = tid();
   const int warp = t / TK_WARP;
   const int lane = t % TK_WARP;
@@ -265,6 +284,13 @@ __global__ __launch_bounds__(kBlock) void k_hc_up_mix(
     QW w, const uint16_t* low, const uint16_t* h, const uint16_t* nw, const float* rstd,
     uint16_t* mixed) {
   constexpr int LG = 8;
+  {
+    const int r = bidy();
+    low += (size_t)r * LOWRANK;
+    h += (size_t)r * HS;
+    rstd += (size_t)r * HC;
+    mixed += (size_t)r * D;
+  }
   const int lane = tid() % LG;
   const int j = bidx() * (kBlock / LG) + tid() / LG;
   const uint32_t* q[HC];
@@ -291,10 +317,15 @@ __global__ __launch_bounds__(kBlock) void k_hc_up_mix(
 // ---------------------------------------------------------------------------
 // gated deltanet
 
-// LG 16, two rows per group, 32 rows per block. Rows below CONVC go through
-// the depthwise causal conv (4 taps, the state shifts in place) and silu.
+// LG 16, two weight rows per group, 32 per block, over R token rows x [R, 2048]
+// (the weights are read once for all of them). Outputs below CONVC go through
+// the depthwise causal conv (4 taps over the 3 state rows and the R new ones)
+// and silu: out [R, GIN]. Without `trace` the state becomes the last 3 conv
+// input rows; with it the state is left as it is and the 3 + R conv input
+// rows go to trace [3 + R, CONVC], from which a rollback takes any 3.
+template <int R>
 __global__ __launch_bounds__(kBlock) void k_gdn_in(
-    QW w, const uint16_t* x, uint16_t* cs, const float* cw, uint16_t* out) {
+    QW w, const uint16_t* x, uint16_t* cs, const float* cw, uint16_t* out, uint16_t* trace) {
   constexpr int LG = 16, NR = 2;
   const int lane = tid() % LG;
   const int g = bidx() * (kBlock / LG) + tid() / LG;
@@ -306,8 +337,8 @@ __global__ __launch_bounds__(kBlock) void k_gdn_in(
     q[i] = qrow<D>(w, row);
     sb[i] = sbrow<D>(w, row);
   }
-  float acc[1][NR];
-  qmv_acc<D, LG, NR, 1>(XRow{x, D}, q, sb, lane, acc);
+  float acc[R][NR];
+  qmv_acc<D, LG, NR, R>(XRow{x, D}, q, sb, lane, acc);
   if (lane != 0) {
     return;
   }
@@ -317,30 +348,52 @@ __global__ __launch_bounds__(kBlock) void k_gdn_in(
     if (n >= GIN) {
       continue;
     }
-    const float y = rbf(acc[0][i]);
     if (n < CONVC) {
-      const float i0 = bf(cs[n]);
-      const float i1 = bf(cs[CONVC + n]);
-      const float i2 = bf(cs[2 * CONVC + n]);
-      float a = mul_rn(i0, cw[n * 4 + 0]);
-      a = add_rn(a, mul_rn(i1, cw[n * 4 + 1]));
-      a = add_rn(a, mul_rn(i2, cw[n * 4 + 2]));
-      a = add_rn(a, mul_rn(y, cw[n * 4 + 3]));
-      out[n] = tobf(silu(rbf(a)));
-      cs[n] = cs[CONVC + n];
-      cs[CONVC + n] = cs[2 * CONVC + n];
-      cs[2 * CONVC + n] = tobf(y);
+      float seq[3 + R];
+      seq[0] = bf(cs[n]);
+      seq[1] = bf(cs[CONVC + n]);
+      seq[2] = bf(cs[2 * CONVC + n]);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        seq[3 + r] = rbf(acc[r][i]);
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        float a = mul_rn(seq[r], cw[n * 4 + 0]);
+        a = add_rn(a, mul_rn(seq[r + 1], cw[n * 4 + 1]));
+        a = add_rn(a, mul_rn(seq[r + 2], cw[n * 4 + 2]));
+        a = add_rn(a, mul_rn(seq[r + 3], cw[n * 4 + 3]));
+        out[(size_t)r * GIN + n] = tobf(silu(rbf(a)));
+      }
+      if (trace != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 3 + R; ++j) {
+          trace[(size_t)j * CONVC + n] = tobf(seq[j]);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          cs[j * CONVC + n] = tobf(seq[R + j]);
+        }
+      }
     } else {
-      out[n] = tobf(y);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        out[(size_t)r * GIN + n] = tobf(rbf(acc[r][i]));
+      }
     }
   }
 }
 
-// One block per value head. 32 lanes share a state row (4 columns each) and
-// a thread walks 16 rows of the head.
+// One block per value head, the token rows gin [rows, GIN] one after another.
+// 32 lanes share a state row (4 columns each) and a thread holds 16 rows of
+// the head in registers across the token rows. Without `trace` the state
+// after the last row is written back to rec; with it rec is left as it is and
+// the state after row r goes to trace[r] ([rows, NV, DV, DK]), from which a
+// rollback takes the one after the last accepted row. o [rows, VALD].
 __global__ __launch_bounds__(kBlock) void k_gdn_rec(
     const uint16_t* gin, float* rec, const float* neg_a, const uint16_t* dt_bias,
-    const uint16_t* norm_w, float eps, int gate_silu, uint16_t* o) {
+    const uint16_t* norm_w, float eps, int gate_silu, int rows, float* trace, uint16_t* o) {
   __shared__ float sq[DK];
   __shared__ float sk[DK];
   __shared__ float sy[DV];
@@ -353,88 +406,111 @@ __global__ __launch_bounds__(kBlock) void k_gdn_rec(
   const float inv = 0.08838834764831845f;
   const float inv2 = 0.0078125f;
   const float eps_qk = 7.8125e-9f;
-  float qv = 0.0f, kv = 0.0f;
-  if (t < DK) {
-    qv = bf(gin[kh * DK + t]);
-    kv = bf(gin[KEYD + kh * DK + t]);
-  }
-  const float rq = rsq(block_sum(qv * qv, red) / (float)DK + eps_qk);
-  const float rk = rsq(block_sum(kv * kv, red) / (float)DK + eps_qk);
-  if (t < DK) {
-    sq[t] = rbf(rbf(qv * rq) * inv2);
-    sk[t] = rbf(rbf(kv * rk) * inv);
-  }
-  sync();
-
-  const float beta = rbf(sigmoid(bf(gin[CONVC + VALD + hv])));
-  const float av = rbf(bf(gin[CONVC + VALD + NV + hv]) + bf(dt_bias[hv]));
-  const float sp = rbf(softplus(av));
-  const float gdec = ex(mul_rn(neg_a[hv], sp));
 
   // 32 lanes span one state row (128 f32 = 512 bytes, 4 columns a lane);
-  // a thread walks RPT rows, RSTEP apart.
+  // a thread holds RPT rows, RSTEP apart.
   constexpr int RPI = TK_WARP / 32;          // rows per warp instruction
   constexpr int RPT = DV / (kWarps * RPI);   // rows per thread: 16
   constexpr int RSTEP = kWarps * RPI;
   const int lane = t % TK_WARP;
   const int c4 = (lane % 32) * 4;
   const int i0 = (t / TK_WARP) * RPI + lane / 32;
-  float kq[4], kk[4];
+  const size_t head = (size_t)hv * DV * DK + c4;
+  float st[RPT][4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    kq[j] = sq[c4 + j];
-    kk[j] = sk[c4 + j];
-  }
-  float* base = rec + (size_t)hv * DV * DK + c4;
-  float ysq = 0.0f;
-#pragma unroll 4
   for (int u = 0; u < RPT; ++u) {
-    const int i = i0 + u * RSTEP;
-    float* p = base + (size_t)i * DK;
-    const U4 v4 = ld4(p);
-    float s[4] = {bitsf(v4.x), bitsf(v4.y), bitsf(v4.z), bitsf(v4.w)};
-    float kvm = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      s[j] = mul_rn(s[j], gdec);
-      kvm += s[j] * kk[j];
-    }
-    kvm = group_sum<32>(kvm);
-    const float vi = bf(gin[2 * KEYD + hv * DV + i]);
-    const float delta = mul_rn(sub_rn(vi, kvm), beta);
-    float y = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      s[j] = add_rn(s[j], mul_rn(delta, kk[j]));
-      y += s[j] * kq[j];
-    }
-    y = group_sum<32>(y);
-    U4 o4;
-    o4.x = fbits(s[0]);
-    o4.y = fbits(s[1]);
-    o4.z = fbits(s[2]);
-    o4.w = fbits(s[3]);
-    *reinterpret_cast<U4*>(p) = o4;
-    const float yb = rbf(y);
-    if (c4 == 0) {
-      sy[i] = yb;
-      ysq += yb * yb;
-    }
+    const U4 v4 = ld4(rec + head + (size_t)(i0 + u * RSTEP) * DK);
+    st[u][0] = bitsf(v4.x);
+    st[u][1] = bitsf(v4.y);
+    st[u][2] = bitsf(v4.z);
+    st[u][3] = bitsf(v4.w);
   }
-  const float ry = rsq(block_sum(ysq, red) / (float)DV + eps);
-  if (t < DV) {
-    const float yb = sy[t];
-    const float on = rbf(rbf(yb * ry) * bf(norm_w[t]));
-    const float z = bf(gin[CONVC + hv * DV + t]);
-    const float act = gate_silu ? silu(z) : sigmoid(z);
-    o[hv * DV + t] = tobf(on * act);
+
+  for (int r = 0; r < rows; ++r) {
+    const uint16_t* gr = gin + (size_t)r * GIN;
+    float qv = 0.0f, kv = 0.0f;
+    if (t < DK) {
+      qv = bf(gr[kh * DK + t]);
+      kv = bf(gr[KEYD + kh * DK + t]);
+    }
+    const float rq = rsq(block_sum(qv * qv, red) / (float)DK + eps_qk);
+    const float rk = rsq(block_sum(kv * kv, red) / (float)DK + eps_qk);
+    if (t < DK) {
+      sq[t] = rbf(rbf(qv * rq) * inv2);
+      sk[t] = rbf(rbf(kv * rk) * inv);
+    }
+    sync();
+
+    const float beta = rbf(sigmoid(bf(gr[CONVC + VALD + hv])));
+    const float av = rbf(bf(gr[CONVC + VALD + NV + hv]) + bf(dt_bias[hv]));
+    const float sp = rbf(softplus(av));
+    const float gdec = ex(mul_rn(neg_a[hv], sp));
+
+    float kq[4], kk[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      kq[j] = sq[c4 + j];
+      kk[j] = sk[c4 + j];
+    }
+    float ysq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < RPT; ++u) {
+      const int i = i0 + u * RSTEP;
+      float(&s)[4] = st[u];
+      float kvm = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        s[j] = mul_rn(s[j], gdec);
+        kvm += s[j] * kk[j];
+      }
+      kvm = group_sum<32>(kvm);
+      const float vi = bf(gr[2 * KEYD + hv * DV + i]);
+      const float delta = mul_rn(sub_rn(vi, kvm), beta);
+      float y = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        s[j] = add_rn(s[j], mul_rn(delta, kk[j]));
+        y += s[j] * kq[j];
+      }
+      y = group_sum<32>(y);
+      const float yb = rbf(y);
+      if (c4 == 0) {
+        sy[i] = yb;
+        ysq += yb * yb;
+      }
+    }
+    float* dst = trace != nullptr ? trace + (size_t)r * REC : (r == rows - 1 ? rec : nullptr);
+    if (dst != nullptr) {
+#pragma unroll
+      for (int u = 0; u < RPT; ++u) {
+        U4 o4;
+        o4.x = fbits(st[u][0]);
+        o4.y = fbits(st[u][1]);
+        o4.z = fbits(st[u][2]);
+        o4.w = fbits(st[u][3]);
+        *reinterpret_cast<U4*>(dst + head + (size_t)(i0 + u * RSTEP) * DK) = o4;
+      }
+    }
+    const float ry = rsq(block_sum(ysq, red) / (float)DV + eps);
+    if (t < DV) {
+      const float yb = sy[t];
+      const float on = rbf(rbf(yb * ry) * bf(norm_w[t]));
+      const float z = bf(gr[CONVC + hv * DV + t]);
+      const float act = gate_silu ? silu(z) : sigmoid(z);
+      o[(size_t)r * VALD + hv * DV + t] = tobf(on * act);
+    }
+    // sq, sk and sy are rewritten by the next row.
+    sync();
   }
 }
 
 // ---------------------------------------------------------------------------
 // projections back into the hyper streams
 
-// LG 32, one row per group, 8 rows per block; W [2048, 4096].
+// LG 32, one weight row per group, 8 per block; W [2048, 4096] over R token
+// rows x [R, 4096], each added into its own streams h [R, HS] scaled by its
+// inject [R, 4].
+template <int R>
 __global__ __launch_bounds__(kBlock) void k_out_inject(
     QW w, const uint16_t* x, const uint16_t* inject, uint16_t* h) {
   constexpr int LG = 32, K = 4096;
@@ -442,19 +518,24 @@ __global__ __launch_bounds__(kBlock) void k_out_inject(
   const int n = bidx() * (kBlock / LG) + tid() / LG;
   const uint32_t* q[1] = {qrow<K>(w, n)};
   const uint32_t* sb[1] = {sbrow<K>(w, n)};
-  float acc[1][1];
-  qmv_acc<K, LG, 1, 1>(XRow{x, K}, q, sb, lane, acc);
+  float acc[R][1];
+  qmv_acc<K, LG, 1, R>(XRow{x, K}, q, sb, lane, acc);
   if (lane == 0) {
-    const float y = rbf(acc[0][0]);
 #pragma unroll
-    for (int s = 0; s < HC; ++s) {
-      const int at = s * D + n;
-      h[at] = tobf(bf(h[at]) + rbf(y * bf(inject[s])));
+    for (int r = 0; r < R; ++r) {
+      const float y = rbf(acc[r][0]);
+#pragma unroll
+      for (int s = 0; s < HC; ++s) {
+        const size_t at = (size_t)r * HS + s * D + n;
+        h[at] = tobf(bf(h[at]) + rbf(y * bf(inject[r * HC + s])));
+      }
     }
   }
 }
 
-// LG 16, two rows per group, 32 rows per block; W [n, 2048].
+// LG 16, two weight rows per group, 32 per block; W [n, 2048] over R token
+// rows: y [R, n].
+template <int R>
 __global__ __launch_bounds__(kBlock) void k_qmv_2048(QW w, int n, const uint16_t* x, uint16_t* y) {
   constexpr int LG = 16, NR = 2;
   const int lane = tid() % LG;
@@ -467,13 +548,16 @@ __global__ __launch_bounds__(kBlock) void k_qmv_2048(QW w, int n, const uint16_t
     q[i] = qrow<D>(w, row);
     sb[i] = sbrow<D>(w, row);
   }
-  float acc[1][NR];
-  qmv_acc<D, LG, NR, 1>(XRow{x, D}, q, sb, lane, acc);
+  float acc[R][NR];
+  qmv_acc<D, LG, NR, R>(XRow{x, D}, q, sb, lane, acc);
   if (lane == 0) {
 #pragma unroll
-    for (int i = 0; i < NR; ++i) {
-      if (g * NR + i < n) {
-        y[g * NR + i] = tobf(acc[0][i]);
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+      for (int i = 0; i < NR; ++i) {
+        if (g * NR + i < n) {
+          y[(size_t)r * n + g * NR + i] = tobf(acc[r][i]);
+        }
       }
     }
   }
@@ -528,12 +612,18 @@ __device__ __forceinline__ void ld_bf(const uint16_t* p, float (&v)[DPL]) {
   }
 }
 
-// Single-token attention split over positions (flash decoding): grid (head,
-// chunk of kAttnChunk positions), one thread per head dimension. The scratch
-// holds the raw scores [NH, cap], each chunk's (max, sum of exp) [NH, nsplit, 2]
-// and each chunk's weighted values [NH, nsplit, HDIM]. The softmax weights are
-// rounded to bf16 over the global max and sum, as ATen's softmax would.
+// Attention split over positions (flash decoding): grid (head, chunk of
+// kAttnChunk positions, token row), one thread per head dimension. Token row
+// r sits at position pos[0] + r and attends to positions 0 ..= its own. Each
+// row has attn_scratch_floats(cap) floats of scratch: the raw scores [NH,
+// cap], each chunk's (max, sum of exp) [NH, nsplit, 2] and each chunk's
+// weighted values [NH, nsplit, HDIM]. The softmax weights are rounded to bf16
+// over the global max and sum, as ATen's softmax would.
 constexpr int kAttnChunk = 128;
+
+__device__ __forceinline__ size_t attn_row_floats(int cap) {
+  return (size_t)NH * cap + (size_t)NH * (cap / kAttnChunk) * (2 + HDIM);
+}
 
 __device__ __forceinline__ float* attn_ml(float* scratch, int cap) {
   return scratch + (size_t)NH * cap;
@@ -543,12 +633,32 @@ __device__ __forceinline__ float* attn_o(float* scratch, int cap) {
   return scratch + (size_t)NH * cap + (size_t)NH * (cap / kAttnChunk) * 2;
 }
 
-// q/k norm and RoPE, the new K/V row into the caches (chunk 0 of the first
-// head of each KV group), the chunk's scores and its (max, sum of exp).
+// The new K/V rows of several tokens: k norm and RoPE, both into the caches.
+// grid (KV head, token row).
+__global__ __launch_bounds__(kBlock) void k_attn_kv(
+    const uint16_t* qkv, const uint16_t* kn, uint16_t* kc, uint16_t* vc, int cap,
+    const int64_t* pos0, const float* inv_freq, float eps) {
+  __shared__ float sx[HDIM];
+  __shared__ float red[kWarps];
+  const int g = bidx();
+  const int r = bidy();
+  const int t = tid();
+  const int pos = (int)pos0[0] + r;
+  const uint16_t* qr = qkv + (size_t)r * ATT_IN;
+  const float kt = norm_rope(bf(qr[ATT_K + g * HDIM + t]), kn, eps, (float)pos, inv_freq, sx, red);
+  kc[((size_t)g * cap + pos) * HDIM + t] = tobf(kt);
+  vc[((size_t)g * cap + pos) * HDIM + t] = qr[ATT_V + g * HDIM + t];
+}
+
+// q norm and RoPE, the chunk's scores and its (max, sum of exp). With
+// `own_kv` (one token row) the block also takes the token's k and writes its
+// K/V row (chunk 0 of the first head of each KV group), using its own k for
+// its own position; without, k_attn_kv wrote the rows beforehand. Either way
+// the score of a position sees the same bf16 k.
 __global__ __launch_bounds__(kBlock) void k_attn_scores(
     const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn, uint16_t* kc,
-    uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq, float eps,
-    float* scratch) {
+    uint16_t* vc, int cap, const int64_t* pos0, const float* inv_freq, float eps,
+    int own_kv, float* scratch) {
   constexpr int DPL = HDIM / TK_WARP;
   static_assert(kBlock == HDIM, "one thread per head dimension");
   __shared__ float sx[HDIM];
@@ -557,21 +667,26 @@ __global__ __launch_bounds__(kBlock) void k_attn_scores(
   __shared__ float red[kWarps];
   const int hq = bidx();
   const int sp = bidy();
+  const int r = bidz();
   const int g = hq / (NH / NKV);
   const int t = tid();
-  const int pos = (int)ctl[1];
+  const int pos = (int)pos0[0] + r;
   const int p0 = sp * kAttnChunk;
   if (p0 > pos) {
     return;
   }
   const float posf = (float)pos;
+  qkv += (size_t)r * ATT_IN;
+  scratch += (size_t)r * attn_row_floats(cap);
 
   sq[t] = norm_rope(bf(qkv[hq * QW_ROW + t]), qn, eps, posf, inv_freq, sx, red);
-  const float kt = norm_rope(bf(qkv[ATT_K + g * HDIM + t]), kn, eps, posf, inv_freq, sx, red);
-  sk[t] = kt;
-  if (sp == 0 && hq % (NH / NKV) == 0) {
-    kc[((size_t)g * cap + pos) * HDIM + t] = tobf(kt);
-    vc[((size_t)g * cap + pos) * HDIM + t] = tobf(bf(qkv[ATT_V + g * HDIM + t]));
+  if (own_kv) {
+    const float kt = norm_rope(bf(qkv[ATT_K + g * HDIM + t]), kn, eps, posf, inv_freq, sx, red);
+    sk[t] = kt;
+    if (sp == 0 && hq % (NH / NKV) == 0) {
+      kc[((size_t)g * cap + pos) * HDIM + t] = tobf(kt);
+      vc[((size_t)g * cap + pos) * HDIM + t] = tobf(bf(qkv[ATT_V + g * HDIM + t]));
+    }
   }
   sync();
 
@@ -588,7 +703,7 @@ __global__ __launch_bounds__(kBlock) void k_attn_scores(
   float mx = neg_inf();
   for (int p = p0 + warp; p < p1; p += kWarps) {
     float kd[DPL];
-    if (p == pos) {
+    if (own_kv && p == pos) {
 #pragma unroll
       for (int i = 0; i < DPL; ++i) {
         kd[i] = sk[lane * DPL + i];
@@ -623,20 +738,22 @@ __global__ __launch_bounds__(kBlock) void k_attn_scores(
 
 // The chunk's softmax weights over the global max and sum, times V.
 __global__ __launch_bounds__(kBlock) void k_attn_values(
-    const uint16_t* vc, int cap, const int64_t* ctl, float* scratch) {
+    const uint16_t* vc, int cap, const int64_t* pos0, float* scratch) {
   constexpr int DPL = HDIM / TK_WARP;
   __shared__ float red[kWarps];
   __shared__ float part[kWarps][HDIM];
   const int hq = bidx();
   const int sp = bidy();
+  const int r = bidz();
   const int nsplit = cap / kAttnChunk;
   const int g = hq / (NH / NKV);
   const int t = tid();
-  const int pos = (int)ctl[1];
+  const int pos = (int)pos0[0] + r;
   const int p0 = sp * kAttnChunk;
   if (p0 > pos) {
     return;
   }
+  scratch += (size_t)r * attn_row_floats(cap);
   const int used = pos / kAttnChunk + 1;
   const float* ml = attn_ml(scratch, cap) + (size_t)hq * nsplit * 2;
   float mloc = neg_inf();
@@ -681,19 +798,21 @@ __global__ __launch_bounds__(kBlock) void k_attn_values(
   attn_o(scratch, cap)[((size_t)hq * nsplit + sp) * HDIM + t] = o;
 }
 
-// The chunks summed, times sigmoid(gate): grid (head).
+// The chunks summed, times sigmoid(gate): grid (head, 1, token row).
 __global__ __launch_bounds__(kBlock) void k_attn_out(
-    const uint16_t* qkv, int cap, const int64_t* ctl, float* scratch, uint16_t* out) {
+    const uint16_t* qkv, int cap, const int64_t* pos0, float* scratch, uint16_t* out) {
   const int hq = bidx();
+  const int r = bidz();
   const int t = tid();
-  const int used = (int)ctl[1] / kAttnChunk + 1;
+  const int used = ((int)pos0[0] + r) / kAttnChunk + 1;
+  scratch += (size_t)r * attn_row_floats(cap);
   const float* po = attn_o(scratch, cap) + (size_t)hq * (cap / kAttnChunk) * HDIM;
   float o = 0.0f;
   for (int i = 0; i < used; ++i) {
     o += po[(size_t)i * HDIM + t];
   }
-  const float gate = rbf(sigmoid(bf(qkv[hq * QW_ROW + HDIM + t])));
-  out[hq * HDIM + t] = tobf(rbf(o) * gate);
+  const float gate = rbf(sigmoid(bf(qkv[(size_t)r * ATT_IN + hq * QW_ROW + HDIM + t])));
+  out[(size_t)r * NH * HDIM + hq * HDIM + t] = tobf(rbf(o) * gate);
 }
 
 // ---------------------------------------------------------------------------
@@ -889,8 +1008,8 @@ __global__ __launch_bounds__(kBlock) void k_moe_down(
   if (inject != nullptr) {
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
-      const int at = s * D + n;
-      h[at] = tobf(bf(h[at]) + rbf(y * bf(inject[s])));
+      const size_t at = (size_t)r * HS + s * D + n;
+      h[at] = tobf(bf(h[at]) + rbf(y * bf(inject[r * HC + s])));
     }
   } else {
     out[(size_t)r * D + n] = tobf(y);
@@ -907,11 +1026,14 @@ __device__ __forceinline__ unsigned long long amax_key(float f, int n) {
   return ((unsigned long long)ord << 32) | (unsigned long long)(0xffffffffu - (uint32_t)n);
 }
 
-// LG 16, two rows per group, 32 rows per block.
+// LG 16, two vocabulary rows per group, 32 per block, over R token rows x [R,
+// 2048] (the 250 MB weight is read once for all of them). logits [R, vocab]
+// when not null; row r's argmax key folds into amax[r].
+template <int R>
 __global__ __launch_bounds__(kBlock) void k_lm_head(
     QW w, int vocab, const uint16_t* x, float* logits, unsigned long long* amax) {
   constexpr int LG = 16, NR = 2;
-  __shared__ unsigned long long best[kBlock / LG];
+  __shared__ unsigned long long best[R][kBlock / LG];
   const int lane = tid() % LG;
   const int grp = tid() / LG;
   const int g = bidx() * (kBlock / LG) + grp;
@@ -923,36 +1045,99 @@ __global__ __launch_bounds__(kBlock) void k_lm_head(
     q[i] = qrow<D>(w, row);
     sb[i] = sbrow<D>(w, row);
   }
-  float acc[1][NR];
-  qmv_acc<D, LG, NR, 1>(XRow{x, D}, q, sb, lane, acc);
+  float acc[R][NR];
+  qmv_acc<D, LG, NR, R>(XRow{x, D}, q, sb, lane, acc);
   if (lane == 0) {
-    unsigned long long b = 0ull;
 #pragma unroll
-    for (int i = 0; i < NR; ++i) {
-      const int n = g * NR + i;
-      if (n < vocab) {
-        const float l = rbf(acc[0][i]);
-        logits[n] = l;
-        const unsigned long long k = amax_key(l, n);
-        b = k > b ? k : b;
+    for (int r = 0; r < R; ++r) {
+      unsigned long long b = 0ull;
+#pragma unroll
+      for (int i = 0; i < NR; ++i) {
+        const int n = g * NR + i;
+        if (n < vocab) {
+          const float l = rbf(acc[r][i]);
+          if (logits != nullptr) {
+            logits[(size_t)r * vocab + n] = l;
+          }
+          const unsigned long long k = amax_key(l, n);
+          b = k > b ? k : b;
+        }
       }
+      best[r][grp] = b;
     }
-    best[grp] = b;
   }
   sync();
-  if (tid() == 0) {
+  if (tid() < R) {
     unsigned long long b = 0ull;
 #pragma unroll
     for (int i = 0; i < kBlock / LG; ++i) {
-      b = best[i] > b ? best[i] : b;
+      b = best[tid()][i] > b ? best[tid()][i] : b;
     }
-    atomic_max_u64(amax, b);
+    atomic_max_u64(amax + tid(), b);
   }
 }
 
-__global__ void k_amax_index(const unsigned long long* amax, int64_t* out) {
-  if (tid() == 0) {
-    out[0] = (int64_t)(0xffffffffu - (uint32_t)(amax[0] & 0xffffffffull));
+// Row r's index out of its key, which is cleared for the next lm_head.
+__global__ void k_amax_index(unsigned long long* amax, int rows, int64_t* out) {
+  const int r = tid();
+  if (r < rows) {
+    out[r] = (int64_t)(0xffffffffu - (uint32_t)(amax[r] & 0xffffffffull));
+    amax[r] = 0ull;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// speculative decoding
+
+// The verify pass's verdict: how many drafts toks[1..k) the greedy tokens ys
+// agree with (a prefix), then out = [accepted, ys...]; the positions of the
+// MTP head's chained rows after the accepted one go to chain_pos [k - 2].
+__global__ void k_spec_accept(
+    const int64_t* toks, const int64_t* ys, int k, const int64_t* pos, int64_t* out,
+    int64_t* chain_pos) {
+  if (tid() != 0) {
+    return;
+  }
+  int a = 0;
+  while (a < k - 1 && toks[a + 1] == ys[a]) {
+    ++a;
+  }
+  out[0] = a;
+  for (int j = 0; j < k; ++j) {
+    out[1 + j] = ys[j];
+  }
+  for (int j = 0; j + 2 < k; ++j) {
+    chain_pos[j] = pos[0] + a + 1 + j;
+  }
+}
+
+// Every deltanet layer back to its state after the accepted row: rec from
+// that row's trace slot, the conv state from the conv input rows after it.
+// grid (REC / 4 / kBlock, layers).
+__global__ __launch_bounds__(kBlock) void k_gdn_rollback(GdnRoll a, const int64_t* accepted) {
+  const int l = bidy();
+  const int64_t acc = accepted[0];
+  const size_t i = (size_t)bidx() * kBlock + tid();
+  const float* rs = a.rec_trace[l] + (size_t)acc * REC;
+  *reinterpret_cast<U4*>(a.rec[l] + i * 4) = ld4(rs + i * 4);
+  if (i < (size_t)3 * CONVC / 8) {
+    const uint16_t* cs = a.conv_trace[l] + (size_t)(acc + 1) * CONVC;
+    *reinterpret_cast<U4*>(a.conv[l] + i * 8) = ld4(cs + i * 8);
+  }
+}
+
+// Row `idx[0]` of src [rows, n] (bf16, n a multiple of 8) into dst [n], and
+// ids[idx[0]] into id_out[0].
+__global__ __launch_bounds__(kBlock) void k_pick_row(
+    const uint16_t* src, int n, const int64_t* ids, const int64_t* idx, uint16_t* dst,
+    int64_t* id_out) {
+  const int64_t r = idx[0];
+  const int i = bidx() * kBlock + tid();
+  if (i < n / 8) {
+    *reinterpret_cast<U4*>(dst + (size_t)i * 8) = ld4(src + (size_t)r * n + (size_t)i * 8);
+  }
+  if (i == 0) {
+    id_out[0] = ids[r];
   }
 }
 
@@ -982,8 +1167,12 @@ __global__ __launch_bounds__(kBlock) void k_dequant(QW w, int64_t row0, int n, i
 struct Dim {
   unsigned x, y, z;
 };
+// Checks what a real launch would: the argument count and each conversion.
 template <class... P, class... A>
-void launch(void (*)(P...), Dim, void*, A&&...) {}
+void launch(void (*)(P...), Dim, void*, A&&...) {
+  static_assert(sizeof...(P) == sizeof...(A), "kernel argument count");
+  static_assert((__is_convertible_to(A, P) && ...), "kernel argument type");
+}
 #define TK_LAUNCH(k, grid, stream, ...) \
   do {                                  \
     launch(k, grid, stream, __VA_ARGS__); \
@@ -1008,6 +1197,24 @@ static const char* status() {
 
 static unsigned blocks(int64_t n, int per) { return (unsigned)((n + per - 1) / per); }
 
+// The row-templated kernels come in one instance per row count 1..kMaxRows.
+#define TK_ROWS(rows, ...)                                    \
+  switch (rows) {                                             \
+    case 1: { constexpr int R = 1; __VA_ARGS__; } break;      \
+    case 2: { constexpr int R = 2; __VA_ARGS__; } break;      \
+    case 3: { constexpr int R = 3; __VA_ARGS__; } break;      \
+    case 4: { constexpr int R = 4; __VA_ARGS__; } break;      \
+    case 5: { constexpr int R = 5; __VA_ARGS__; } break;      \
+    case 6: { constexpr int R = 6; __VA_ARGS__; } break;      \
+    case 7: { constexpr int R = 7; __VA_ARGS__; } break;      \
+    default: return "rows must be 1 to 7";                    \
+  }
+static_assert(kMaxRows == 7, "TK_ROWS lists every row count");
+
+static const char* check_rows(int rows) {
+  return rows >= 1 && rows <= kMaxRows ? nullptr : "rows must be 1 to 7";
+}
+
 const char* embed(
     void* stream, const uint32_t* q, const uint16_t* s, const uint16_t* b, const int64_t* ids,
     int rows, uint16_t* h, unsigned long long* amax) {
@@ -1017,53 +1224,74 @@ const char* embed(
 
 const char* hc_down(
     void* stream, QW w, int n, const uint16_t* h, const uint16_t* nw, float eps, uint16_t* low,
-    uint16_t* inject, float* rstd) {
-  TK_LAUNCH(k_hc_down, (Dim{blocks(n, kHcRows), 1, 1}), stream, w, n, h, nw, eps, low, inject, rstd);
+    uint16_t* inject, float* rstd, int rows) {
+  if (const char* e = check_rows(rows)) {
+    return e;
+  }
+  TK_LAUNCH(k_hc_down, (Dim{blocks(n, kHcRows), (unsigned)rows, 1}), stream, w, n, h, nw, eps, low, inject, rstd);
   return status();
 }
 
 const char* hc_up_mix(
     void* stream, QW w, const uint16_t* low, const uint16_t* h, const uint16_t* nw,
-    const float* rstd, uint16_t* mixed) {
-  TK_LAUNCH(k_hc_up_mix, (Dim{D / (kBlock / 8), 1, 1}), stream, w, low, h, nw, rstd, mixed);
+    const float* rstd, uint16_t* mixed, int rows) {
+  if (const char* e = check_rows(rows)) {
+    return e;
+  }
+  TK_LAUNCH(k_hc_up_mix, (Dim{D / (kBlock / 8), (unsigned)rows, 1}), stream, w, low, h, nw, rstd, mixed);
   return status();
 }
 
 const char* gdn_in(
     void* stream, QW w, const uint16_t* x, uint16_t* conv_state, const float* conv_w,
-    uint16_t* out) {
-  TK_LAUNCH(k_gdn_in, (Dim{blocks(GIN, kBlock / 16 * 2), 1, 1}), stream, w, x, conv_state, conv_w, out);
+    uint16_t* out, int rows, uint16_t* conv_trace) {
+  TK_ROWS(rows, TK_LAUNCH(k_gdn_in<R>, (Dim{blocks(GIN, kBlock / 16 * 2), 1, 1}), stream, w, x, conv_state,
+                          conv_w, out, conv_trace));
   return status();
 }
 
 const char* gdn_rec(
     void* stream, const uint16_t* gin, float* rec, const float* neg_a, const uint16_t* dt_bias,
-    const uint16_t* norm_w, float eps, int gate_silu, uint16_t* o) {
-  TK_LAUNCH(k_gdn_rec, (Dim{NV, 1, 1}), stream, gin, rec, neg_a, dt_bias, norm_w, eps, gate_silu, o);
+    const uint16_t* norm_w, float eps, int gate_silu, uint16_t* o, int rows, float* rec_trace) {
+  if (const char* e = check_rows(rows)) {
+    return e;
+  }
+  TK_LAUNCH(k_gdn_rec, (Dim{NV, 1, 1}), stream, gin, rec, neg_a, dt_bias, norm_w, eps, gate_silu, rows,
+            rec_trace, o);
   return status();
 }
 
-const char* out_inject(void* stream, QW w, const uint16_t* x, const uint16_t* inject, uint16_t* h) {
-  TK_LAUNCH(k_out_inject, (Dim{D / (kBlock / 32), 1, 1}), stream, w, x, inject, h);
+const char* out_inject(
+    void* stream, QW w, const uint16_t* x, const uint16_t* inject, uint16_t* h, int rows) {
+  TK_ROWS(rows, TK_LAUNCH(k_out_inject<R>, (Dim{D / (kBlock / 32), 1, 1}), stream, w, x, inject, h));
   return status();
 }
 
-const char* qmv_2048(void* stream, QW w, int n, const uint16_t* x, uint16_t* y) {
-  TK_LAUNCH(k_qmv_2048, (Dim{blocks(n, kBlock / 16 * 2), 1, 1}), stream, w, n, x, y);
+const char* qmv_2048(void* stream, QW w, int n, const uint16_t* x, uint16_t* y, int rows) {
+  TK_ROWS(rows, TK_LAUNCH(k_qmv_2048<R>, (Dim{blocks(n, kBlock / 16 * 2), 1, 1}), stream, w, n, x, y));
   return status();
 }
 
 const char* attn_core(
     void* stream, const uint16_t* qkv, const uint16_t* qn, const uint16_t* kn, uint16_t* kc,
-    uint16_t* vc, int cap, const int64_t* ctl, const float* inv_freq, float eps, float* scratch,
-    uint16_t* out) {
+    uint16_t* vc, int cap, const int64_t* pos, const float* inv_freq, float eps, float* scratch,
+    uint16_t* out, int rows) {
   if (cap <= 0 || cap % kAttnChunk != 0) {
     return "attn_core: cap must be a positive multiple of 128";
   }
+  if (const char* e = check_rows(rows)) {
+    return e;
+  }
   const unsigned ns = (unsigned)(cap / kAttnChunk);
-  TK_LAUNCH(k_attn_scores, (Dim{NH, ns, 1}), stream, qkv, qn, kn, kc, vc, cap, ctl, inv_freq, eps, scratch);
-  TK_LAUNCH(k_attn_values, (Dim{NH, ns, 1}), stream, vc, cap, ctl, scratch);
-  TK_LAUNCH(k_attn_out, (Dim{NH, 1, 1}), stream, qkv, cap, ctl, scratch, out);
+  const unsigned nr = (unsigned)rows;
+  const int own_kv = rows == 1 ? 1 : 0;
+  if (!own_kv) {
+    TK_LAUNCH(k_attn_kv, (Dim{NKV, nr, 1}), stream, qkv, kn, kc, vc, cap, pos, inv_freq, eps);
+  }
+  TK_LAUNCH(k_attn_scores, (Dim{NH, ns, nr}), stream, qkv, qn, kn, kc, vc, cap, pos, inv_freq, eps, own_kv,
+            scratch);
+  TK_LAUNCH(k_attn_values, (Dim{NH, ns, nr}), stream, vc, cap, pos, scratch);
+  TK_LAUNCH(k_attn_out, (Dim{NH, 1, nr}), stream, qkv, cap, pos, scratch, out);
   return status();
 }
 
@@ -1094,13 +1322,49 @@ const char* moe_down(
 }
 
 const char* lm_head(
-    void* stream, QW w, int vocab, const uint16_t* x, float* logits, unsigned long long* amax) {
-  TK_LAUNCH(k_lm_head, (Dim{blocks(vocab, kBlock / 16 * 2), 1, 1}), stream, w, vocab, x, logits, amax);
+    void* stream, QW w, int vocab, const uint16_t* x, float* logits, unsigned long long* amax,
+    int rows) {
+  TK_ROWS(rows, TK_LAUNCH(k_lm_head<R>, (Dim{blocks(vocab, kBlock / 16 * 2), 1, 1}), stream, w, vocab, x,
+                          logits, amax));
   return status();
 }
 
-const char* amax_index(void* stream, const unsigned long long* amax, int64_t* out) {
-  TK_LAUNCH(k_amax_index, (Dim{1, 1, 1}), stream, amax, out);
+const char* amax_index(void* stream, unsigned long long* amax, int rows, int64_t* out) {
+  if (const char* e = check_rows(rows)) {
+    return e;
+  }
+  TK_LAUNCH(k_amax_index, (Dim{1, 1, 1}), stream, amax, rows, out);
+  return status();
+}
+
+const char* spec_accept(
+    void* stream, const int64_t* toks, const int64_t* ys, int k, const int64_t* pos, int64_t* out,
+    int64_t* chain_pos) {
+  if (const char* e = check_rows(k)) {
+    return e;
+  }
+  TK_LAUNCH(k_spec_accept, (Dim{1, 1, 1}), stream, toks, ys, k, pos, out, chain_pos);
+  return status();
+}
+
+const char* gdn_rollback(void* stream, const GdnRoll& roll, const int64_t* accepted) {
+  if (roll.layers < 0 || roll.layers > kMaxGdnLayers) {
+    return "gdn_rollback: too many deltanet layers";
+  }
+  if (roll.layers == 0) {
+    return nullptr;
+  }
+  TK_LAUNCH(k_gdn_rollback, (Dim{REC / 4 / kBlock, (unsigned)roll.layers, 1}), stream, roll, accepted);
+  return status();
+}
+
+const char* pick_row(
+    void* stream, const uint16_t* src, int n, const int64_t* ids, const int64_t* idx, uint16_t* dst,
+    int64_t* id_out) {
+  if (n <= 0 || n % 8 != 0) {
+    return "pick_row: n must be a positive multiple of 8";
+  }
+  TK_LAUNCH(k_pick_row, (Dim{blocks(n / 8, kBlock), 1, 1}), stream, src, n, ids, idx, dst, id_out);
   return status();
 }
 
