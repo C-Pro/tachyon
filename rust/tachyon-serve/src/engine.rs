@@ -298,7 +298,7 @@ impl CrashInfo {
             backend: self.backend.to_string(),
             model_id: self.model_id.clone(),
             settings,
-            panic: message.to_string(),
+            panic: crate::crash::clip(message, crate::crash::PANIC_BYTES),
             at: crate::crash::now_secs(),
             log: self.log.tail(),
         };
@@ -307,7 +307,8 @@ impl CrashInfo {
             Ok(path) => crate::crash::note(
                 &self.log,
                 format_args!(
-                    "tachyon-engine: crash bundle {} (restart limit {} in {} s)",
+                    "{}: {} (restart limit {} in {} s)",
+                    crate::crash::WRITTEN_LINE,
                     path.display(),
                     policy.max_failures,
                     policy.window.as_secs()
@@ -331,13 +332,29 @@ fn error_text(err: &BackendError) -> String {
     }
 }
 
-/// Why the engine is not serving: `None` means retry after this delay, `Some`
-/// means stay down. Prunes crashes older than the policy window first.
+/// Decide after a crash or a failed load whether to reload: `Some(delay)`
+/// means retry after that delay, `None` means stay down. Prunes crashes older
+/// than the policy window first. An engine that never served fails fast: a
+/// bad checkpoint or a config error does not get better by retrying, and it
+/// is not a crash, so it writes no bundle.
+///
+/// `/ready` is open without a key, so its `detail` carries counters and the
+/// bundle's file name only; the panic text and the full path stay in the
+/// server log and the bundle.
 fn after_crash(
     info: &CrashInfo,
     failures: &mut VecDeque<Instant>,
     message: &str,
+    served: bool,
 ) -> Option<Duration> {
+    if !served {
+        crate::crash::note(
+            &info.log,
+            format_args!("tachyon-engine: the model did not load: {message}"),
+        );
+        info.set_detail("the model did not load; see the server log");
+        return None;
+    }
     let now = Instant::now();
     let policy = *info.policy.lock().unwrap();
     failures.push_back(now);
@@ -347,14 +364,23 @@ fn after_crash(
     {
         failures.pop_front();
     }
+    crate::crash::note(
+        &info.log,
+        format_args!(
+            "tachyon-engine: crash {} of {} in {} s: {message}",
+            failures.len(),
+            policy.max_failures,
+            policy.window.as_secs()
+        ),
+    );
     let bundle = info.record(message);
-    let where_ = bundle
-        .as_ref()
-        .map(|p| format!("; bundle {}", p.display()))
-        .unwrap_or_default();
+    let bundle = match bundle.as_ref().and_then(|p| p.file_name()) {
+        Some(name) => format!("a crash bundle was written ({})", name.to_string_lossy()),
+        None => "no crash bundle could be written".to_string(),
+    };
     if failures.len() as u32 >= policy.max_failures {
         info.set_detail(format!(
-            "engine gave up after {} failures in {} s: {message}{where_}",
+            "engine gave up after {} crashes in {} s; {bundle}; see the server log",
             failures.len(),
             policy.window.as_secs()
         ));
@@ -362,7 +388,7 @@ fn after_crash(
     }
     let delay = policy.delay(failures.len());
     info.set_detail(format!(
-        "engine restarting after {} of {} failures ({} ms backoff): {message}{where_}",
+        "engine restarting after crash {} of {}; next retry in {} ms; {bundle}",
         failures.len(),
         policy.max_failures,
         delay.as_millis()
@@ -375,8 +401,10 @@ fn after_crash(
 /// Requests queue while the engine loads; `/ready` reports `model_unloaded`
 /// until the loader returns. A load failure or a panic while serving drops
 /// the engine (its caches are in an unknown state) and writes a crash bundle;
-/// the thread reloads it with exponential backoff. `/ready` reports the
-/// retry in `detail`. After the crash limit inside the policy window it stays
+/// the thread reloads it with exponential backoff. A load that fails before
+/// the engine ever served is not retried. `/ready` reports the retry in
+/// `detail`, without the panic text. A C++ abort or a kill ends the process
+/// before any of this runs. After the crash limit inside the policy window it stays
 /// down: `/ready` reports `engine_dead` with the reason, and every queued or
 /// later request receives an error. At most `queue_limit` generations wait;
 /// past that `stream` returns [`BackendError::Overloaded`].
@@ -472,6 +500,9 @@ impl EngineBackend {
             .name("tachyon-engine".to_string())
             .spawn(move || {
                 let mut failures: VecDeque<Instant> = VecDeque::new();
+                // Set by the first load that succeeds; a failure before that
+                // is a setup error and ends the engine at once.
+                let mut served = false;
                 loop {
                     // The backend is gone while a backoff waits: stop.
                     if rx.is_closed() {
@@ -490,16 +521,17 @@ impl EngineBackend {
                             if !failures.is_empty() {
                                 crate::crash::note(
                                     &thread_crash.log,
-                                    format_args!("tachyon-engine: reloaded after a crash"),
+                                    format_args!("{}", crate::crash::RELOADED_LINE),
                                 );
                             }
+                            served = true;
                             thread_crash.set_detail("");
                             thread_status.store(STATUS_READY, Ordering::SeqCst);
                             engine
                         }
                         Err(err) => {
                             if let Some(delay) =
-                                after_crash(&thread_crash, &mut failures, &error_text(&err))
+                                after_crash(&thread_crash, &mut failures, &error_text(&err), served)
                             {
                                 thread_status.store(STATUS_LOADING, Ordering::SeqCst);
                                 std::thread::sleep(delay);
@@ -526,7 +558,7 @@ impl EngineBackend {
                                 refuse(command, &thread_pending, &err);
                             }
                             if let Some(delay) =
-                                after_crash(&thread_crash, &mut failures, &error_text(&err))
+                                after_crash(&thread_crash, &mut failures, &error_text(&err), served)
                             {
                                 thread_status.store(STATUS_LOADING, Ordering::SeqCst);
                                 std::thread::sleep(delay);
@@ -565,8 +597,8 @@ impl EngineBackend {
     }
 
     /// Crashes allowed inside [`crate::crash::RestartPolicy::window`] before
-    /// the engine stays down. The defaults retry three times within five
-    /// minutes with a 1 s doubling backoff.
+    /// the engine stays down. With the defaults the third crash within five
+    /// minutes is the last: two reloads, after 1 s and 2 s.
     pub fn with_restart_policy(self, policy: crate::crash::RestartPolicy) -> Self {
         *self.crash.policy.lock().unwrap() = policy;
         let mut settings = self.crash.settings.lock().unwrap();
@@ -1823,14 +1855,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 false
             };
             if applied {
-                eprintln!(
+                crate::crash::log(format_args!(
                     "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), escalating to presence_penalty={presence} frequency_penalty={frequency}",
                     local_timestamp(),
                     live.req.request_id,
                     live.reasoning_tokens,
                     g.fraction() * 100.0,
                     g.window()
-                );
+                ));
                 self.counters.loop_escalated += 1;
                 live.loop_escalated_at = Some(live.reasoning_tokens);
             } else {
@@ -1838,14 +1870,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
         }
         if looping && let Some(g) = &live.guard {
-            eprintln!(
+            crate::crash::log(format_args!(
                 "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), closing reasoning",
                 local_timestamp(),
                 live.req.request_id,
                 live.reasoning_tokens,
                 g.fraction() * 100.0,
                 g.window()
-            );
+            ));
             self.counters.loop_closed += 1;
             live.loop_closed_at = Some(live.reasoning_tokens);
         }
@@ -2396,11 +2428,11 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
             }
             Err(err) => {
                 let err = map_core(err);
-                eprintln!(
+                crate::crash::log(format_args!(
                     "{} tachyon: batched step of {} requests failed: {err:?}",
                     local_timestamp(),
                     stepping.len()
-                );
+                ));
                 for mut h in stepping {
                     if let Some(id) = h.live.parked {
                         self.graph.release(id);
@@ -2639,7 +2671,7 @@ fn prefix_fields(
         return ("none", "other", 0);
     }
     let line = report.log_line(ttft_ms, decode_ms_per_tok, output_tokens, finish);
-    eprintln!("{} {line} {extra}", local_timestamp());
+    crate::crash::log(format_args!("{} {line} {extra}", local_timestamp()));
     (
         report.hit_kind.as_str(),
         report.verdict.reason.as_str(),

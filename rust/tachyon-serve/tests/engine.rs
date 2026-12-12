@@ -161,13 +161,24 @@ async fn engine_backend_nonstream_uses_the_same_usage() {
 async fn load_failure_marks_the_engine_dead() {
     let dir = crash_dir("load-failure");
     let _ = std::fs::remove_dir_all(&dir);
+    let loads = Arc::new(AtomicU32::new(0));
+    let factory_loads = Arc::clone(&loads);
     let backend = EngineBackend::spawn(
-        || Err::<ScriptedEngine, _>(BackendError::Internal("checkpoint missing".into())),
+        move || {
+            factory_loads.fetch_add(1, Ordering::SeqCst);
+            Err::<ScriptedEngine, _>(BackendError::Internal("checkpoint missing".into()))
+        },
         vec!["engine-mock".to_string()],
     )
-    .with_restart_policy(fast_restarts(2))
+    .with_restart_policy(fast_restarts(3))
     .with_crash_dir(dir.clone());
     wait_until(|| backend.health() == Health::EngineDead).await;
+    // A checkpoint that never loaded is a setup error: one attempt, no
+    // crash bundle, and /ready points at the log without the error text.
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert!(!dir.join("latest.json").exists());
+    let detail = backend.health_detail().expect("the reason");
+    assert!(!detail.contains("checkpoint missing"), "{detail}");
 
     let request = GenerateRequest {
         model: "engine-mock".to_string(),
@@ -440,6 +451,22 @@ async fn a_panic_reloads_the_engine_and_writes_a_crash_bundle() {
             .any(|l| l.as_str().unwrap().contains("panicked")),
         "{bundle}"
     );
+    // The engine's own status lines reach the bundle, not only panic notes.
+    tachyon_serve::crash::log(format_args!("tachyon: marker line for the ring"));
+    assert!(
+        tachyon_serve::crash::EngineLog::default()
+            .tail()
+            .iter()
+            .any(|l| l.contains("marker line for the ring"))
+    );
+    let files = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    assert!(
+        files.iter().all(|n| !n.contains(".tmp.")),
+        "temp file left behind: {files:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -465,6 +492,10 @@ async fn the_engine_stays_down_after_the_crash_limit_and_ready_says_why() {
     wait_until(|| backend.health() == Health::EngineDead).await;
     let detail = backend.health_detail().expect("the reason");
     assert!(detail.contains("gave up"), "{detail}");
+    // /ready is open without a key: no panic text, no path.
+    assert!(!detail.contains("kernel exploded"), "{detail}");
+    assert!(!detail.contains(dir.to_str().unwrap()), "{detail}");
+    assert!(detail.contains("crash-"), "{detail}");
     assert!(
         backend
             .stream(hi(CancelToken::new()))

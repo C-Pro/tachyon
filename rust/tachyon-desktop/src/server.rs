@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 4000;
-/// The line `tachyon-serve` prints after writing a crash bundle.
-pub const CRASH_LINE: &str = "tachyon-engine: crash bundle";
+/// The line `tachyon-serve` prints after writing a crash bundle. It is the
+/// whole prefix: the line for a failed write ("crash bundle not written")
+/// must not match, or the card would show an older `latest.json`.
+pub const CRASH_LINE: &str = "tachyon-engine: crash bundle written";
+/// The line `tachyon-serve` prints once it reloaded the engine after a crash.
+pub const RELOADED_LINE: &str = "tachyon-engine: reloaded after a crash";
 const CRASH_FILE: &str = "latest.json";
 /// How long a stopping server gets to write its prefix snapshots before
 /// SIGKILL.
@@ -197,6 +201,7 @@ impl Server {
     pub fn log(&self, text: impl Into<String>, err: bool) {
         let text = text.into();
         let crashed = text.contains(CRASH_LINE);
+        let reloaded = text.contains(RELOADED_LINE);
         {
             let mut l = self.logs.lock().unwrap();
             let n = l.next;
@@ -208,6 +213,10 @@ impl Server {
         }
         if crashed {
             self.load_crash();
+        } else if reloaded {
+            // The engine serves again: the card is history, the bundle stays
+            // on disk.
+            self.inner.lock().unwrap().crash = None;
         }
     }
 
@@ -878,6 +887,35 @@ mod tests {
         assert_eq!(
             crash.path.as_deref(),
             Some(dir.join("latest.json").to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_bundle_write_or_a_reload_does_not_show_an_old_crash() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-desktop-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("latest.json"),
+            r#"{"version":"0.0.1","backend":"mlx","model_id":"m","panic":"old","at":1,"log":[]}"#,
+        )
+        .unwrap();
+        let server = Server::new();
+        server.set_crash_dir(dir.clone());
+        server.log("tachyon-engine: crash bundle not written: disk full", true);
+        assert!(server.view().crash.is_none(), "an old bundle was shown");
+        server.log(
+            "tachyon-engine: crash bundle written: /x/crash-1.json",
+            true,
+        );
+        assert!(server.view().crash.is_some());
+        server.log("tachyon-engine: reloaded after a crash", true);
+        assert!(
+            server.view().crash.is_none(),
+            "the card outlived the reload"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
