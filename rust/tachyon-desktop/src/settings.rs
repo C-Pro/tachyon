@@ -1799,6 +1799,10 @@ mod tests {
         }
         let inert = [
             (
+                "TACHYON_MEM_BUDGET",
+                "`plan` and `doctor` read it; the cpu backend takes no budget",
+            ),
+            (
                 "TACHYON_DEVICE_SAMPLING",
                 "the portable graph has no device sampling",
             ),

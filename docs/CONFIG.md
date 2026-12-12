@@ -61,8 +61,10 @@ directory against `TACHYON_PREFIX_DISK_RESERVE_GB` (skipped with
 `TACHYON_PREFIX_DISK=0`), the CPU features the portable kernels use, and MLX
 and Metal. One `ok`, `warn` or `fail` line per check with a fix; a check the
 OS has no probe for is `skip` (not checked), not `warn`. It exits 1 when any
-check fails. Low free memory is only a warning: a running `serve` holds its
-weights, so the figure is low while it is up. `--json` prints the checks for
+check fails. The memory line compares total memory with the checkpoint's
+`plan` (a fixed 28.5 GB when the checkpoint is absent or the build has no
+MLX); low free memory is only a warning, because a running `serve` holds its
+weights and the figure is low while it is up. Sizes are decimal GB. `--json` prints the checks for
 tools (`{"schema": 1, "status": ..., "checks": [...]}`).
 
 ## `report` flags
@@ -197,6 +199,52 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | `TACHYON_IDLE_CLEAR_CACHE` | `0` | `1` returns MLX's cache of freed buffers to the system between requests |
 | `MLX_MAX_MB_PER_BUFFER` | `2048` | MLX command-buffer size cap, set by `tachyon-cli` unless already in the environment |
 | `MLX_MAX_OPS_PER_BUFFER` | `60` | MLX command-buffer op cap, same rule |
+
+### Memory plan before load
+
+`serve` prints one `memory plan:` line before it loads anything: the weights
+that stay in memory and the routed experts read on demand, the KV cache at the
+configured context, the state and runtime overhead, and the budget the plan was
+checked against: the `TACHYON_MEM_BUDGET` value, or this machine's memory less
+2 GB kept for the system when the variable is unset. Sizes are decimal GB
+(1e9 bytes), as in `TACHYON_MEM_BUDGET` and `tachyon-cli doctor`. A plan above
+this machine's memory (less the same 2 GB) is refused too, even when the
+budget itself is larger. The numbers come from the checkpoint headers and the
+same planner the loader applies after the load, so no weight byte is read to
+make the plan. The plan counts device memory, not the file: the vision tower
+is not loaded, and the PLE n-gram tables stay out of it while `TACHYON_PLE_HOST`
+reads them from the checkpoint file; `TACHYON_PLE_HOST=0` puts them on the
+device and into the plan. A draft model (`TACHYON_DFLASH`, else `TACHYON_MTP`)
+adds its `.safetensors` size, an upper bound when `TACHYON_DFLASH_BITS`
+quantizes it at load. With `TACHYON_WEIGHTS_MMAP=1` (macOS) the weights the
+loader maps from the checkpoint files (large single-segment tensors at an
+aligned address or in the aligned sidecar) are file-backed and paged by the
+system, so the unbudgeted plan lists them as read on demand and does not count
+them as resident.
+
+Refusing an over-budget plan is the default: earlier versions loaded and
+swapped. When the plan does not fit, `serve` stops before reading a weight byte
+and names the number that does not fit and the knobs that change it:
+`TACHYON_MEM_BUDGET`, `TACHYON_PREFIX_SLOTS` and `TACHYON_PREFILL_CHUNK`
+without a budget; with one, `TACHYON_MEM_BUDGET`, `TACHYON_MAX_CONTEXT` and
+`TACHYON_PREFIX_SLOTS`. `serve --force-load` overrides a refused plan or an
+invalid `TACHYON_MEM_BUDGET`: the process logs that it ignored the plan and
+loads anyway, and the loader's own budget check still runs after the load. A
+plan above this machine's memory is a swap risk; a budget is the supported way
+to serve a checkpoint larger than RAM. If the plan itself cannot be made (the
+checkpoint's headers do not fit the planner), `serve` prints
+`memory plan unavailable` and loads without the check; the loader reports any
+real problem with the files.
+
+Exit codes, for `plan` and for `serve`'s refusal: `0` the plan fits (`serve`
+loads), `1` the plan does not fit, `2` an error: a bad argument, an invalid
+`TACHYON_MEM_BUDGET` or other knob value, or (`plan` only) a checkpoint it
+cannot plan. `serve` exits 2 for every other startup error as well.
+
+`tachyon-cli plan [--model DIR] [--json]` prints the same plan without loading
+and uses the exit codes above. The desktop app runs it for the selected
+profile, so the start warning and the stopped-server status line show the
+server's plan rather than a separate estimate.
 
 ## Expert cache
 

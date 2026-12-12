@@ -18,8 +18,8 @@ or `Qwen4MoeForCausalLM`. Single-machine MLX and torch also serve
 `ZayaForCausalLM` from bf16 weights; portable and mesh serve Qwen4 only. A
 missing or unrecognized architecture is an error, not a fallback to Qwen4.
 
-It needs ~32 GB resident, so a 48 GB Mac is the practical minimum without a
-memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
+It needs ~28.5 GB resident (`tachyon-cli plan` prints the figure for your
+settings), so a 48 GB Mac is the practical minimum without a memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
 keeps hot experts in RAM and reads the rest from disk, slower but without
 swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
 reads them all before the server reports ready, so the first request runs at
@@ -85,6 +85,15 @@ cd rust
 
 Wait for `tachyon serve: ready on http://127.0.0.1:9000/v1`. Load takes about
 10 s. Run one model process at a time: two copies of the weights do not fit.
+
+Before it reads a weight byte, `serve` prints a `memory plan:` line and checks
+it against this machine's memory (less 2 GB kept for the system) or
+`TACHYON_MEM_BUDGET`. A plan that does not fit is refused: `serve` exits 1
+with the number that does not fit and the knobs that change it, instead of
+loading into swap. Earlier versions loaded anyway. `serve --force-load` loads
+despite the plan and logs that it did (`docs/CONFIG.md`, "Memory plan before
+load"); a script or service that starts `serve` on a machine the plan rejects
+needs the flag or a budget. `tachyon-cli plan` prints the plan without loading.
 
 To serve other machines, listen on their network with a token; clients send
 it as their API key:

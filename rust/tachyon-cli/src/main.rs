@@ -21,6 +21,7 @@ use tachyon_serve::{
 mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
+mod plan;
 mod report;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
@@ -56,7 +57,7 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     if matches!(
         cmd.as_str(),
-        "probe" | "serve" | "ablate" | "worker" | "report"
+        "probe" | "serve" | "plan" | "ablate" | "worker" | "report"
     ) {
         for problem in tachyon_core::knobs::problems(std::env::vars()) {
             eprintln!("tachyon: {problem}");
@@ -66,6 +67,7 @@ fn main() {
         "probe" => probe(),
         "knobs" => knobs(),
         "serve" => serve(),
+        "plan" => plan::run(),
         "report" => report::run(),
         "doctor" => doctor::run(),
         #[cfg(feature = "mlx")]
@@ -79,7 +81,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|plan|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -187,8 +189,10 @@ fn usage() {
          \x20                       [--allow-host HOST]... [--allow-origin ORIGIN]...\n\
          \x20                       [--max-queue N] [--max-tokens-limit N] [--max-body-mb N]\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
+         \x20                       [--force-load]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
+         \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json] [--model DIR]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
@@ -214,6 +218,14 @@ fn usage() {
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
          \x20    TACHYON_ABLATION_ANY_CHECKPOINT (apply a sidecar measured on another checkpoint),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
+         \n\
+         serve prints the memory plan before it loads: the weights it keeps in memory\n\
+         and the routed experts it reads on demand, the KV cache at the configured\n\
+         context, and the runtime overhead, checked against TACHYON_MEM_BUDGET or\n\
+         this machine's memory. An over-budget plan fails before a weight byte is\n\
+         read and exits 1 (2 for an invalid knob); --force-load loads anyway and says\n\
+         so. `tachyon-cli plan` prints the same plan without loading (exit 0 fits,\n\
+         1 does not fit, 2 error; --json for the desktop).\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
@@ -301,6 +313,7 @@ fn serve() {
     };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
+    let mut force_load = false;
     let mut api_token = std::env::var("TACHYON_API_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
@@ -374,6 +387,7 @@ fn serve() {
                     .saturating_mul(1024 * 1024)
             }
             "--nice" => nice = true,
+            "--force-load" => force_load = true,
             #[cfg(feature = "mesh")]
             "--mesh" => mesh_args.peers.extend(
                 next_arg(&mut args, "--mesh")
@@ -414,6 +428,8 @@ fn serve() {
              or listen on 127.0.0.1"
         ));
     }
+    #[cfg(not(feature = "mlx"))]
+    let _ = force_load;
     if !mcp.allowed_hosts.is_empty() {
         mcp.allowed_hosts
             .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
@@ -455,6 +471,45 @@ fn serve() {
     let mesh_on = false;
     if mesh_on && backend_kind != "mlx" {
         fail("--mesh runs on --backend mlx");
+    }
+
+    // The plan comes from the checkpoint headers and this machine: no shard is
+    // read before an over-budget plan has stopped the process.
+    #[cfg(feature = "mlx")]
+    if backend_kind == "mlx"
+        && !mesh_on
+        // The planner reads Qwen4 headers; any other family loads unplanned.
+        && tachyon_core::config::read_checkpoint(&model_dir).is_ok_and(|config| {
+            tachyon_core::architecture::require(&config, tachyon_core::architecture::QWEN4)
+                .is_ok()
+        })
+        && model_dir.join("model.safetensors.index.json").is_file()
+    {
+        let described = plan::resolve(&model_dir);
+        if let Ok(plan) = &described {
+            eprintln!("tachyon serve: {}", plan.summary());
+            for warning in &plan.warnings {
+                eprintln!("tachyon serve: memory plan warning: {warning}");
+            }
+            if let Some(advice) = &plan.advice {
+                eprintln!("tachyon serve: memory plan: {advice}");
+            }
+        }
+        match plan::decide(&described, force_load) {
+            plan::Decision::Load => {}
+            plan::Decision::Override(why) => {
+                eprintln!("tachyon serve: --force-load: ignoring the memory plan: {why}");
+            }
+            // The planner could not read this checkpoint: that is its gap, so
+            // serve loads and lets the loader judge the files.
+            plan::Decision::Unplanned(why) => {
+                eprintln!("tachyon serve: memory plan unavailable ({why}); loading without it");
+            }
+            plan::Decision::Refuse { why, code } => {
+                eprintln!("tachyon serve: {why}");
+                std::process::exit(code);
+            }
+        }
     }
     let state = match backend_kind.as_str() {
         #[cfg(feature = "mesh")]
