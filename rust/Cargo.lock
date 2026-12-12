@@ -1794,6 +1794,7 @@ dependencies = [
  "cxx",
  "cxx-build",
  "memmap2",
+ "serde",
  "serde_json",
  "tachyon-core",
  "tachyon-engine",

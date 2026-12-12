@@ -138,6 +138,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let summary = model.summary();
     eprintln!("loaded in {load_s:.1} s: {summary}");
     let mut graph = TorchGraph::new(model)?;
+    if graph.has_dflash() {
+        // A loaded draft turns speculative decode on; the plain arms stay plain
+        // and the `dflash` arm switches it on for its own runs.
+        graph.set_spec_drafts(0)?;
+    }
 
     if let Ok(path) = std::env::var("TACHYON_LOGITS_OUT") {
         use std::io::Write;
@@ -300,8 +305,18 @@ fn spec_run(
     kind: &str,
     generated: &[u32],
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let dflash = kind == "dflash";
+    let k = if dflash {
+        // A block's width is the draft's: every pass takes `block - 1` drafts.
+        graph.set_spec_drafts(1)?;
+        graph
+            .dflash_width()
+            .ok_or("kind dflash needs TACHYON_TORCH_DFLASH")?
+    } else {
+        k
+    };
     let t_pre = Instant::now();
-    let (first, mut head_drafts) = if kind == "mtp" || graph.has_mtp() {
+    let (first, mut head_drafts) = if kind == "mtp" || dflash || graph.has_mtp() {
         graph.prefill_spec(prompt, k as u32)?
     } else {
         (graph.prefill_token(prompt)?, Vec::new())
@@ -317,7 +332,7 @@ fn spec_run(
         let cur = *out.last().unwrap();
         let drafts = match kind {
             "wrong" => vec![1u32; k],
-            "mtp" => head_drafts.clone(),
+            "mtp" | "dflash" => head_drafts.clone(),
             "oracle" => {
                 let at = out.len();
                 let mut d: Vec<u32> = generated.iter().copied().skip(at).take(k).collect();
@@ -341,6 +356,9 @@ fn spec_run(
         .zip(generated)
         .take_while(|(a, b)| a == b)
         .count();
+    if dflash {
+        graph.set_spec_drafts(0)?;
+    }
     let steady: Vec<f64> = rounds_ms.iter().skip(2).copied().collect();
     let mut sorted = rounds_ms.clone();
     sorted.sort_by(f64::total_cmp);

@@ -123,8 +123,26 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   position and every extra row adds to the pass. A pass over
   several rows runs different kernels from the one-row step, so greedy tokens
   are the model's own choices up to the same rounding noise as the graph
-  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
-  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
+  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. A verify
+  pass (at most 8 rows) always runs the deltanet on its recurrence, so the
+  state after every row is there to rewind to.
+- `TACHYON_TORCH_DFLASH=<dir>` loads a DFlash 2 block draft (a checkpoint
+  directory with `config.json` and `model.safetensors`, e.g.
+  `RadixArk/Qwen4-35B-A3B-Dflash2`; bf16, about 0.8 GB on the device) in place
+  of the MTP head. The draft proposes a whole block (8 rows: the anchor and 7
+  proposals) in one forward from the target's hidden states, so every verify
+  pass takes 8 rows and greedy decode runs it by default
+  (`TACHYON_TORCH_SPEC=0` turns it off). The target records the mixer input of
+  the draft's tapped layers inside the verify pass, the draft's context (a
+  sliding window of 2048 positions, kept as a ring a block wider than the
+  window) is appended and the next block proposed in the same captured graph,
+  and the pass returns the block's candidates and transition scores to the
+  host, which picks the path (`TACHYON_DFLASH_PATH=walk|dp`). The 8-row pass
+  reads the routed experts of every row, so it pays off with
+  `TACHYON_TORCH_GRAPH=1`. The same rounding-level difference from plain
+  decode as the MTP head applies; opt-in like it. The draft's maths follow the
+  MLX implementation (`TACHYON_DFLASH`); `tests/dflash_parity.rs` checks both
+  agree on the same context rows.
 
 ## Adding an accelerator
 
