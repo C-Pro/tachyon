@@ -541,7 +541,10 @@ impl Device for Host {
         if self.prefetch.is_some() {
             // A step reads a few experts of 256, each prefetched whole: a
             // fault should not also read the neighbouring experts around it.
-            let ranges: Vec<_> = all().flat_map(Linear::ranges).collect();
+            let ranges: Vec<_> = all()
+                .filter(|w| !self.kernels.expert_resident(w.id))
+                .flat_map(Linear::ranges)
+                .collect();
             weights::advise(&ranges, Access::Random);
         }
         Ok(bank)
@@ -565,12 +568,15 @@ impl Device for Host {
         if let Some(p) = &self.prefetch {
             // In compute order, so the first expert's pages come first; the
             // step waits for them, so they go before anything read ahead.
-            let ranges = (0..groups.len())
+            let ranges: Vec<_> = (0..groups.len())
                 .filter(|&i| !groups[i].is_empty())
                 .flat_map(|i| [&e.gate[i], &e.up[i], &e.down[i]])
+                .filter(|w| !self.kernels.expert_resident(w.id))
                 .flat_map(Linear::ranges)
                 .collect();
-            p.request(ranges, Priority::Now);
+            if !ranges.is_empty() {
+                p.request(ranges, Priority::Now);
+            }
         }
         self.record(e.layer, rows, &groups);
         reference::moe_routed(e, x, rows, &groups, |jobs| self.kernels.linears(jobs))
