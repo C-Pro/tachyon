@@ -71,7 +71,8 @@ Speed at batch 1, greedy, speculative decoding off:
 | Qwen4-35B-A3B | `cpu` | 4-core Zen 2 APU, 14 GB, NVMe SSD | 2.6 warm; 0.7 in a 1 GB memory cap | 32 tokens in 5.9 s, warm | `docs/BACKENDS.md` |
 | Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_TK=1` (fused kernels, built with nvcc) | RTX 5090 32 GB, torch 2.11, CUDA 12.8 | 330-342; 338 after a 4,096-token prompt | 4,096 tokens in 2.35 s | `tachyon-torch-run` (`rust/tachyon-torch`), 128 tokens after three chat prompts of 47-55 tokens (`docs/BACKENDS.md`) |
 | Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_GRAPH=1` | RTX 5090 32 GB, torch 2.11, CUDA 12.8 | 101-103; 96 after a 4,096-token prompt | 4,096 tokens in 1.83 s | same; greedy tokens differ from eager decode in the last bits |
-| Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_GRAPH=1` | MI300X 192 GB, torch 2.11, ROCm 7.2 | 37.8; 45 with `TACHYON_TORCH_FUSED_NORM=1` | 4,096 tokens at ~2,500 tok/s, eager | `tachyon-torch-run`, three chat prompts of 47-55 tokens; built with `TACHYON_TORCH_HIP_GRAPH=1`; an earlier build, before the fused kernels |
+| Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_TK=1` (fused kernels, built with hipcc) | MI300X 192 GB, torch 2.11, ROCm 7.2 | 214-218; 210 after a 4,096-token prompt | 4,096 tokens in 10.6 s as the first prompt of a process | `tachyon-torch-run`, 128 tokens after three chat prompts of 47-55 tokens; built with `TACHYON_TORCH_HIP_GRAPH=1` |
+| Qwen4-35B-A3B | `torch` (experimental), `TACHYON_TORCH_GRAPH=1` | MI300X 192 GB, torch 2.11, ROCm 7.2 | 38.4-38.9; 37.7 after a 4,096-token prompt; 45 with `TACHYON_TORCH_FUSED_NORM=1` in an earlier build | 4,096 tokens in 12.3 s as the first prompt of a process; ~2,500 tok/s warm, eager | same |
 | ZAYA1.5-8B, 8-bit | `mlx` | M4 Pro 48 GB | ~108 | 1k tokens at ~2,800 tok/s | engine lookahead test (`docs/ZAYA.md`), idle machine |
 
 The short-prompt Qwen4 `mlx` numbers were taken while other processes were

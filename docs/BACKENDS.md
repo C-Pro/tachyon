@@ -181,7 +181,9 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   Qwen4-35B-A3B geometry only; another one is refused at load. On an RTX 5090
   (greedy, 128 tokens after a 47 to 55-token chat prompt, CUDA 12.8) the
   decode runs at 330 to 342 tok/s against 101 to 103 for the ATen graph, and
-  at 338 against 96 after a 4096-token prompt. Speculative decoding with the
+  at 338 against 96 after a 4096-token prompt. On an MI300X (hipcc, ROCm 7.2)
+  it runs at 214 to 218 tok/s against 38.4 to 38.9, and at 210 against 37.7
+  after a 4096-token prompt. Speculative decoding with the
   MTP head is slower than plain decoding with the kernels for now (150 to
   185 tok/s), because the verify pass still runs on ATen.
 - `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
