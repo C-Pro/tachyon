@@ -37,22 +37,26 @@ together, each getting the tokens it would get alone; `TACHYON_BATCH_MAX`
 (4 by default) caps how many. A request whose `max_tokens` (`max_output_tokens`
 on Responses) is above `--max-tokens-limit` (131072 by default) is refused.
 
-Tool definitions and tool calls work on the Chat Completions, Responses and
-Messages routes. Prompt-prefix reuse is on by default, so an agent's repeated
-system prompt is prefilled once. The `x-tachyon-session` header on the Chat
-Completions route tells the server whether a request is a main turn or a
-side request (a title or a composer prediction): a side request may hit the
-prefix cache but stores no snapshot, and a main turn's new tip replaces the
-one it extended.
+Tool definitions and tool calls work on the Chat Completions, Messages and
+Ollama routes. The Responses route does not take tools yet: a request with
+`tools` gets 400 with code `tools_not_supported` (see Codex CLI below).
+Prompt-prefix reuse is on by default, so an agent's repeated system prompt is
+prefilled once. Two headers on the Chat Completions and Ollama routes tell the
+server whether a request is a main turn or a side request (a title or a
+composer prediction): `x-tachyon-prefix: main` or `read` says it directly, and
+an `x-tachyon-session` id containing `:side:` marks a side request (omp sends
+its session id this way). A side request may hit the prefix cache but stores
+no snapshot, and a main turn's new tip replaces the one it extended. Without
+either header the request declares nothing.
 
 ## Agents the app sets up
 
 | agent | wire | what the app points at the server |
 |---|---|---|
 | Claude Code | Anthropic Messages | `ANTHROPIC_*` variables, unset `ANTHROPIC_API_KEY`, passed with `--settings` |
-| Codex CLI | OpenAI Responses | `-c` provider flags for one session, or a `config.toml` snippet |
+| Codex CLI | OpenAI Responses | `-c` provider flags for one session, or a `config.toml` snippet; agent turns with tools are refused until the Responses route takes tools |
 | OpenCode | OpenAI Chat | `OPENCODE_CONFIG_CONTENT` for one session, or `opencode.json` |
-| omp | OpenAI Chat | a profile folder in `PI_CODING_AGENT_DIR`, or the user's own `models.yml` |
+| [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi, a terminal coding agent built on Pi) | OpenAI Chat | a profile folder in `PI_CODING_AGENT_DIR`, or the user's own `models.yml` |
 | Aider | OpenAI Chat | `OPENAI_API_BASE`, `OPENAI_API_KEY` |
 | Continue, Zed, Cline, Roo, other OpenAI-compatible clients | OpenAI Chat | base URL, key and model pasted into their settings |
 
@@ -63,8 +67,9 @@ session.
 
 **ACP.** `tachyon-desktop agents --json` prints the ACP agents that run on
 this server for any ACP host: omp in `--mode acp` with the app's profile, and
-Claude Code through `claude-agent-acp` on `PATH` (or the adapter Tern
-installs, run with `node`; `npm i -g @agentclientprotocol/claude-agent-acp`
+Claude Code through `claude-agent-acp` on `PATH` (or the adapter that Tern,
+Stencil Labs' terminal app with agent chats, installs, run with `node`; Tern
+is not generally available, so this applies only if you have it; `npm i -g @agentclientprotocol/claude-agent-acp`
 installs it). The app must be running; the JSON document and
 each field are described in [HTTP API](API.md#desktop-app), under "Agents".
 Without `--json` the command prints each entry as a shell command line. For
@@ -129,7 +134,11 @@ TACHYON_API_KEY=local codex \
 ```
 
 The provider uses the Responses API (`wire_api = "responses"`), which the
-server serves at `/v1/responses`.
+server serves at `/v1/responses`. That route does not take tool definitions
+yet and answers a request with `tools` with 400 `tools_not_supported`. Codex
+sends tool definitions with its agent requests, so those fail with this
+provider until the route gains tool support; use Claude Code, OpenCode, omp or
+Aider for agent work meanwhile.
 
 ## OpenCode
 

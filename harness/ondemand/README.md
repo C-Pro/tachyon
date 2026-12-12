@@ -21,7 +21,7 @@ on the first request that needs it and unloaded after an idle period.
   "weights locked in RAM") keeps them resident, so macOS compresses and swaps other processes instead of
   the model. With the weights locked, `TACHYON_WIRED_MB=max` only keeps the KV, the prefix snapshots and
   the MLX buffer cache wired longer, with no speed gain. The cache cap and clear cut the idle footprint by
-  about 1 GB. Agent clients such as omp send a side request on the same prefix after each turn; the
+  about 1 GB. Agent clients such as [omp](https://github.com/can1357/oh-my-pi) send a side request on the same prefix after each turn; the
   eviction keeps the system-prefix anchor and the two newest tips, which needs a budget of
   anchor + 2 x context: the default 131,072 holds ~49k contexts, 196,608 (~4.2 GB of RAM snapshots at most)
   holds 64k.

@@ -127,9 +127,10 @@ TACHYON_SAMPLING_DEFAULTS='{"temperature":1.0,"top_p":0.95,"top_k":20}' \
   ./target/release/tachyon-cli serve
 ```
 
-`harness/omp/` holds a profile for the omp coding agent. It points at the
-on-demand proxy (`127.0.0.1:9010`, below); for a server started by hand,
-change `baseUrl` in `harness/omp/models.yml` to port 9000.
+`harness/omp/` holds a profile for [omp](https://github.com/can1357/oh-my-pi)
+(oh-my-pi, a terminal coding agent built on Pi). It points at the on-demand
+proxy (`127.0.0.1:9010`, below); for a server started by hand, change
+`baseUrl` in `harness/omp/models.yml` to port 9000.
 
 ```bash
 PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b

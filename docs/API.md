@@ -218,7 +218,8 @@ ignored. A pasted token works as well; the token is also shown next to the
 code.
 
 **Agents.** `tachyon-desktop agents --json` prints the ACP agents that run on
-this server, for an ACP host (an editor, Tern, a gateway that serves a phone)
+this server, for an ACP host (an editor, Tern - Stencil Labs' terminal app with agent
+chats, not generally available - or a gateway that serves a phone)
 to start. The app must be running.
 
 ```json
