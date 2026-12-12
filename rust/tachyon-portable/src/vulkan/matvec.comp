@@ -161,7 +161,21 @@ void main() {
     if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {
         uint stride = weight_type == 23 ? 136 : weight_type == 12 ? 144 : weight_type == 13 ? 176 : 210;
         uint b = offset + row * (p.cols / 256) * stride;
-        for (uint col = lane; col < p.cols; col += 256, b += stride) {
+        uint col = lane;
+        // Issue adjacent block reads together, retaining lane accumulation order.
+        for (; col + 256 < p.cols; col += 512, b += 2 * stride) {
+            vec4 v = block_values(b, lane);
+            vec4 w = block_values(b + stride, lane);
+            sum += v.x * x[base + col];
+            sum += v.y * x[base + col + 64];
+            sum += v.z * x[base + col + 128];
+            sum += v.w * x[base + col + 192];
+            sum += w.x * x[base + col + 256];
+            sum += w.y * x[base + col + 320];
+            sum += w.z * x[base + col + 384];
+            sum += w.w * x[base + col + 448];
+        }
+        if (col < p.cols) {
             vec4 v = block_values(b, lane);
             sum += v.x * x[base + col];
             sum += v.y * x[base + col + 64];
@@ -180,16 +194,20 @@ void main() {
         for (; col < p.cols; col += 64)
             sum += value_at(row, col, offset) * x[base + col];
     }
-    partial[lane] = sum;
-    barrier();
 #ifdef MATVEC_SHUFFLE
-    if (gl_SubgroupSize == 32 && lane < 32) sum += partial[lane + 32];
+    if (gl_SubgroupSize == 32) {
+        partial[lane] = sum;
+        barrier();
+        if (lane < 32) sum += partial[lane + 32];
+    }
     for (uint stride = gl_SubgroupSize / 2; stride > 0; stride >>= 1) {
         float other = subgroupShuffleXor(sum, stride);
-        if (gl_SubgroupInvocationID < stride) sum += other;
+        sum += other;
     }
     if (lane == 0) y[batch * p.rows + row] = sum;
 #else
+    partial[lane] = sum;
+    barrier();
     for (uint stride = 32; stride > 0; stride >>= 1) {
         if (lane < stride) partial[lane] += partial[lane + stride];
         barrier();
