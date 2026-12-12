@@ -18,6 +18,13 @@ one listener (default `http://127.0.0.1:9000`).
 | `GET /nice` | nice mode state: level, reasons, signals, time per level, pauses, sheds; `{"enabled": false}` without nice mode |
 | `/mcp` | MCP over streamable HTTP, only with `--mcp` |
 
+On a load failure or a panic on the engine thread, the server drops the engine
+(the panic left its caches in an unknown state), writes a crash bundle and
+reloads it with an exponential backoff (1 s doubling, capped at 30 s). It
+retries up to three crashes within five minutes; `/ready` returns 503 with
+`reason` and a `detail` naming the crash and the bundle file. After the limit
+it stays down until the process restarts.
+
 `POST /v1/embeddings` exists for API completeness; the local chat model has no
 embedding head and answers with an error.
 

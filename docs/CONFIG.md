@@ -94,6 +94,7 @@ without loading anything (`docs/MESH.md`).
 |---|---|---|
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
+| `TACHYON_CRASH_DIR` | `tachyon-crashes` in the temp directory | where an engine crash bundle goes: version, backend, model id, settings, the panic and the last engine log lines, never prompt or reply text; the desktop app sets `crashes/` in its data folder |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
 | `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
