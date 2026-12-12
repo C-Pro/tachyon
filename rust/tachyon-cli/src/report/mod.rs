@@ -6,7 +6,7 @@
 //! sits next to it, and the command prints a link that opens the
 //! device-report issue form. docs/REPORT.md describes the fields.
 
-mod device;
+pub(crate) mod device;
 mod sampler;
 mod share;
 mod trace;
