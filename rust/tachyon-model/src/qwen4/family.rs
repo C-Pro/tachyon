@@ -12,7 +12,6 @@ use crate::family::{Family, Geometry, Tolerances};
 
 pub const FAMILY: Family = Family {
     architecture: Architecture::Qwen4,
-    id: "qwen4",
     run_env: "TACHYON_RUN_QWEN4",
     default_dir: crate::default_checkpoint_dir,
     template: TemplateFamily::Qwen,

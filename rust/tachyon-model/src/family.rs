@@ -2,11 +2,11 @@
 //!
 //! A family is the checkpoint architecture it claims, the parser that reads
 //! its `config.json`, the loader that materializes it, the renderer that
-//! builds its chat prompt, and the golden files that pin it. A new family is
-//! one entry in [`FAMILIES`] (and the other places `docs/ADDING-A-MODEL.md`
-//! lists); the shared test in `tests/family.rs` runs every entry's template
-//! cases and golden logits, and fails when a family is missing from
-//! [`FAMILIES`].
+//! builds its chat prompt, and the golden files that pin it. The names, the
+//! backends that serve it and the desktop's cache rule are one entry in
+//! `tachyon_core::architecture::SPECS`; the rest is one entry here. The
+//! shared test in `tests/family.rs` runs every entry's template cases and
+//! golden logits, and fails when a `SPECS` entry has no [`FAMILIES`] entry.
 //!
 //! See `docs/ADDING-A-MODEL.md` for the capture commands and tolerances.
 
@@ -94,8 +94,6 @@ pub type LoadFn = fn(&Path) -> Result<Box<dyn ParityModel>, Error>;
 pub struct Family {
     /// Names and the public identifier; see [`Architecture`].
     pub architecture: Architecture,
-    /// Stable identifier, equal to [`Architecture::id`].
-    pub id: &'static str,
     /// Environment variable that opts the checkpoint-loading tests in.
     pub run_env: &'static str,
     /// The default checkpoint directory, honoring the family's override
@@ -124,7 +122,25 @@ pub struct Family {
 /// Every family the engine registers.
 pub const FAMILIES: &[Family] = &[crate::qwen4::family::FAMILY, crate::zaya::family::FAMILY];
 
+/// The registry entry of `architecture`.
+///
+/// # Panics
+///
+/// When the family has a `SPECS` entry but no [`FAMILIES`] entry; the shared
+/// test fails first, so serving never gets that far.
+pub fn of(architecture: Architecture) -> &'static Family {
+    FAMILIES
+        .iter()
+        .find(|family| family.architecture == architecture)
+        .expect("every SPECS entry has a FAMILIES entry")
+}
+
 impl Family {
+    /// Stable identifier, [`Architecture::id`].
+    pub fn id(&self) -> &'static str {
+        self.architecture.id()
+    }
+
     /// The checkpoint directory, or the environment's override.
     pub fn checkpoint_dir(&self) -> PathBuf {
         (self.default_dir)()

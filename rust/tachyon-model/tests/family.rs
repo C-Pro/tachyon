@@ -30,18 +30,11 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
-/// Fails to compile when an `Architecture` variant is added without being
-/// listed here, which is the prompt to extend `Architecture::ALL` as well.
-fn listed_in_all(architecture: Architecture) -> bool {
-    match architecture {
-        Architecture::Qwen4 | Architecture::Zaya => Architecture::ALL.contains(&architecture),
-    }
-}
-
+/// `Architecture::all()` is derived from `SPECS`, so a family registered
+/// there without a `FAMILIES` entry (loader, renderer, goldens) fails here.
 #[test]
 fn families_cover_every_architecture_exactly_once() {
-    for architecture in Architecture::ALL {
-        assert!(listed_in_all(architecture), "{architecture:?} not in ALL");
+    for architecture in Architecture::all() {
         let entries = FAMILIES
             .iter()
             .filter(|f| f.architecture == architecture)
@@ -50,9 +43,13 @@ fn families_cover_every_architecture_exactly_once() {
             entries, 1,
             "{architecture:?} has {entries} FAMILIES entries"
         );
+        assert_eq!(
+            tachyon_model::family::of(architecture).architecture,
+            architecture
+        );
     }
-    assert_eq!(FAMILIES.len(), Architecture::ALL.len());
-    let mut ids: Vec<_> = FAMILIES.iter().map(|f| f.id).collect();
+    assert_eq!(FAMILIES.len(), Architecture::all().count());
+    let mut ids: Vec<_> = FAMILIES.iter().map(|f| f.id()).collect();
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), FAMILIES.len(), "duplicate family ids");
@@ -66,12 +63,12 @@ fn every_family_renders_its_template_cases() {
             let name = case["name"].as_str().expect("case name");
             let got = family
                 .render_case(case)
-                .unwrap_or_else(|e| panic!("{} {name}: {e}", family.id));
+                .unwrap_or_else(|e| panic!("{} {name}: {e}", family.id()));
             assert_eq!(
                 got,
                 case["text"].as_str().expect("case text"),
                 "{} {name}",
-                family.id
+                family.id()
             );
         }
     }
@@ -85,12 +82,11 @@ fn every_family_parses_its_golden_checkpoint() {
             tachyon_core::architecture::require(&config, &[family.architecture]).unwrap(),
             family.architecture,
             "{}: architecture names",
-            family.id
+            family.id()
         );
         let geometry = family
             .golden_config(Path::new(ROOT))
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(family.id, family.architecture.id());
         assert!(geometry.vocab > 0 && geometry.layers > 0 && geometry.hidden > 0);
         assert!(geometry.top_k > 0 && geometry.experts >= geometry.top_k);
         assert!(!geometry.eos.is_empty());
@@ -107,7 +103,7 @@ fn every_family_parses_its_golden_checkpoint() {
             assert!(
                 ids.iter().all(|&id| (id as usize) < vocab),
                 "{}: {label} outside the {vocab} vocab",
-                family.id
+                family.id()
             );
         }
         assert_eq!(
@@ -119,7 +115,7 @@ fn every_family_parses_its_golden_checkpoint() {
             assert!(
                 seen.insert(row.pos),
                 "{}: duplicate row {}",
-                family.id,
+                family.id(),
                 row.pos
             );
             assert!(row.ids.iter().all(|&id| (id as usize) < vocab));
@@ -238,7 +234,8 @@ fn every_family_matches_its_golden_logits() {
         if std::env::var(family.run_env).as_deref() != Ok("1") {
             eprintln!(
                 "{}: skipped, set {}=1 to load the checkpoint",
-                family.id, family.run_env
+                family.id(),
+                family.run_env
             );
             continue;
         }
@@ -248,17 +245,18 @@ fn every_family_matches_its_golden_logits() {
         assert!(
             dir.join("model.safetensors.index.json").is_file(),
             "{}: {}=1 but no checkpoint at {}",
-            family.id,
+            family.id(),
             family.run_env,
             dir.display()
         );
         let load = family.load.unwrap_or_else(|| {
             panic!(
                 "{}: {}=1 but no loader in this build",
-                family.id, family.run_env
+                family.id(),
+                family.run_env
             )
         });
-        let mut model = load(&dir).unwrap_or_else(|e| panic!("{}: load: {e}", family.id));
+        let mut model = load(&dir).unwrap_or_else(|e| panic!("{}: load: {e}", family.id()));
         let tol = (family.tolerances)(model.bits());
         let geometry = family
             .golden_config(Path::new(ROOT))
@@ -270,17 +268,17 @@ fn every_family_matches_its_golden_logits() {
 
         let rows = model
             .prefill(&goldens.logits_ids)
-            .unwrap_or_else(|e| panic!("{}: prefill: {e}", family.id));
+            .unwrap_or_else(|e| panic!("{}: prefill: {e}", family.id()));
         assert_eq!(
             rows.len(),
             goldens.logits_ids.len() * vocab,
             "{}: prefill rows",
-            family.id
+            family.id()
         );
         for row in &goldens.rows {
             let start = row.pos * vocab;
             let line = check_row(
-                family.id,
+                family.id(),
                 row,
                 &rows[start..start + vocab],
                 tol.argmax_margin,
@@ -292,14 +290,14 @@ fn every_family_matches_its_golden_logits() {
 
         let first = model
             .prefill(&goldens.prompt_ids)
-            .unwrap_or_else(|e| panic!("{}: prompt prefill: {e}", family.id));
+            .unwrap_or_else(|e| panic!("{}: prompt prefill: {e}", family.id()));
         let mut got = vec![argmax(&first[first.len() - vocab..]) as u32];
         let steps = goldens.tokens.len().min(8);
-        assert!(steps > 0, "{}: golden has no greedy tokens", family.id);
+        assert!(steps > 0, "{}: golden has no greedy tokens", family.id());
         for &fed in &goldens.tokens[..steps.saturating_sub(1)] {
             let row = model
                 .step(fed)
-                .unwrap_or_else(|e| panic!("{}: step: {e}", family.id));
+                .unwrap_or_else(|e| panic!("{}: step: {e}", family.id()));
             got.push(argmax(&row) as u32);
         }
         let same = got
@@ -310,13 +308,13 @@ fn every_family_matches_its_golden_logits() {
         let rate = same as f64 / steps as f64;
         eprintln!(
             "{}: greedy {same}/{steps} teacher-forced, first miss {:?}",
-            family.id,
+            family.id(),
             got.iter().zip(&goldens.tokens).position(|(a, b)| a != b)
         );
         assert!(
             rate >= tol.greedy,
             "{}: greedy agreement {rate} < {}",
-            family.id,
+            family.id(),
             tol.greedy
         );
     }

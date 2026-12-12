@@ -1,56 +1,70 @@
 # Adding a model family
 
-A model family is one entry in the registry at
-`rust/tachyon-model/src/family.rs` plus the per-family module that fills it.
-An entry in `FAMILIES` is what puts a family under the shared contract test
-(`rust/tachyon-model/tests/family.rs`): it renders that family's template
-cases and compares its golden logits against the reference capture. The test
-fails when an `Architecture` variant has no entry, but it does not wire the
-family into serving; the checklist below lists every place that does.
+A family is registered in two tables and one module of its own:
+
+- `SPECS` in `rust/tachyon-core/src/architecture.rs`: the architecture names
+  its checkpoints declare, its stable id, the backends that serve it, and
+  how the desktop recognizes a usable cached checkpoint. `tachyon-core` is
+  the lowest crate and the desktop app compiles the same file, so the CLI,
+  the mesh, the server and the desktop all read these facts from one place.
+- `FAMILIES` in `rust/tachyon-model/src/family.rs`: the config parser, the
+  loader, the chat renderer and the golden files, each from the family's
+  `src/<family>/family.rs`.
+
+Nothing else lists families. The accepted architectures per backend, the
+error text for an unsupported checkpoint, the desktop's model list and cache
+scan, the memory plan gate and the chat shape the server uses all derive
+from those two tables.
 
 ## What a family brings
 
 | Piece | Where |
 | --- | --- |
-| Architecture names | `Architecture` in `rust/tachyon-core/src/architecture.rs` |
+| Architecture names, id, backends, desktop cache rule, memory-plan flag | `SPECS` entry in `rust/tachyon-core/src/architecture.rs` |
 | Config parser | the family's `Config::from_json_str`, adapted in `src/<family>/family.rs` |
-| Loader | the family's `Model`, adapted to `ParityModel` in `src/<family>/family.rs` |
+| Loader (parity) | the family's `Model`, adapted to `ParityModel` in `src/<family>/family.rs` |
 | Chat renderer | `src/<family>/template.rs` (or `chat_template.rs` for Qwen-shape families) |
 | Golden files | `src/<family>/golden/`: `config.json`, `template_cases.json`, `logits.json` |
-| Registry entry | `src/<family>/family.rs` `FAMILY` |
-
-The registry entry names the environment variables, the default checkpoint
-directory, the golden directory and the tolerances. Architecture names stay
-in `tachyon-core` because the CLI, server and desktop reject unknown
-checkpoints before any weights are read; the registry keys off the same
-`Architecture` value.
+| Registry entry | `src/<family>/family.rs` `FAMILY`, listed in `FAMILIES` |
+| Serving loader | one arm per backend in `load_backend` (`rust/tachyon-cli/src/main.rs`) |
 
 ## Checklist
 
-1. Add the `Architecture` variant to `rust/tachyon-core/src/architecture.rs`
-   with its `names()` aliases and `id()`, and to `Architecture::ALL`. Add it
-   to the backend lists `MLX` and, when the portable, torch or mesh backends
-   serve it, `QWEN4` (`identify` looks names up in `MLX`, so a family missing
-   there is never recognized). A checkpoint's `config.json` `architectures`
-   list must match one family only; `model_type` is not a fallback.
-2. Parse the config and return `Geometry` (vocab, hidden, layers, experts,
-   top-k, EOS ids). Reject variants the graph does not implement.
-3. Implement `ParityModel` for the loaded model: `prefill` returns every row
-   of a fresh prefill, `step` returns the last row after one token, `bits`
-   reports the load precision.
-4. Point the registry's `render` at the family's renderer and
-   `template` at the right `TemplateFamily`.
-5. Append the family's `FAMILY` to `FAMILIES` in
+1. Add the `Architecture` variant and its `SPECS` entry in
+   `rust/tachyon-core/src/architecture.rs`: names (a checkpoint's
+   `architectures` list must match one family only; `model_type` is not a
+   fallback), id, `backends` (`Mlx`, `Torch`, `Portable`, `Mesh`: only the
+   backends that have a loader), `cache_bits` (the quantization of a cached
+   checkpoint the engine loads as is, `None` for one it quantizes on load),
+   `memory_plan` (whether the memory planner and speed table describe it).
+   Add the variant to the `variants()` list in that file's tests.
+2. Write the family module `rust/tachyon-model/src/<family>/`: parse the
+   config into `Geometry` (vocab, hidden, layers, experts, top-k, EOS ids;
+   reject variants the graph does not implement), implement `ParityModel`
+   for the loaded model (`prefill` returns every row of a fresh prefill,
+   `step` the last row after one token, `bits` the load precision), and
+   point `render` and `template` at the renderer and its `TemplateFamily`.
+3. Define `FAMILY` in `src/<family>/family.rs` and append it to `FAMILIES` in
    `rust/tachyon-model/src/family.rs`.
-6. Add the match arm for the new variant where `serve` picks a loader
-   (`load_backend` in `rust/tachyon-cli/src/main.rs`) and, if the desktop
-   app should list it, the arms in `rust/tachyon-desktop/src/caches.rs`
-   (which cache checkpoints count as usable); the compiler flags the
-   exhaustive matches, and `rust/tachyon-desktop/src/catalog.rs` follows the
-   core lists from step 1.
-7. Capture the three golden files (commands below).
-8. Run `cargo test -p tachyon-model --test family`; the template and config
-   cases run without a checkpoint.
+4. Add the loader arm for each backend in `SPECS`: the compiler flags the
+   exhaustive `match family` in `load_backend` for the MLX, torch and
+   portable paths.
+5. Capture the three golden files (commands below).
+6. Run `cargo test -p tachyon-core --lib` and
+   `cargo test -p tachyon-model --test family`.
+
+What fails when a step is missing:
+
+| Missing | Failure |
+| --- | --- |
+| `SPECS` entry for a variant | `architecture` unit test (`variants()` forces the variant into the list; `every_architecture_has_one_spec_and_stable_id`) |
+| `FAMILIES` entry for a `SPECS` entry | `families_cover_every_architecture_exactly_once` (shared test), and `family::of` panics |
+| Loader arm in `load_backend` | compile error (exhaustive `match`) in a build with that backend |
+| Golden files or a template case that differs | `every_family_renders_its_template_cases`, `every_family_parses_its_golden_checkpoint` |
+| Logit drift beyond the tolerances | `every_family_matches_its_golden_logits` (opt-in, needs the checkpoint) |
+
+The desktop needs no edit: `catalog::supported` picks a backend's set from
+`SPECS` and `caches.rs` reads `cache_bits`.
 
 ## Capturing the goldens
 

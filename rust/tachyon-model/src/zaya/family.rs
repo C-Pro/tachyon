@@ -12,7 +12,6 @@ use crate::family::{Family, Geometry, Tolerances};
 
 pub const FAMILY: Family = Family {
     architecture: Architecture::Zaya,
-    id: "zaya",
     run_env: "TACHYON_RUN_ZAYA",
     default_dir: super::default_dir,
     template: TemplateFamily::Zaya,

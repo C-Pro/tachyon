@@ -1300,8 +1300,8 @@ fn profile_view(
     let need = safetensors_bytes(&ckpt);
     // The speed table and the memory plan describe the Qwen4 checkpoint only.
     let qwen4 = need > 0
-        && catalog::family(&catalog::architectures(&ckpt), catalog::supported(p))
-            == Some(catalog::architecture::Architecture::Qwen4);
+        && catalog::family(&catalog::architectures(&ckpt), &catalog::supported(p))
+            .is_some_and(|family| family.memory_plan());
     let speed = qwen4
         .then(|| {
             let budget =
@@ -1502,7 +1502,7 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
             let supported = match e.kind {
                 Kind::Checkpoint => {
                     (architectures.is_empty() && status != Status::Ready)
-                        || catalog::family(&architectures, supported_families).is_some()
+                        || catalog::family(&architectures, &supported_families).is_some()
                 }
                 _ => true,
             };
@@ -1514,7 +1514,7 @@ pub async fn models(state: State<'_, App>) -> Res<Vec<ModelView>> {
                     .filter(|f| {
                         f.path != path
                             && (e.kind != Kind::Checkpoint
-                                || catalog::family(&f.architectures, supported_families).is_some())
+                                || catalog::family(&f.architectures, &supported_families).is_some())
                     })
                     .collect()
             };
@@ -1590,7 +1590,7 @@ pub async fn model_use(state: State<'_, App>, id: String) -> Res<()> {
     if e.kind == Kind::Checkpoint {
         catalog::architecture::require(
             &catalog::read_config(&path)?,
-            catalog::supported(&cfg.profile()),
+            &catalog::supported(&cfg.profile()),
         )?;
     }
     let path = path.display().to_string();
@@ -1623,7 +1623,7 @@ pub async fn caches_scan(state: State<'_, App>) -> Res<Vec<crate::caches::Found>
     let cfg = state.store.get();
     let known: Vec<String> = catalog::all(&cfg).into_iter().map(|e| e.repo).collect();
     let supported = catalog::supported(&cfg.profile());
-    let all = tauri::async_runtime::spawn_blocking(move || crate::caches::scan(supported))
+    let all = tauri::async_runtime::spawn_blocking(move || crate::caches::scan(&supported))
         .await
         .map_err(|e| e.to_string())?;
     Ok(all
@@ -1641,7 +1641,7 @@ pub async fn model_adopt(state: State<'_, App>, repo: String, path: String) -> R
     let cfg = state.store.get();
     let existing = catalog::all(&cfg).into_iter().find(|e| e.repo == repo);
     if existing.as_ref().is_none_or(|e| e.kind == Kind::Checkpoint) {
-        catalog::architecture::require(&config, catalog::supported(&cfg.profile()))?;
+        catalog::architecture::require(&config, &catalog::supported(&cfg.profile()))?;
     }
     let id = existing
         .as_ref()
@@ -2145,7 +2145,7 @@ pub async fn hub_probe(state: State<'_, App>, repo: String) -> Res<Probe> {
         .collect();
     let mem_total = state.probe.lock().unwrap().view(None).mem_total;
     Ok(Probe {
-        supported: catalog::family(&architectures, catalog::supported(&cfg.profile())).is_some(),
+        supported: catalog::family(&architectures, &catalog::supported(&cfg.profile())).is_some(),
         bits,
         group_size,
         fit: catalog::fit(settings::DEFAULT_BACKEND, bytes, mem_total),

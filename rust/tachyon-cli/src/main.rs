@@ -480,8 +480,11 @@ fn serve() {
         && !mesh_on
         // The planner reads Qwen4 headers; any other family loads unplanned.
         && tachyon_core::config::read_checkpoint(&model_dir).is_ok_and(|config| {
-            tachyon_core::architecture::require(&config, tachyon_core::architecture::QWEN4)
-                .is_ok()
+            tachyon_core::architecture::require(
+                &config,
+                &tachyon_core::architecture::serving(tachyon_core::architecture::Backend::Mlx),
+            )
+            .is_ok_and(|family| family.memory_plan())
         })
         && model_dir.join("model.safetensors.index.json").is_file()
     {
@@ -612,6 +615,9 @@ struct Load {
 
 /// Start the backend `load.kind` names and wait for its weights; any problem
 /// ends the process with a message, as `serve` always did.
+#[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
+use tachyon_core::architecture::Architecture;
+
 #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
 fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
     let Load {
@@ -624,14 +630,14 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         max_queue,
     } = load;
     #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
-    let architecture = |supported: &[tachyon_core::architecture::Architecture]| {
+    let architecture = |backend: tachyon_core::architecture::Backend| {
         let config = tachyon_core::config::read_checkpoint(model_dir).unwrap_or_else(|e| {
             fail(format!(
                 "checkpoint {} (pass --model): {e}",
                 model_dir.display()
             ))
         });
-        tachyon_core::architecture::require(&config, supported)
+        tachyon_core::architecture::require(&config, &tachyon_core::architecture::serving(backend))
             .unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", model_dir.display())))
     };
     let (model_dir, model_id) = (model_dir.clone(), model_id.clone());
@@ -660,7 +666,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            let family = architecture(tachyon_core::architecture::TORCH);
+            let family = architecture(tachyon_core::architecture::Backend::Torch);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
@@ -674,25 +680,28 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                 model_dir.display()
             );
             let dir = model_dir;
-            let backend = if family == tachyon_core::architecture::Architecture::Zaya {
-                eprintln!(
-                    "tachyon serve: ZAYA checkpoint (bf16, TACHYON_TORCH_GRAPH=1 captures the decode step)"
-                );
-                EngineBackend::spawn_zaya_graph(
-                    move || {
-                        let graph = tachyon_torch::zaya::TorchZayaGraph::load(&dir, device)?;
-                        let eos = graph.eos_token_ids().to_vec();
-                        Ok((graph, eos))
-                    },
-                    tokenizer,
-                    model_id,
-                )
-            } else {
-                EngineBackend::spawn_graph(
+            // One arm per family: a family added to `SPECS` is a compile
+            // error here until it has a torch loader or says it has none.
+            let backend = match family {
+                Architecture::Zaya => {
+                    eprintln!(
+                        "tachyon serve: ZAYA checkpoint (bf16, TACHYON_TORCH_GRAPH=1 captures the decode step)"
+                    );
+                    EngineBackend::spawn_zaya_graph(
+                        move || {
+                            let graph = tachyon_torch::zaya::TorchZayaGraph::load(&dir, device)?;
+                            let eos = graph.eos_token_ids().to_vec();
+                            Ok((graph, eos))
+                        },
+                        tokenizer,
+                        model_id,
+                    )
+                }
+                Architecture::Qwen4 => EngineBackend::spawn_graph(
                     move || tachyon_torch::TorchGraph::load(&dir, device),
                     tokenizer,
                     vec![model_id],
-                )
+                ),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -705,7 +714,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            let family = architecture(tachyon_core::architecture::MLX);
+            let family = architecture(tachyon_core::architecture::Backend::Mlx);
             if !model_dir.join("model.safetensors.index.json").is_file() {
                 fail(format!(
                     "checkpoint absent at {} (pass --model)",
@@ -722,15 +731,16 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                 "tachyon serve: loading {} as {model_id} ...",
                 model_dir.display()
             );
+            // One arm per family, as in the torch arm.
             let backend = match family {
-                tachyon_core::architecture::Architecture::Zaya => {
+                Architecture::Zaya => {
                     if ablation.is_some() {
                         fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
                     }
                     eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
                     EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
                 }
-                tachyon_core::architecture::Architecture::Qwen4 => EngineBackend::spawn_qwen4(
+                Architecture::Qwen4 => EngineBackend::spawn_qwen4(
                     model_dir,
                     tokenizer,
                     model_id,
@@ -752,7 +762,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            architecture(tachyon_core::architecture::QWEN4);
+            let family = architecture(tachyon_core::architecture::Backend::Portable);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
@@ -765,11 +775,14 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             );
             let name = name.to_string();
             let dir = model_dir;
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_portable::PortableGraph::load(&dir, &name),
-                tokenizer,
-                vec![model_id],
-            );
+            let backend = match family {
+                Architecture::Qwen4 => EngineBackend::spawn_graph(
+                    move || tachyon_portable::PortableGraph::load(&dir, &name),
+                    tokenizer,
+                    vec![model_id],
+                ),
+                Architecture::Zaya => fail("ZAYA has no portable loader"),
+            };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
                 std::process::exit(1);
