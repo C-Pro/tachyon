@@ -267,3 +267,26 @@ fn graph_body_decode_matches_eager_decode() {
         g.tokens.len()
     );
 }
+
+/// The graph switch is for CUDA and ROCm only: asking for it elsewhere is an
+/// error, turning it off is always fine, and the fused norm can be flipped
+/// between sequences without changing what the model computes beyond bf16.
+#[test]
+fn runtime_switches() {
+    let Some(mut g) = load_with(ZayaOptions::default()) else {
+        return;
+    };
+    let gold = golden();
+    if !matches!(Device::from_env(), Ok(Device::Cuda(_))) {
+        assert!(g.set_graph(true).is_err());
+    }
+    g.set_graph(false).unwrap();
+    let plain = g.prefill(&gold.prompt).unwrap();
+    g.set_fused_norm(true);
+    let fused = g.prefill(&gold.prompt).unwrap();
+    g.set_fused_norm(false);
+    let again = g.prefill(&gold.prompt).unwrap();
+    assert_eq!(plain, again, "switching back restores the reference's norm");
+    let (max, _) = diff(&plain, &fused);
+    assert!(max <= MAX_ABS, "fused norm moved the logits by {max}");
+}

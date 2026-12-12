@@ -270,6 +270,30 @@ impl TorchZayaGraph {
         bridge::zaya_state_reset(self.state.pin_mut());
     }
 
+    /// Runs single rows through the captured graph (`true`) or eagerly, from
+    /// the next forward on. Only a CUDA or ROCm build with graph support can
+    /// say yes; [`ZayaOptions::graph`] sets the start value.
+    pub fn set_graph(&mut self, on: bool) -> Result<(), Error> {
+        #[cfg(tachyon_torch)]
+        {
+            check(bridge::zaya_state_set_graph(self.state.pin_mut(), on))
+        }
+        #[cfg(not(tachyon_torch))]
+        {
+            let _ = on;
+            Err(crate::not_linked())
+        }
+    }
+
+    /// Switches between the reference's RMSNorm op chain and `at::rms_norm`
+    /// (see [`ZayaOptions::fused_norm`]); a captured graph is rebuilt.
+    pub fn set_fused_norm(&mut self, on: bool) {
+        #[cfg(tachyon_torch)]
+        bridge::zaya_set_fused_norm(self.model.model.pin_mut(), on);
+        #[cfg(not(tachyon_torch))]
+        let _ = on;
+    }
+
     /// Records, for the next forwards, the expert each layer picks per row
     /// (see [`Self::trace`]). A traced single row runs eagerly, not through
     /// the captured graph.

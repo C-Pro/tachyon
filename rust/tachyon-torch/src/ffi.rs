@@ -198,6 +198,8 @@ pub(crate) mod bridge {
         fn zaya_state_len(state: &ZayaState) -> u64;
         /// Records the expert each layer picked for every row of the next
         /// forwards (see [`zaya_trace`]).
+        fn zaya_state_set_graph(state: Pin<&mut ZayaState>, on: bool) -> Status;
+        fn zaya_set_fused_norm(model: Pin<&mut ZayaModel>, on: bool);
         fn zaya_set_trace(state: Pin<&mut ZayaState>, on: bool);
         /// The experts of the last traced forward, layer-major `[layers][rows]`.
         fn zaya_trace(state: &ZayaState) -> Vec<i32>;

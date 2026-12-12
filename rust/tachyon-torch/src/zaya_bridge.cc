@@ -289,6 +289,7 @@ struct ZGraph {
 #endif
   bool warmed = false;
   bool captured = false;
+  bool fused = false;  // the norm kernel the capture was made with
   int64_t cap = 0;
   std::vector<const void*> kv_ptrs;
   Tensor ctl;     // [2] long: token, position
@@ -305,6 +306,7 @@ struct ZayaState::Impl {
   int64_t len = 0;
   bool poisoned = false;
   bool trace_on = false;
+  bool use_graph = false;  // single rows run through the captured graph
   std::vector<int32_t> trace;  // [layers][rows] of the last traced forward
 
   void reset(const ZayaModel::Impl& m) {
@@ -725,11 +727,12 @@ void forward_graph(
     g.warmed = true;
   } else {
 #if defined(TACHYON_TORCH_CUDA_GRAPH)
-    if (!g.captured || g.cap != cap || g.kv_ptrs != ptrs) {
+    if (!g.captured || g.cap != cap || g.kv_ptrs != ptrs || g.fused != m.fused_norm) {
       c10::cuda::device_synchronize();
       g.graph = std::make_unique<at::cuda::CUDAGraph>();
       g.cap = cap;
       g.kv_ptrs = ptrs;
+      g.fused = m.fused_norm;
       auto side = c10::cuda::getStreamFromPool();
       {
         c10::cuda::CUDAStreamGuard guard(side);
@@ -820,16 +823,15 @@ Status zaya_finalize(ZayaModel& model) {
       fail("model already finalized");
     }
     m.build();
-    if (m.want_graph) {
+#if defined(TACHYON_TORCH_CUDA_GRAPH)
+    m.graph_ok = m.device.is_cuda();
+#endif
+    if (m.want_graph && !m.graph_ok) {
       if (!m.device.is_cuda()) {
         fail("TACHYON_TORCH_GRAPH=1 needs a CUDA or ROCm device, not " + m.device.str());
       }
-#if defined(TACHYON_TORCH_CUDA_GRAPH)
-      m.graph_ok = true;
-#else
       fail("TACHYON_TORCH_GRAPH=1: this build has no CUDA graph support (point CUDA_HOME at "
            "the CUDA toolkit, or build with TACHYON_TORCH_HIP_GRAPH=1 on ROCm, and rebuild)");
-#endif
     }
     m.finalized = true;
   });
@@ -847,7 +849,7 @@ rust::String zaya_summary(const ZayaModel& model) {
   const auto& m = model.impl();
   std::ostringstream s;
   s << "device=" << m.device.str() << " torch=" << TORCH_VERSION << " layers=" << m.n_layers
-    << " experts=" << m.E << " device_mb=" << (m.device_bytes >> 20) << " graph=" << (m.graph_ok ? 1 : 0) << " graph_body=" << (m.graph_body_only ? 1 : 0)
+    << " experts=" << m.E << " device_mb=" << (m.device_bytes >> 20) << " graph=" << (m.want_graph ? 1 : 0) << " graph_capable=" << (m.graph_ok ? 1 : 0) << " graph_body=" << (m.graph_body_only ? 1 : 0)
     << " fused_norm=" << (m.fused_norm ? 1 : 0);
   return rust::String(s.str());
 }
@@ -860,6 +862,7 @@ Status zaya_state_new(const ZayaModel& model, std::unique_ptr<ZayaState>& out) {
     }
     auto impl = std::make_unique<ZayaState::Impl>();
     impl->reset(m);
+    impl->use_graph = m.want_graph;
     out = std::make_unique<ZayaState>(std::move(impl));
   });
 }
@@ -872,6 +875,21 @@ void zaya_state_reset(ZayaState& state) {
 
 uint64_t zaya_state_len(const ZayaState& state) {
   return static_cast<uint64_t>(state.impl().len);
+}
+
+Status zaya_state_set_graph(ZayaState& state, bool on) {
+  return guarded([&] {
+    auto& s = state.impl();
+    if (on && !s.model->graph_ok) {
+      fail("this device or build cannot capture a graph (CUDA or ROCm with graph support)");
+    }
+    s.use_graph = on;
+    s.graph.reset();  // eager steps replace the conv rows a capture points at
+  });
+}
+
+void zaya_set_fused_norm(ZayaModel& model, bool on) {
+  model.impl().fused_norm = on;
 }
 
 void zaya_set_trace(ZayaState& state, bool on) {
@@ -912,7 +930,7 @@ Status zaya_forward(
            " rows run");
     }
     st.poisoned = true;
-    if (tokens.size() == 1 && (m.graph_body_only || (m.graph_ok && !st.trace_on))) {
+    if (tokens.size() == 1 && (m.graph_body_only || (st.use_graph && !st.trace_on))) {
       forward_graph(m, st, tokens[0], tail_rows, logits, argmax);
     } else {
       std::vector<int64_t> ids(tokens.begin(), tokens.end());
