@@ -48,11 +48,40 @@ struct Attn<D: Device> {
     k_norm: D::Buf,
 }
 
+enum Pair<W> {
+    Separate { first: Lin<W>, second: Lin<W> },
+    Fused { linear: Lin<W>, widths: [usize; 2] },
+}
+
+impl<W> Pair<W> {
+    fn forward<D: Device<Weight = W>>(
+        &self,
+        dev: &D,
+        x: &D::Buf,
+        rows: usize,
+    ) -> Result<[D::Buf; 2], Error> {
+        match self {
+            Self::Separate { first, second } => Ok([
+                dev.linear(&first.w, x, rows)?,
+                dev.linear(&second.w, x, rows)?,
+            ]),
+            Self::Fused { linear, widths } => {
+                parts(dev.split(&dev.linear(&linear.w, x, rows)?, rows, widths)?)
+            }
+        }
+    }
+
+    fn prefetch<'a>(&'a self, weights: &mut Vec<&'a W>) {
+        match self {
+            Self::Separate { first, second } => weights.extend([&first.w, &second.w]),
+            Self::Fused { linear, .. } => weights.push(&linear.w),
+        }
+    }
+}
+
 struct DeltaNet<D: Device> {
-    qkv: Lin<D::Weight>,
-    z: Lin<D::Weight>,
-    b: Lin<D::Weight>,
-    a: Lin<D::Weight>,
+    qkv_z: Pair<D::Weight>,
+    ba: Pair<D::Weight>,
     out: Lin<D::Weight>,
     conv: D::Buf,
     a_log: D::Buf,
@@ -553,10 +582,14 @@ impl<D: Device> Model<D> {
                 LayerType::LinearAttention => {
                     let a = format!("{p}.linear_attn");
                     Mixer::DeltaNet(DeltaNet {
-                        qkv: ld.linear(&format!("{a}.in_proj_qkv"))?,
-                        z: ld.linear(&format!("{a}.in_proj_z"))?,
-                        b: ld.linear(&format!("{a}.in_proj_b"))?,
-                        a: ld.linear(&format!("{a}.in_proj_a"))?,
+                        qkv_z: Pair::Separate {
+                            first: ld.linear(&format!("{a}.in_proj_qkv"))?,
+                            second: ld.linear(&format!("{a}.in_proj_z"))?,
+                        },
+                        ba: Pair::Separate {
+                            first: ld.linear(&format!("{a}.in_proj_b"))?,
+                            second: ld.linear(&format!("{a}.in_proj_a"))?,
+                        },
                         out: ld.linear(&format!("{a}.out_proj"))?,
                         conv: ld.conv(
                             &format!("{a}.conv1d.weight"),
@@ -681,11 +714,9 @@ impl<D: Device> Model<D> {
                 }),
                 LayerType::LinearAttention => {
                     let qkv_z = ck.get_gguf(&format!("{p}.attn_qkv_gate.weight"))?;
-                    let qkv = ld.gguf_linear_from(&qkv_z.row_slice(0, qkv_dim)?)?;
-                    let z = ld.gguf_linear_from(&qkv_z.row_slice(qkv_dim, z_dim)?)?;
+                    let qkv_z = ld.gguf_linear_from(&qkv_z.row_slice(0, qkv_dim + z_dim)?)?;
                     let ba = ck.get_gguf(&format!("{p}.ssm_beta_alpha.weight"))?;
-                    let b = ld.gguf_linear_from(&ba.row_slice(0, nv)?)?;
-                    let a = ld.gguf_linear_from(&ba.row_slice(nv, nv)?)?;
+                    let ba = ld.gguf_linear_from(&ba.row_slice(0, 2 * nv)?)?;
 
                     // GGUF stores precomputed `-exp(A_log)`; recover `A_log = ln(-ssm_a)`.
                     let ssm_a = ck.get_gguf(&format!("{p}.ssm_a"))?.to_f32()?;
@@ -694,10 +725,14 @@ impl<D: Device> Model<D> {
                     let a_log = ld.dev.upload(&a_log)?;
 
                     Mixer::DeltaNet(DeltaNet {
-                        qkv: ld.gguf_prepare(qkv, &format!("{p}.attn_qkv"))?,
-                        z: ld.gguf_prepare(z, &format!("{p}.attn_gate"))?,
-                        b: ld.gguf_prepare(b, &format!("{p}.ssm_beta"))?,
-                        a: ld.gguf_prepare(a, &format!("{p}.ssm_alpha"))?,
+                        qkv_z: Pair::Fused {
+                            linear: ld.gguf_prepare(qkv_z, &format!("{p}.attn_qkv_gate"))?,
+                            widths: [qkv_dim, z_dim],
+                        },
+                        ba: Pair::Fused {
+                            linear: ld.gguf_prepare(ba, &format!("{p}.ssm_beta_alpha"))?,
+                            widths: [nv, nv],
+                        },
                         out: ld.gguf_linear(&format!("{p}.ssm_out.weight"))?,
                         conv: ld.gguf_conv(
                             &format!("{p}.ssm_conv1d.weight"),
@@ -877,7 +912,11 @@ impl<D: Device> Model<D> {
             w.extend([&l.attn_hc.down.w, &l.attn_hc.up.w]);
             match &l.mixer {
                 Mixer::Attn(a) => w.extend([&a.q.w, &a.k.w, &a.v.w, &a.o.w]),
-                Mixer::DeltaNet(g) => w.extend([&g.qkv.w, &g.z.w, &g.b.w, &g.a.w, &g.out.w]),
+                Mixer::DeltaNet(g) => {
+                    g.qkv_z.prefetch(&mut w);
+                    g.ba.prefetch(&mut w);
+                    w.push(&g.out.w);
+                }
             }
             w.extend([&l.mlp_hc.down.w, &l.mlp_hc.up.w]);
             let m = &l.moe;
@@ -996,10 +1035,8 @@ impl<D: Device> Model<D> {
             lin.value_head_dim,
         );
         let (key_dim, value_dim) = (nk * dk, nv * dv);
-        let mixed = dev.linear(&g.qkv.w, x, rows)?;
-        let z = dev.linear(&g.z.w, x, rows)?;
-        let b = dev.linear(&g.b.w, x, rows)?;
-        let a = dev.linear(&g.a.w, x, rows)?;
+        let [mixed, z] = g.qkv_z.forward(dev, x, rows)?;
+        let [b, a] = g.ba.forward(dev, x, rows)?;
         let shape = ConvShape {
             rows,
             channels: 2 * key_dim + value_dim,
@@ -1204,4 +1241,66 @@ fn load_ple_gguf<D: Device>(
         norm_conv: ld.gguf_vector(&format!("{p}.ple_norm_conv.weight"))?,
         conv: ld.gguf_conv(&format!("{p}.ple_conv1d.weight"), width, site.conv_kernel)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use crate::kernels::Cpu;
+    use crate::weights::Bytes;
+    use tachyon_formats::GgmlType;
+
+    fn matrix(values: &[f32]) -> GgufTensor {
+        GgufTensor {
+            name: "projection".into(),
+            dims: vec![2, values.len() / 2],
+            ty: GgmlType::F32,
+            bytes: Bytes::from_slice(
+                &values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    fn lin(t: &GgufTensor) -> Lin<Linear> {
+        let (rows, cols, weights) = t.into_weights().unwrap();
+        Lin {
+            rows,
+            cols,
+            w: Linear {
+                id: HOST_ONLY,
+                rows,
+                cols,
+                weights,
+            },
+        }
+    }
+
+    #[test]
+    fn paired_projections_split_each_input_row() {
+        let dev = Host::new(Box::new(Cpu));
+        let packed = matrix(&[1., 2., 3., 4., 5., 6.]);
+        let fused = Pair::Fused {
+            linear: lin(&packed),
+            widths: [2, 1],
+        };
+        let separate = Pair::Separate {
+            first: lin(&packed.row_slice(0, 2).unwrap()),
+            second: lin(&packed.row_slice(2, 1).unwrap()),
+        };
+        for rows in [1, 3] {
+            let x = [1., 0., 0., 1., 1., -1.][..rows * 2].to_vec();
+            let expected = separate.forward(&dev, &x, rows).unwrap();
+            assert_eq!(fused.forward(&dev, &x, rows).unwrap(), expected);
+            assert_eq!(expected[1], [5., 6., -1.][..rows]);
+        }
+        let mut hints = Vec::new();
+        fused.prefetch(&mut hints);
+        assert_eq!(hints.len(), 1);
+        separate.prefetch(&mut hints);
+        assert_eq!(hints.len(), 3);
+    }
 }

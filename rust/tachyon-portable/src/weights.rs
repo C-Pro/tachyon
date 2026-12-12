@@ -26,6 +26,17 @@ pub struct Bytes {
 }
 
 impl Bytes {
+    #[cfg(test)]
+    pub(crate) fn from_slice(data: &[u8]) -> Self {
+        let mut map = memmap2::MmapMut::map_anon(data.len()).unwrap();
+        map.copy_from_slice(data);
+        Self {
+            map: Arc::new(map.make_read_only().unwrap()),
+            start: 0,
+            len: data.len(),
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.map[self.start..self.start + self.len]
     }
