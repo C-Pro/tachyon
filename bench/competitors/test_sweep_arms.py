@@ -36,6 +36,35 @@ def free_port():
     return port
 
 
+# The guard is stubbed for the whole module: these tests drive stub servers,
+# so the real preflight would only measure whatever else runs on the host (a
+# held model lock or a swapping machine turns every run into a refusal or an
+# invalid result). The stub answers like a quiet host.
+QUIET_GUARD = """#!/bin/sh
+case "$1" in
+  check) echo '{"ok":true,"forced":false,"plan_mb":0,"free_mb":100000,"busy":null,"refusals":[],"swapouts":0,"page_size":16384,"gpu_util":null}' ;;
+  sample) echo '{"swapouts":0,"page_size":16384,"gpu_util":null,"free_mb":100000}' ;;
+  *) "$@" ;;
+esac
+"""
+_guard_dir = None
+
+
+def setUpModule():
+    global _guard_dir
+    _guard_dir = tempfile.mkdtemp()
+    path = os.path.join(_guard_dir, "bench-guard.sh")
+    with open(path, "w") as f:
+        f.write(QUIET_GUARD)
+    os.chmod(path, 0o755)
+    os.environ["TACHYON_BENCH_GUARD"] = path
+
+
+def tearDownModule():
+    os.environ.pop("TACHYON_BENCH_GUARD", None)
+    shutil.rmtree(_guard_dir, ignore_errors=True)
+
+
 GUARD_OK = """#!/bin/sh
 # stub: supports check
 case "$1" in

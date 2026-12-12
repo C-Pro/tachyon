@@ -12,6 +12,14 @@ Safety: no model path is accepted here. ``--runner-cmd`` is refused when
 ``TACHYON_RUN_QWEN4=1`` or when it names ``qwen4``; the 32 GB checkpoint is
 never loaded by this harness. A real run is a gate only on a quiet host
 (``gate`` in the report), never in dry-run.
+
+A real run also takes the shared bench preflight (``--plan-mb``, ``--force``):
+it refuses while another model process holds the host or free memory is below
+the plan, records the override, and samples host swap-outs and GPU
+utilization; a swap marks the run invalid. This harness is a client: the
+server it measures (the port in the runner command's ``--base-url``, or
+``--server-port``) is allowed, and the default plan is 0 because it loads no
+model.
 """
 
 from __future__ import annotations
@@ -32,6 +40,9 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import bench_guard  # the one host preflight, shared with tools/bench-guard.sh
 
 SCHEMA_VERSION = "tachyon-quality/1"
 SCHEMA_PATH = Path(__file__).resolve().with_name("schema.json")
@@ -551,7 +562,8 @@ def evaluator_config(args: argparse.Namespace, contexts: Sequence[int],
 def build_report(args: argparse.Namespace, mode: str, simulated: bool,
                  data: dict[str, Any], baseline: dict[str, Any],
                  info: dict[str, Any], limits: dict[str, int | None],
-                 contexts: Sequence[int], ruler_tasks: Sequence[str]) -> dict[str, Any]:
+                 contexts: Sequence[int], ruler_tasks: Sequence[str],
+                 guard: dict[str, Any]) -> dict[str, Any]:
     config = evaluator_config(args, contexts, ruler_tasks)
     effective_threshold = config["kld_threshold_64k"]
 
@@ -699,18 +711,28 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
             "ok": finite({"kld": kld_rows, "ruler": ruler_rows, "tasks": task_rows}),
             "detail": "no NaN/Inf",
         },
+        {
+            "name": "host_no_swap",
+            "ok": not guard["invalid"],
+            "detail": f"host swapouts_delta={guard['swapouts_delta']} "
+                      f"over {len(guard['samples'])} samples"
+                      + (f" ({guard['invalid_reason']})"
+                         if guard["invalid_reason"] else ""),
+        },
     ]
 
     env = env_block(args, info, limits, simulated)
     # A gate needs a real checkpoint hash, a real backend, applied limits and a
-    # quiet host. The fixture backend and a null sha stay schema evidence only.
+    # quiet host. The fixture backend and a null sha stay schema evidence only,
+    # and a forced preflight is not a gate.
     real_model = bool(env.get("model_sha256")) and env.get("backend") not in (
         None, "fake", "fixture",
     )
     gate = ((not simulated) and real_model and env["limits_applied"]
             and env["quiet_host"] and baseline_complete
             and bool(env.get("family"))
-            and baseline.get("family") in (None, env.get("family")))
+            and baseline.get("family") in (None, env.get("family"))
+            and not guard["forced"])
 
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -720,6 +742,7 @@ def build_report(args: argparse.Namespace, mode: str, simulated: bool,
         "gate": bool(gate),
         "ok": all(item["ok"] for item in assertions),
         "env": env,
+        "guard": guard,
         "config": config,
         "kld": {
             "reference": info.get("reference") or "fp16-kv",
@@ -1027,8 +1050,8 @@ def validate_report(report: Any) -> list[str]:
     for key, kind in (
         ("schema", str), ("generated_at", str), ("mode", str),
         ("simulated", bool), ("gate", bool), ("ok", bool), ("env", dict),
-        ("config", dict), ("kld", dict), ("ruler", dict), ("tasks", dict),
-        ("determinism", dict), ("assertions", list),
+        ("guard", dict), ("config", dict), ("kld", dict), ("ruler", dict),
+        ("tasks", dict), ("determinism", dict), ("assertions", list),
     ):
         require("report", report, key, kind)
     if errors:
@@ -1053,6 +1076,22 @@ def validate_report(report: Any) -> list[str]:
             value = report["env"][key]
             if value is not None and not isinstance(value, (str, int, float)):
                 errors.append(f"report.env.{key}: bad type {type(value).__name__}")
+
+    for key, kind in (
+        ("checked", bool), ("forced", bool), ("plan_mb", int),
+        ("free_mb", int), ("busy", str), ("refusals", list),
+        ("samples", list), ("swapouts_delta", int), ("swapout_bytes", int),
+        ("gpu_util_p50", (int, float)), ("gpu_util_max", (int, float)),
+        ("invalid", bool), ("invalid_reason", str),
+    ):
+        require("report.guard", report["guard"], key, kind,
+                nullable=key in ("free_mb", "busy", "gpu_util_p50",
+                                 "gpu_util_max", "invalid_reason"))
+    for i, sample in enumerate(report["guard"].get("samples") or []):
+        where = f"report.guard.samples[{i}]"
+        for key, kind in (("t_s", (int, float)), ("swapouts", int),
+                          ("gpu_util", (int, float))):
+            require(where, sample, key, kind, nullable=key == "gpu_util")
 
     config = report["config"]
     for key, kind in (
@@ -1257,6 +1296,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--allow-large-model", action="store_true",
                         help="opt in to a runner that names qwen4; also needs "
                              "TACHYON_RUN_QWEN4=1")
+    parser.add_argument("--plan-mb", type=int,
+                        default=int(os.environ.get("GUARD_PLAN_MB", "0")),
+                        help="free memory the run needs in MiB; the default 0 "
+                             "is for this client-only harness, which loads no "
+                             "model (the server it measures is already up)")
+    parser.add_argument("--server-port", type=int, action="append", default=[],
+                        help="local port of a server under test, which the "
+                             "preflight must not refuse; repeatable. Ports in "
+                             "the runner command's --base-url/--url are added")
+    parser.add_argument("--force", action="store_true",
+                        help="start despite a busy host or low free memory; "
+                             "the override is recorded in the JSON")
     parser.add_argument("--out", help="write JSON here (default stdout)")
     parser.add_argument("--markdown",
                         help="write Markdown here (default: <out>.md when --out is set)")
@@ -1328,6 +1379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("--task-max-drop-points", args.task_max_drop_points, 0.0, False),
         ("--max-mb-per-buffer", args.max_mb_per_buffer, 1, False),
         ("--runner-timeout-s", args.runner_timeout_s, 0.0, True),
+        ("--plan-mb", args.plan_mb, 0, False),
     ):
         if value < minimum or (strict and value <= minimum):
             print(f"{name} must be {'>' if strict else '>='} {minimum}", file=sys.stderr)
@@ -1337,7 +1389,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     contexts = args.contexts
+    if args.dry_run:
+        preflight = None
+        guard = bench_guard.record(False)
+    else:
+        try:
+            preflight = bench_guard.check(
+                args.plan_mb, args.force,
+                allow_ports=bench_guard.server_ports(args.runner_cmd,
+                                                     args.server_port))
+        except bench_guard.GuardRefused as exc:
+            print(f"quality: guard: refusing: {exc}", file=sys.stderr)
+            return 3
+        if preflight["forced"]:
+            print(f"quality: guard: FORCED: {'; '.join(preflight['refusals'])}",
+                  file=sys.stderr)
     limits = memory_limits(args)
+    sampler = None
     try:
         if args.dry_run:
             args.kv_quant = args.kv_quant or "q8"
@@ -1349,15 +1417,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode, simulated = "dry-run", True
         else:
             os.environ["MLX_MAX_MB_PER_BUFFER"] = str(args.max_mb_per_buffer)
+            sampler = bench_guard.Sampler(5.0)
+            sampler.start()
             data, info = collect_runner(args, contexts, args.ruler_tasks, limits)
+            guard = bench_guard.record(True, preflight, sampler.stop())
             baseline = load_baseline(args, None)
             mode, simulated = "runner", False
     except (SystemExit, RunnerError) as exc:
+        if sampler is not None:
+            sampler.stop()
         print(f"quality: {exc}", file=sys.stderr)
         return 2
 
     report = build_report(args, mode, simulated, data, baseline, info, limits,
-                          contexts, args.ruler_tasks)
+                          contexts, args.ruler_tasks, guard)
     errors = validate_report(report)
     if errors:
         print("internal schema violation:", file=sys.stderr)

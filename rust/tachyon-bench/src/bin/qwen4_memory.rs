@@ -33,6 +33,7 @@ fn golden(name: &str) -> Vec<u32> {
 }
 
 fn main() {
+    let _guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let prompt = golden("prompt_ids.json");
     let tokens = golden("tokens128.json");

@@ -49,6 +49,9 @@ fn bits(a: &MlxArray) -> Vec<u32> {
 }
 
 fn main() {
+    // Kernel timings measure the machine when another model holds the GPU:
+    // refuse a busy host and record the host samples in the result JSON.
+    let _guard = tachyon_bench::guard::start_with_plan(0);
     let mut rng = Rng(7);
     for (n, k) in [(8192usize, 2048usize), (2048, 4096)] {
         let w = bf16(&[n, k], &mut rng, -0.05, 0.05);
