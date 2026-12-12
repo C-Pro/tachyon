@@ -153,6 +153,18 @@ impl Activity {
     }
 }
 
+/// Decides whether to stop an idle server. A busy server renews the timer;
+/// `minutes == 0` disables the stop.
+pub fn idle_stop_due(last_activity: &mut Instant, now: Instant, busy: bool, minutes: u32) -> bool {
+    if busy {
+        *last_activity = now;
+        return false;
+    }
+    minutes > 0
+        && now.saturating_duration_since(*last_activity)
+            >= Duration::from_secs(u64::from(minutes) * 60)
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -206,6 +218,88 @@ mod tests {
             g.observe(t + Duration::from_secs(5), GB * 6 / 10, GB / 2, 48 * GB),
             Some(Level::Critical)
         );
+    }
+
+    /// A real `GET /metrics` body once the last generation drained.
+    const IDLE_METRICS: &str = "\
+# HELP tachyon_ttft_ms Mean time to first token, milliseconds.
+# TYPE tachyon_ttft_ms gauge
+tachyon_ttft_ms 41.5
+# HELP tachyon_itl_ms Mean inter-token latency, milliseconds.
+# TYPE tachyon_itl_ms gauge
+tachyon_itl_ms 12.25
+# HELP tachyon_queue_depth Requests waiting for admission.
+# TYPE tachyon_queue_depth gauge
+tachyon_queue_depth 0
+# HELP tachyon_kv_occupancy_ratio KV cache occupancy, 0 to 1.
+# TYPE tachyon_kv_occupancy_ratio gauge
+tachyon_kv_occupancy_ratio 0.125
+# HELP tachyon_prefix_hit_ratio Prefix cache hit rate, 0 to 1.
+# TYPE tachyon_prefix_hit_ratio gauge
+tachyon_prefix_hit_ratio 0.5
+# HELP tachyon_swap_bytes Bytes swapped out of the KV cache.
+# TYPE tachyon_swap_bytes gauge
+tachyon_swap_bytes 0
+# HELP tachyon_client_requests_total Generations finished, per client.
+# TYPE tachyon_client_requests_total counter
+tachyon_client_requests_total{client=\"omp\"} 3
+";
+
+    #[test]
+    fn idle_stop_renews_while_busy_and_fires_once_the_queue_is_empty() {
+        let idle = crate::server::parse_metrics(IDLE_METRICS);
+        assert_eq!(idle["tachyon_queue_depth"], 0.0);
+
+        let start = Instant::now();
+        let mut last = start;
+        let mut activity = Activity::new();
+        assert!(!activity.busy(None, &idle), "an idle server is not busy");
+        assert!(!idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(59),
+            false,
+            1
+        ));
+        assert!(idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(60),
+            false,
+            1
+        ));
+
+        let mut queued = idle.clone();
+        queued.insert("tachyon_queue_depth".to_string(), 1.0);
+        let busy = activity.busy(None, &queued);
+        assert!(busy, "a queued request is work");
+        assert!(!idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(600),
+            busy,
+            1
+        ));
+        assert!(!idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(659),
+            false,
+            1
+        ));
+        assert!(idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(660),
+            false,
+            1
+        ));
+
+        let mut slower = idle.clone();
+        slower.insert("tachyon_ttft_ms".to_string(), 55.0);
+        assert!(activity.busy(None, &slower), "new latency figures are work");
+
+        assert!(!idle_stop_due(
+            &mut last,
+            start + Duration::from_secs(90_000),
+            false,
+            0
+        ));
     }
 
     #[test]

@@ -434,8 +434,8 @@ pub enum Health {
 /// Per-backend serving metrics exposed by `GET /metrics`.
 ///
 /// Backends without instrumentation return [`Metrics::default`] (zeros).
-/// [`MockBackend`] reports [`Metrics::demo`] so the surface is testable without
-/// a model; the real engine can fill these from its worker counters.
+/// [`MockBackend`] reports [`Metrics::demo`] with the number of live producers
+/// as the queue depth; the real engine fills these from its worker counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Metrics {
     /// Mean time to first token, milliseconds.
@@ -458,7 +458,7 @@ impl Metrics {
         Self {
             ttft_ms: 12.5,
             itl_ms: 4.25,
-            queue_depth: 2,
+            queue_depth: 0,
             kv_occupancy: 0.375,
             prefix_hit_rate: 0.5,
             swap_bytes: 0,
@@ -574,6 +574,22 @@ impl Script {
     }
 }
 
+/// Counts an admitted producer even if its task is dropped before its first poll.
+struct MockWorker(Arc<AtomicU64>);
+
+impl MockWorker {
+    fn start(queue: &Arc<AtomicU64>) -> Self {
+        queue.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(queue))
+    }
+}
+
+impl Drop for MockWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 struct MockInner {
     models: Vec<String>,
@@ -582,7 +598,9 @@ struct MockInner {
     capacity: usize,
     delay: Duration,
     stats: Arc<Stats>,
-    metrics: Metrics,
+    /// Fixed snapshot for [`MockBackend::with_metrics`]; `None` tracks producers.
+    metrics: Option<Metrics>,
+    queue: Arc<AtomicU64>,
     requests: Arc<Mutex<Vec<GenerateRequest>>>,
 }
 
@@ -611,7 +629,8 @@ impl MockBackend {
                 capacity: 8,
                 delay: Duration::ZERO,
                 stats: Arc::new(Stats::default()),
-                metrics: Metrics::demo(),
+                metrics: None,
+                queue: Arc::new(AtomicU64::new(0)),
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
         }
@@ -646,8 +665,9 @@ impl MockBackend {
         self
     }
 
+    /// Report this fixed snapshot instead of the live queue depth.
     pub fn with_metrics(mut self, metrics: Metrics) -> Self {
-        Arc::make_mut(&mut self.inner).metrics = metrics;
+        Arc::make_mut(&mut self.inner).metrics = Some(metrics);
         self
     }
 
@@ -679,7 +699,10 @@ impl Backend for MockBackend {
     }
 
     fn metrics(&self) -> Metrics {
-        self.inner.metrics
+        self.inner.metrics.unwrap_or_else(|| Metrics {
+            queue_depth: self.inner.queue.load(Ordering::SeqCst),
+            ..Metrics::demo()
+        })
     }
 
     fn stream(&self, req: GenerateRequest) -> Result<BoxStream, BackendError> {
@@ -714,11 +737,14 @@ impl Backend for MockBackend {
         let (tx, rx) = mpsc::channel(self.inner.capacity);
         let logprobs = req.logprobs;
         let stats = self.inner.stats.clone();
+        let worker = MockWorker::start(&self.inner.queue);
         let delay = self.inner.delay;
         let cancel = req.cancel.clone();
         let total = script.chunks.len();
 
         tokio::spawn(async move {
+            // Drop the guard before the sender, so the gauge hits zero with EOF.
+            let _worker = worker;
             stats.started.fetch_add(1, Ordering::SeqCst);
             for (idx, chunk) in script.chunks.iter().enumerate() {
                 if cancel.is_cancelled() {
