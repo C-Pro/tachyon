@@ -50,15 +50,15 @@ struct Runtime {
     VkQueue queue = VK_NULL_HANDLE;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipelines[31]{};
+    VkPipeline pipelines[33]{};
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet descriptor = VK_NULL_HANDLE;
+    VkDescriptorSet sets[4]{};
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory_properties{};
-    Buffer buffers[3];
+    Buffer buffers[5];
     std::unordered_map<uint64_t, Buffer> cache;
     VkDeviceSize cache_bytes = 0;
     std::unordered_map<uint32_t, ExpertBank> experts;
@@ -310,7 +310,7 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     pi.layout = r.pipeline_layout;
     VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
     VkResult result = VK_SUCCESS;
-    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u}) {
+    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u, 31u, 32u}) {
         VkSpecializationInfo info{1, &entry, sizeof(type), &type};
         pi.stage.pSpecializationInfo = &info;
         result = vkCreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pi, nullptr, &r.pipelines[type]);
@@ -320,10 +320,10 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     vkDestroyShaderModule(r.device, shader, nullptr);
     if (result != VK_SUCCESS)
         return false;
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12};
     VkDescriptorPoolCreateInfo dpi{};
     dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpi.maxSets = 1;
+    dpi.maxSets = 4;
     dpi.poolSizeCount = 1;
     dpi.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(r.device, &dpi, nullptr, &r.pool) != VK_SUCCESS)
@@ -333,8 +333,9 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     dai.descriptorPool = r.pool;
     dai.descriptorSetCount = 1;
     dai.pSetLayouts = &r.layout;
-    if (vkAllocateDescriptorSets(r.device, &dai, &r.descriptor) != VK_SUCCESS)
-        return false;
+    for (auto &set : r.sets)
+        if (vkAllocateDescriptorSets(r.device, &dai, &set) != VK_SUCCESS)
+            return false;
     VkCommandPoolCreateInfo cpi{};
     cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -392,6 +393,15 @@ void record(Runtime *r, VkDescriptorSet set, Buffer &w, Buffer &x, Buffer &y, ui
     vkCmdPushConstants(r->command, r->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
                        &constants);
     vkCmdDispatch(r->command, groups, batch, 1);
+}
+
+void compute_barrier(Runtime *r) {
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(r->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
 bool submit_commands(Runtime *r, char *error, size_t cap) {
@@ -551,7 +561,7 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
             std::memcpy(static_cast<char *>(r->buffers[1].mapped) + i * input_bytes, jobs[i].x, input_bytes);
         if (!begin_commands(r, error, cap))
             return 1;
-        record(r, r->descriptor, *weight_buffer, r->buffers[1], r->buffers[2], ty, constants, rows, batch);
+        record(r, r->sets[0], *weight_buffer, r->buffers[1], r->buffers[2], ty, constants, rows, batch);
         if (!submit_commands(r, error, cap))
             return 1;
         const size_t output_bytes = sizes[2] / count;
@@ -563,4 +573,52 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         message(error, cap, "Vulkan runtime allocation failed");
         return 1;
     }
+}
+
+// Indexed by expert in routing order. Never retain pointers into host memory.
+struct Route {
+    Slot gate, up, down;
+    float scale;
+};
+
+extern "C" int tv_moe(void *ctx, const Route *routes, uint32_t count, const float *x, float *y,
+                      uint32_t width, uint32_t hidden, uint32_t gate_type, uint32_t down_type,
+                      char *error, size_t cap) {
+    auto *r = static_cast<Runtime *>(ctx);
+    if (r->poisoned || !count || count > 14 || !hidden || hidden > 65535 || !width || width > 65535 ||
+        gate_type > 30 || down_type > 30 || !r->pipelines[gate_type] || !r->pipelines[down_type])
+        return -1;
+    auto a = r->experts.find(routes[0].gate.bank);
+    auto b = r->experts.find(routes[0].down.bank);
+    if (a == r->experts.end() || b == r->experts.end())
+        return -1;
+    Params gate{width, hidden, 2, {}}, down{hidden, width, 1, {}}, mix{width, count, 0, {}};
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &e = routes[i];
+        if (e.gate.bank != a->first || e.up.bank != a->first || e.down.bank != b->first ||
+            e.gate.index >= a->second.count || e.up.index >= a->second.count || e.down.index >= b->second.count)
+            return -1;
+        gate.offsets[2*i] = uint32_t(e.gate.index * a->second.stride);
+        gate.offsets[2*i+1] = uint32_t(e.up.index * a->second.stride);
+        down.offsets[i] = uint32_t(e.down.index * b->second.stride);
+        std::memcpy(&mix.offsets[i], &e.scale, sizeof(float));
+    }
+    auto &input = r->buffers[1], &out = r->buffers[2], &tmp = r->buffers[3], &mid = r->buffers[4];
+    if (!r->grow(input, width * 4) || !r->grow(out, width * 4) ||
+        !r->grow(tmp, count * std::max(2 * hidden, width) * 4) || !r->grow(mid, count * hidden * 4))
+        return -1;
+    std::memcpy(input.mapped, x, width * 4);
+    if (!begin_commands(r, error, cap))
+        return 1;
+    record(r, r->sets[0], a->second.buffer, input, tmp, gate_type, gate, hidden, count * 2);
+    compute_barrier(r);
+    record(r, r->sets[1], input, tmp, mid, 31, Params{hidden, 0, 0, {}}, (hidden + 63) / 64, count);
+    compute_barrier(r);
+    record(r, r->sets[2], b->second.buffer, mid, tmp, down_type, down, width, count);
+    compute_barrier(r);
+    record(r, r->sets[3], input, tmp, out, 32, mix, (width + 63) / 64, 1);
+    if (!submit_commands(r, error, cap))
+        return 1;
+    std::memcpy(y, out.mapped, width * 4);
+    return 0;
 }

@@ -115,9 +115,29 @@ void main() {
 #else
     uint lane = gl_LocalInvocationID.x;
 #endif
+    // One SiLU product per hidden unit of each selected expert.
+    if (weight_type == 31) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            uint at = batch * 2 * p.cols + i;
+            float gate = x[at];
+            y[batch * p.cols + i] = (gate / (1.0 + exp(-gate))) * x[at + p.cols];
+        }
+        return;
+    }
+    if (weight_type == 32) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            precise float acc = 0.0;
+            for (uint j = 0; j < p.rows; ++j)
+                acc += x[j * p.cols + i] * uintBitsToFloat(p.offsets[j]);
+            y[i] = acc;
+        }
+        return;
+    }
     uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
     float sum = 0.0;
-    uint base = batch * p.cols;
+    uint base = p.indexed_rows == 2 ? 0 : batch * p.cols;
     if (weight_type == 12 || weight_type == 13 || weight_type == 14 || weight_type == 23) {
         uint stride = weight_type == 23 ? 136 : weight_type == 12 ? 144 : weight_type == 13 ? 176 : 210;
         uint b = offset + row * (p.cols / 256) * stride;

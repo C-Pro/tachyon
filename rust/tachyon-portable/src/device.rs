@@ -588,6 +588,11 @@ impl Device for Host {
             }
         }
         self.record(e.layer, rows, &groups);
+        if rows == 1
+            && let Some(y) = self.kernels.routed_token(e, x, &groups)?
+        {
+            return Ok(y);
+        }
         reference::moe_routed(e, x, rows, &groups, |jobs| self.kernels.linears(jobs))
     }
 

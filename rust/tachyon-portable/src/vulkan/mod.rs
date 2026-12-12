@@ -24,7 +24,29 @@ struct Product {
     slot: Slot,
 }
 
+#[repr(C)]
+struct Route {
+    gate: Slot,
+    up: Slot,
+    down: Slot,
+    scale: f32,
+}
+
 unsafe extern "C" {
+    fn tv_moe(
+        ctx: *mut c_void,
+        routes: *const Route,
+        count: u32,
+        x: *const f32,
+        y: *mut f32,
+        width: u32,
+        hidden: u32,
+        gate_type: u32,
+        down_type: u32,
+        err: *mut c_char,
+        cap: usize,
+    ) -> i32;
+
     fn tv_create(
         code: *const u8,
         len: usize,
@@ -73,6 +95,7 @@ impl Drop for Context {
 pub(crate) struct Vulkan {
     ctx: Mutex<Context>,
     name: String,
+    fused: bool,
     experts: Option<HashMap<usize, Slot>>,
 }
 
@@ -104,12 +127,14 @@ impl Vulkan {
         Ok(Self {
             ctx: Mutex::new(Context(ctx)),
             name: message(&name),
+            fused: false,
             experts: None,
         })
     }
 
     pub(crate) fn resident() -> Result<Self, Error> {
         let mut gpu = Self::new()?;
+        gpu.fused = std::env::var("TACHYON_VULKAN_FUSED").as_deref() == Ok("1");
         gpu.experts = Some(HashMap::new());
         Ok(gpu)
     }
@@ -332,6 +357,103 @@ impl Kernels for Vulkan {
         }
         Ok(())
     }
+    fn routed_token(
+        &self,
+        bank: &crate::device::ExpertBank,
+        x: &[f32],
+        groups: &[Vec<(usize, f32)>],
+    ) -> Result<Option<Vec<f32>>, Error> {
+        if !self.fused || x.is_empty() || x.len() > 65535 || !(1..=14).contains(&bank.top_k) {
+            return Ok(None);
+        }
+        let Some(slots) = &self.experts else {
+            return Ok(None);
+        };
+        let mut routes = Vec::with_capacity(bank.top_k);
+        let mut shape = None;
+        for (i, members) in groups.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let [(0, scale)] = members.as_slice() else {
+                return Ok(None);
+            };
+            let (g, u, d) = (&bank.gate[i], &bank.up[i], &bank.down[i]);
+            let (Some(&gate), Some(&up), Some(&down)) =
+                (slots.get(&g.id), slots.get(&u.id), slots.get(&d.id))
+            else {
+                return Ok(None);
+            };
+            let (Weights::Gguf(a), Weights::Gguf(b), Weights::Gguf(c)) =
+                (&g.weights, &u.weights, &d.weights)
+            else {
+                return Ok(None);
+            };
+            let hidden = g.rows;
+            let current = (hidden, a.ty.id(), c.ty.id());
+            if !(1..=65535).contains(&hidden)
+                || a.ty != b.ty
+                || g.cols != x.len()
+                || u.rows != hidden
+                || u.cols != x.len()
+                || d.rows != x.len()
+                || d.cols != hidden
+                || shape.is_some_and(|s| s != current)
+            {
+                return Ok(None);
+            }
+            for (w, q) in [(g, a), (u, b), (d, c)] {
+                let block = q.ty.block_size() as usize;
+                if !w.cols.is_multiple_of(block)
+                    || w.cols / block * q.ty.block_bytes() as usize * w.rows != q.bytes.len()
+                {
+                    return Err(Error::InvalidConfig("invalid routed matrix extent".into()));
+                }
+            }
+            shape = Some(current);
+            routes.push(Route {
+                gate,
+                up,
+                down,
+                scale: *scale,
+            });
+        }
+        let Some((hidden, gate_type, down_type)) = shape else {
+            return Ok(None);
+        };
+        if routes.len() != bank.top_k {
+            return Ok(None);
+        }
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
+        let mut err = [0u8; 512];
+        let mut y = vec![0.; x.len()];
+        // SAFETY: all extents were checked against the uploaded matrices. The
+        // runtime reads the routes and finishes writing y before returning.
+        let status = unsafe {
+            tv_moe(
+                ctx.0.as_ptr(),
+                routes.as_ptr(),
+                routes.len() as u32,
+                x.as_ptr(),
+                y.as_mut_ptr(),
+                x.len() as u32,
+                hidden as u32,
+                gate_type,
+                down_type,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        match status {
+            0 => Ok(Some(y)),
+            -1 => Ok(None),
+            _ => Err(Error::Io(message(&err))),
+        }
+    }
+
     fn expert_resident(&self, id: usize) -> bool {
         self.experts.as_ref().is_some_and(|m| m.contains_key(&id))
     }
@@ -460,6 +582,52 @@ impl Kernels for Vulkan {
 mod tests {
     use super::*;
     use GgmlType::*;
+
+    #[test]
+    fn fused_routes_preserve_expert_order_and_handle_tail_columns() {
+        use crate::device::ExpertBank;
+        use crate::kernels::GgufWeights;
+        use crate::weights::Bytes;
+        let mat = |id, rows, cols| {
+            let data: Vec<_> = (0..rows * cols)
+                .flat_map(|i| (((i * 29 + id * 17) % 41) as f32 / 100. - 0.2).to_le_bytes())
+                .collect();
+            Linear {
+                id,
+                rows,
+                cols,
+                weights: Weights::Gguf(GgufWeights {
+                    ty: F32,
+                    bytes: Bytes::from_slice(&data),
+                }),
+            }
+        };
+        let bank = ExpertBank {
+            layer: 0,
+            router: vec![0.; 3 * 67],
+            top_k: 2,
+            gate: (1..4).map(|id| mat(id, 39, 67)).collect(),
+            up: (4..7).map(|id| mat(id, 39, 67)).collect(),
+            down: (7..10).map(|id| mat(id, 67, 39)).collect(),
+        };
+        let mut gpu = Vulkan::resident().unwrap();
+        gpu.fused = true;
+        let x: Vec<_> = (0..67).map(|i| i as f32 / 23. - 1.).collect();
+        let groups = [vec![(0, 0.3)], vec![], vec![(0, 0.7)]];
+        assert!(gpu.routed_token(&bank, &x, &groups).unwrap().is_none());
+        gpu.prepare_experts(&bank).unwrap();
+        if !gpu.expert_resident(1) || !gpu.expert_resident(7) {
+            return; // Discrete GPUs use the staged path.
+        }
+        for groups in [groups, [vec![], vec![(0, 0.8)], vec![(0, 0.2)]]] {
+            let expected =
+                reference::moe_routed(&bank, &x, 1, &groups, |jobs| gpu.linears(jobs)).unwrap();
+            let actual = gpu.routed_token(&bank, &x, &groups).unwrap().unwrap();
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!((a - b).abs() <= 1e-5, "{a} vs {b}");
+            }
+        }
+    }
 
     #[test]
     fn quantized_and_dense_products_match_reference() {

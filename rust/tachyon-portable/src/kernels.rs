@@ -173,6 +173,16 @@ pub trait Kernels: Send + Sync {
         Ok(())
     }
 
+    /// Optionally run a complete single-token expert pass on the device.
+    fn routed_token(
+        &self,
+        _bank: &crate::device::ExpertBank,
+        _x: &[f32],
+        _groups: &[Vec<(usize, f32)>],
+    ) -> Result<Option<Vec<f32>>, Error> {
+        Ok(None)
+    }
+
     /// True when routed products can use a device copy without reading the mapping.
     fn expert_resident(&self, _id: usize) -> bool {
         false
