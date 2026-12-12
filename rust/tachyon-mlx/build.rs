@@ -65,7 +65,7 @@ fn main() {
         .include(&include)
         .include("src")
         .define(
-            "TACHYON_MLX_VERSION",
+            "PIPELINE_CACHE_CRATE_VERSION",
             Some(format!("\"{version}\"").as_str()),
         )
         .flag_if_supported("-std=c++20")

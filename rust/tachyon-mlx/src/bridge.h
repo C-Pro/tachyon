@@ -703,6 +703,9 @@ Status fused_kernel(
 /// Counters and directory of the compiled-pipeline archive cache.
 MetalCacheInfo metal_cache_info();
 
+/// Waits for the queued pipeline archive writes (a no-op without Metal).
+void metal_cache_flush();
+
 /// One graph node that launches the kernel: inputs bind first, then outputs,
 /// then `params` as one constant buffer when non-empty.
 Status fused_kernel_launch(

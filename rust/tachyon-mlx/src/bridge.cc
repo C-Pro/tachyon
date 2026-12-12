@@ -2692,9 +2692,16 @@ MetalCacheInfo metal_cache_info() {
       cache.loads,
       cache.writes,
       cache.pipelines,
+      cache.compiles,
       cache.failures};
 #else
-  return MetalCacheInfo{rust::String(), false, 0, 0, 0, 0};
+  return MetalCacheInfo{rust::String(), false, 0, 0, 0, 0, 0};
+#endif
+}
+
+void metal_cache_flush() {
+#ifdef TACHYON_METAL
+  metal_cache::flush();
 #endif
 }
 

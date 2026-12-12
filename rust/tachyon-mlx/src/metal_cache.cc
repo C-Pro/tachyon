@@ -7,29 +7,41 @@
 // the same device, OS, MLX and tachyon-mlx version and kernel source opens the
 // archive and lets Metal look the pipeline up instead of compiling it again.
 //
+// On a miss the pipeline is compiled and returned at once; the archive is built
+// afterwards on a background thread, because adding a function to an archive
+// compiles it a second time and that must not sit on the first-token path.
+//
 // The archive can be stale for reasons we cannot see from here (OS or driver
 // update, a different Metal toolchain); Metal then compiles as usual. A cache
-// failure of any kind is never fatal: the pipeline is built the plain way.
+// failure of any kind is never fatal: the pipeline is built the plain way, and
+// the first failure of the process is logged with its reason.
 
 #include "metal_cache.h"
 
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
 
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unistd.h>
 
 #include "mlx/backend/metal/device.h"
 #include "mlx/version.h"
 
-#ifndef TACHYON_MLX_VERSION
-#error "build.rs must define TACHYON_MLX_VERSION"
+#ifndef PIPELINE_CACHE_CRATE_VERSION
+#error "build.rs must define PIPELINE_CACHE_CRATE_VERSION"
 #endif
 
 namespace tachyon::metal_cache {
@@ -39,12 +51,34 @@ namespace fs = std::filesystem;
 
 std::mutex g_mutex;
 std::unordered_map<std::string, NS::SharedPtr<MTL::ComputePipelineState>> g_pipelines;
-std::uint64_t g_loads = 0;
-std::uint64_t g_writes = 0;
-std::uint64_t g_pipelines_created = 0;
-std::uint64_t g_failures = 0;
+std::atomic<std::uint64_t> g_loads{0};
+std::atomic<std::uint64_t> g_writes{0};
+std::atomic<std::uint64_t> g_pipelines_created{0};
+std::atomic<std::uint64_t> g_compiles{0};
+std::atomic<std::uint64_t> g_failures{0};
+std::atomic<bool> g_failure_logged{false};
 bool g_dir_resolved = false;
 std::string g_dir;
+
+/// Count a cache failure; the first one of the process is printed with its
+/// reason, so a read-only home or a full disk is not silent.
+void note_failure(const std::string& what) {
+  ++g_failures;
+  if (!g_failure_logged.exchange(true)) {
+    std::fprintf(
+        stderr,
+        "tachyon: metal pipeline cache: %s; kernels compile on every start "
+        "(unset TACHYON_METAL_CACHE to turn the cache off)\n",
+        what.c_str());
+  }
+}
+
+std::string ns_error_text(NS::Error* error) {
+  if (error == nullptr || error->localizedDescription() == nullptr) {
+    return "no reason given";
+  }
+  return error->localizedDescription()->utf8String();
+}
 
 std::string sanitize(const std::string& text) {
   std::string out = text;
@@ -77,70 +111,132 @@ std::string hex(std::uint64_t value) {
   return out;
 }
 
-/// `TACHYON_METAL_CACHE_DIR`, else `~/.cache/tachyon/metal`; empty disables the
-/// cache. `TACHYON_METAL_CACHE=0` disables it too.
+/// The same words the boolean knobs take for "on" (`knobs.rs`).
+bool switch_is_on(const char* value) {
+  if (value == nullptr) {
+    return false;
+  }
+  std::string v(value);
+  const auto first = v.find_first_not_of(" \t");
+  const auto last = v.find_last_not_of(" \t");
+  v = first == std::string::npos ? "" : v.substr(first, last - first + 1);
+  for (char& c : v) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+/// Off unless `TACHYON_METAL_CACHE` is 1 (or true, on, yes): on a GPU-only
+/// measurement a warm archive was no faster than the operating system's own
+/// shader cache. Then `TACHYON_METAL_CACHE_DIR`, else
+/// `$XDG_CACHE_HOME/tachyon/metal`, else `~/Library/Caches/tachyon/metal`;
+/// an empty result means the cache is off.
 const std::string& cache_dir() {
   if (g_dir_resolved) {
     return g_dir;
   }
   g_dir_resolved = true;
-  const char* off = std::getenv("TACHYON_METAL_CACHE");
-  if (off != nullptr && std::strcmp(off, "0") == 0) {
+  if (!switch_is_on(std::getenv("TACHYON_METAL_CACHE"))) {
     return g_dir;
   }
   const char* override_dir = std::getenv("TACHYON_METAL_CACHE_DIR");
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
   if (override_dir != nullptr && *override_dir != '\0') {
     g_dir = override_dir;
+  } else if (xdg != nullptr && *xdg == '/') {
+    g_dir = std::string(xdg) + "/tachyon/metal";
   } else {
     const char* home = std::getenv("HOME");
     if (home == nullptr || *home == '\0') {
+      note_failure("HOME is not set and no cache directory is configured");
       return g_dir;
     }
-    g_dir = std::string(home) + "/.cache/tachyon/metal";
+    g_dir = std::string(home) + "/Library/Caches/tachyon/metal";
   }
   std::error_code error;
   fs::create_directories(g_dir, error);
   if (error) {
+    note_failure("cannot create " + g_dir + ": " + error.message());
     g_dir.clear();
   }
   return g_dir;
 }
 
-std::string archive_path(
+/// The part of an archive's name that says which build made it: math mode,
+/// MLX, tachyon-mlx, device and OS, then the extension. Archives of another
+/// build share the directory and are not ours to prune.
+std::string build_identity(
+    const mlx::core::metal::Device& device,
+    int math_mode) {
+  const auto os = NS::ProcessInfo::processInfo()->operatingSystemVersion();
+  const std::string os_version = std::to_string(os.majorVersion) + "." +
+      std::to_string(os.minorVersion) + "." + std::to_string(os.patchVersion);
+  return "~m" + std::to_string(math_mode) + "~mlx" +
+      sanitize(mlx::core::version()) + "~t" +
+      sanitize(PIPELINE_CACHE_CRATE_VERSION) + "~" +
+      sanitize(device.get_architecture()) + "~os" + sanitize(os_version) +
+      ".archive";
+}
+
+struct ArchiveName {
+  std::string path;     // empty when the cache is off
+  std::string prefix;   // `<library>~<function>~`
+  std::string identity; // build identity and extension
+};
+
+ArchiveName archive_name(
     const mlx::core::metal::Device& device,
     const std::string& library_name,
     const std::string& function,
     const std::string& source,
     int math_mode) {
-  const auto os = NS::ProcessInfo::processInfo()->operatingSystemVersion();
-  const std::string os_version = std::to_string(os.majorVersion) + "." +
-      std::to_string(os.minorVersion) + "." + std::to_string(os.patchVersion);
-  std::string name = sanitize(library_name) + "~" + sanitize(function) + "~h" +
-      hex(fnv1a(source)) + "~n" + std::to_string(source.size()) + "~m" +
-      std::to_string(math_mode) + "~mlx" + sanitize(mlx::core::version()) +
-      "~t" + sanitize(TACHYON_MLX_VERSION) + "~" +
-      sanitize(device.get_architecture()) + "~os" + sanitize(os_version);
+  ArchiveName name;
+  name.prefix = sanitize(library_name) + "~" + sanitize(function) + "~";
+  name.identity = build_identity(device, math_mode);
   const std::string& dir = cache_dir();
-  return dir.empty() ? "" : dir + "/" + name + ".archive";
+  if (!dir.empty()) {
+    name.path = dir + "/" + name.prefix + "h" + hex(fnv1a(source)) + "~n" +
+        std::to_string(source.size()) + name.identity;
+  }
+  return name;
 }
 
-/// Remove archives for the same library and function under an older source
-/// hash; the current key never looks at them.
-void prune_old(const std::string& path, const std::string& prefix) {
-  const fs::path keep(path);
+bool process_is_gone(long pid) {
+  return pid > 0 && kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH;
+}
+
+/// Remove what a new archive makes dead: archives of the same library,
+/// function and build identity under an older source hash (the current key
+/// never looks at them), and temp files of writers that no longer run.
+/// Archives of other builds sharing the directory stay.
+void prune_old(const ArchiveName& name) {
+  const fs::path keep(name.path);
   std::error_code error;
   fs::directory_iterator it(keep.parent_path(), error);
   if (error) {
     return;
   }
+  const std::string tmp_marker = name.identity + ".tmp.";
   for (const auto& entry : it) {
-    const std::string name = entry.path().filename().string();
-    if (name.size() <= 8 || name.compare(name.size() - 8, 8, ".archive") != 0 ||
-        name.compare(0, prefix.size(), prefix) != 0 || entry.path() == keep) {
+    const std::string file = entry.path().filename().string();
+    if (file.compare(0, name.prefix.size(), name.prefix) != 0) {
       continue;
     }
-    std::error_code ignored;
-    fs::remove(entry.path(), ignored);
+    bool dead = false;
+    const auto tmp = file.find(tmp_marker);
+    if (tmp != std::string::npos) {
+      // `<archive name>.tmp.<pid>`: a writer killed before its rename.
+      dead = process_is_gone(std::atol(file.c_str() + tmp + tmp_marker.size()));
+    } else {
+      dead = entry.path() != keep && file.size() > name.identity.size() &&
+          file.compare(
+              file.size() - name.identity.size(), name.identity.size(),
+              name.identity) == 0;
+    }
+    if (dead) {
+      std::error_code ignored;
+      fs::remove(entry.path(), ignored);
+    }
   }
 }
 
@@ -158,7 +254,7 @@ NS::SharedPtr<MTL::BinaryArchive> open_archive(MTL::Device* metal, const std::st
     // Corruption on disk must not make the next start pay for it again.
     std::error_code ignored;
     fs::remove(path, ignored);
-    ++g_failures;
+    note_failure("cannot open archive " + path + ": " + ns_error_text(error));
     return nullptr;
   }
   ++g_loads;
@@ -200,8 +296,12 @@ bool write_archive(
   NS::Error* error = nullptr;
   auto* archive_raw = metal->newBinaryArchive(archive_descriptor.get(), &error);
   NS::SharedPtr<MTL::BinaryArchive> archive = NS::TransferPtr(archive_raw);
-  if (!archive || !archive->addComputePipelineFunctions(descriptor.get(), &error)) {
-    ++g_failures;
+  if (!archive) {
+    note_failure("cannot create an archive: " + ns_error_text(error));
+    return false;
+  }
+  if (!archive->addComputePipelineFunctions(descriptor.get(), &error)) {
+    note_failure("cannot add a pipeline to an archive: " + ns_error_text(error));
     return false;
   }
   const std::string temp =
@@ -211,7 +311,7 @@ bool write_archive(
   if (!archive->serializeToURL(url, &error)) {
     std::error_code ignored;
     fs::remove(temp, ignored);
-    ++g_failures;
+    note_failure("cannot write " + path + ": " + ns_error_text(error));
     return false;
   }
   std::error_code rename_error;
@@ -219,11 +319,96 @@ bool write_archive(
   if (rename_error) {
     std::error_code ignored;
     fs::remove(temp, ignored);
-    ++g_failures;
+    note_failure("cannot rename into " + path + ": " + rename_error.message());
     return false;
   }
   ++g_writes;
   return true;
+}
+
+/// One archive to build after its pipeline already served a request.
+struct WriteJob {
+  MTL::Device* metal = nullptr;
+  NS::SharedPtr<MTL::Function> function;
+  ArchiveName name;
+};
+
+/// The archive writer: one thread, one queue. Leaked on purpose, so a job
+/// that is still running at exit never meets a destroyed mutex.
+struct Writer {
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::condition_variable idle;
+  std::deque<WriteJob> queue;
+  bool running = false;
+  bool stopping = false;
+  bool started = false;
+};
+
+Writer& writer() {
+  static Writer* instance = new Writer();
+  return *instance;
+}
+
+void writer_loop() {
+  Writer& w = writer();
+  for (;;) {
+    WriteJob job;
+    {
+      std::unique_lock<std::mutex> lock(w.mutex);
+      w.wake.wait(lock, [&] { return !w.queue.empty() || w.stopping; });
+      if (w.queue.empty()) {
+        return;
+      }
+      job = std::move(w.queue.front());
+      w.queue.pop_front();
+      w.running = true;
+    }
+    {
+      auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+      try {
+        if (write_archive(job.metal, job.function.get(), job.name.path)) {
+          prune_old(job.name);
+        }
+      } catch (const std::exception& e) {
+        note_failure(std::string("archive writer: ") + e.what());
+      }
+      job.function.reset();
+    }
+    {
+      std::lock_guard<std::mutex> lock(w.mutex);
+      w.running = false;
+    }
+    w.idle.notify_all();
+  }
+}
+
+/// At exit: drop the jobs not started and wait for the one that runs, so no
+/// Metal call is in flight while MLX's device is torn down.
+void stop_writer() {
+  Writer& w = writer();
+  std::unique_lock<std::mutex> lock(w.mutex);
+  w.stopping = true;
+  w.queue.clear();
+  w.wake.notify_all();
+  w.idle.wait(lock, [&] { return !w.running; });
+}
+
+void enqueue_write(WriteJob job) {
+  Writer& w = writer();
+  std::lock_guard<std::mutex> lock(w.mutex);
+  if (w.stopping) {
+    return;
+  }
+  w.queue.push_back(std::move(job));
+  if (!w.started) {
+    w.started = true;
+    // Registered after MLX's device exists, so it runs before the device's
+    // destructor.
+    std::atexit(stop_writer);
+    std::thread(writer_loop).detach();
+  }
+  w.wake.notify_one();
 }
 
 } // namespace
@@ -252,23 +437,24 @@ MTL::ComputePipelineState* pipeline(
       NS::TransferPtr(function_object);
   MTL::Device* metal = device.mtl_device();
 
-  const std::string path = archive_path(device, library_name, function, source, math_mode);
-  NS::SharedPtr<MTL::BinaryArchive> archive = open_archive(metal, path);
+  ArchiveName archive_file =
+      archive_name(device, library_name, function, source, math_mode);
+  NS::SharedPtr<MTL::BinaryArchive> archive = open_archive(metal, archive_file.path);
   MTL::ComputePipelineState* created = nullptr;
   if (archive) {
     try {
       created = create_pipeline(metal, owned_function.get(), archive.get(), function);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
       // An archive Metal rejects must not block the kernel.
       archive.reset();
-      ++g_failures;
+      note_failure(std::string("archive rejected by Metal: ") + e.what());
     }
   }
   if (created == nullptr) {
     created = create_pipeline(metal, owned_function.get(), nullptr, function);
-    if (!path.empty() && write_archive(metal, owned_function.get(), path)) {
-      prune_old(
-          path, sanitize(library_name) + "~" + sanitize(function) + "~");
+    ++g_compiles;
+    if (!archive_file.path.empty()) {
+      enqueue_write(WriteJob{metal, owned_function, std::move(archive_file)});
     }
   }
   ++g_pipelines_created;
@@ -276,6 +462,12 @@ MTL::ComputePipelineState* pipeline(
   auto* result = owned.get();
   g_pipelines.emplace(key, std::move(owned));
   return result;
+}
+
+void flush() {
+  Writer& w = writer();
+  std::unique_lock<std::mutex> lock(w.mutex);
+  w.idle.wait(lock, [&] { return w.queue.empty() && !w.running; });
 }
 
 Stats stats() {
@@ -286,6 +478,7 @@ Stats stats() {
   out.loads = g_loads;
   out.writes = g_writes;
   out.pipelines = g_pipelines_created;
+  out.compiles = g_compiles;
   out.failures = g_failures;
   return out;
 }

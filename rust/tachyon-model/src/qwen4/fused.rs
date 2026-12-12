@@ -1236,6 +1236,126 @@ pub(crate) mod tests {
     use crate::qwen4::moe::{MoeConfig, RouterPolicy};
     use crate::qwen4::ops::reshape;
 
+    /// Cost of creating the fused pipelines of a first request, with the
+    /// pipeline cache off, empty and warm. Loads no model: `Fused::new`
+    /// builds the ~30 real kernels from their sources and needs only a GPU.
+    ///
+    /// Every sample is a fresh process (MLX and the cache keep kernels per
+    /// process), the three arms interleaved over `PIPELINE_BENCH_REPS` repetitions
+    /// (default 7). The operating system's own shader cache stays as the
+    /// machine has it, as it would for a user.
+    ///
+    ///     cargo test --release -p tachyon-model --lib -- --ignored --nocapture \
+    ///       pipeline_cache_first_use
+    #[test]
+    #[ignore = "timing; run by hand"]
+    fn pipeline_cache_first_use() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        if !tachyon_mlx::metal_available() {
+            eprintln!("skipping: no Metal device");
+            return;
+        }
+        if std::env::var_os("PIPELINE_BENCH_CHILD").is_some() {
+            let t0 = Instant::now();
+            Fused::new().expect("fused kernels");
+            println!("PIPELINES_MS {:.3}", t0.elapsed().as_secs_f64() * 1e3);
+            // A populating run waits for its archives; the others exit with
+            // writes queued, as a process does.
+            if std::env::var_os("PIPELINE_BENCH_FLUSH").is_some() {
+                tachyon_mlx::metal_cache_flush();
+            }
+            return;
+        }
+
+        let name = format!(
+            "{}::pipeline_cache_first_use",
+            module_path!().trim_start_matches("tachyon_model::")
+        );
+        // Returns (time to create the pipelines, process wall time), in ms.
+        let sample = |dir: &std::path::Path, off: bool, flush: bool| -> (f64, f64) {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &name, "--ignored", "--nocapture"])
+                .env("PIPELINE_BENCH_CHILD", "1")
+                .env("TACHYON_METAL_CACHE_DIR", dir)
+                .env("TACHYON_METAL_CACHE", if off { "0" } else { "1" })
+                .env_remove("PIPELINE_BENCH_FLUSH");
+            if flush {
+                command.env("PIPELINE_BENCH_FLUSH", "1");
+            }
+            let t0 = Instant::now();
+            let out = command.output().unwrap();
+            let wall = t0.elapsed().as_secs_f64() * 1e3;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let ms = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("PIPELINES_MS "))
+                .expect("child printed its time")
+                .parse()
+                .unwrap();
+            (ms, wall)
+        };
+
+        let reps: usize = std::env::var("PIPELINE_BENCH_REPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(7)
+            .max(5);
+        let root =
+            std::env::temp_dir().join(format!("tachyon-pipeline-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let warm_dir = root.join("warm");
+        // Populate the warm archive; this run is not a sample.
+        sample(&warm_dir, false, true);
+
+        let mut arms: [(&str, Vec<f64>, Vec<f64>); 3] = [
+            ("off", vec![], vec![]),
+            ("cold", vec![], vec![]),
+            ("warm", vec![], vec![]),
+        ];
+        for rep in 0..reps {
+            // Rotate the order so no arm always follows the same neighbour.
+            for k in 0..3 {
+                let i = (rep + k) % 3;
+                let (ms, wall) = match arms[i].0 {
+                    "off" => sample(&root.join("unused"), true, false),
+                    "cold" => {
+                        let dir = root.join(format!("cold-{rep}"));
+                        sample(&dir, false, false)
+                    }
+                    _ => sample(&warm_dir, false, false),
+                };
+                println!(
+                    "METRIC rep={rep} arm={} pipelines_ms={ms:.1} wall_ms={wall:.1}",
+                    arms[i].0
+                );
+                arms[i].1.push(ms);
+                arms[i].2.push(wall);
+            }
+        }
+        let stat = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        for (label, ms, wall) in &mut arms {
+            let (m, lo, hi) = stat(ms);
+            let (wm, wlo, whi) = stat(wall);
+            println!(
+                "METRIC arm={label} pipelines_ms median={m:.1} min={lo:.1} max={hi:.1} \
+                 | wall_ms median={wm:.1} min={wlo:.1} max={whi:.1} (n={})",
+                ms.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
