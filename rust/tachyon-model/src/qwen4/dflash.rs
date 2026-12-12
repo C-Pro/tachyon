@@ -716,10 +716,7 @@ impl Dflash {
         if self.cfg.output_multiplier != 1.0 {
             logits = logits.multiply_scalar(self.cfg.output_multiplier)?;
         }
-        let order = logits
-            .multiply_scalar(-1.0)?
-            .argpartition(k as i32 - 1, -1)?;
-        let cand = order.slice(&[0, 0, 0], &[1, slots as i32, k as i32], &[1, 1, 1])?;
+        let cand = top_k_rows(&logits, slots, k)?;
         let unary = logits.take_along_axis(&cand, -1)?;
         let proj = self.selector.proj.forward(&rows)?.astype(DType::F32)?;
         let anchor_ids = i32_array(&[1, 1, k], &vec![anchor as i32; k])?;
@@ -770,6 +767,222 @@ impl Dflash {
     }
 }
 
+const TOP_K_LIBRARY: &str = "tachyon_dflash_top_k";
+
+/// Two passes: threadgroup (chunk, row) takes the best `k` of its slice of
+/// the row by `k` argmax rounds; then one threadgroup a row takes the best
+/// `k` of the chunks' picks the same way. Ties go to the lower index, and the
+/// picks come out best first.
+const TOP_K_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct TqTopK {
+  int vocab;
+  int k;
+  int chunks;
+};
+
+constant constexpr int TQ_TOPK_THREADS = 1024;
+constant constexpr int TQ_TOPK_PER = 8;
+
+// The threadgroup's best (value, index) over every thread's `v[...]`; the
+// winning thread clears its entry.
+inline void tq_round(
+    thread float* v,
+    thread int* id,
+    int n,
+    threadgroup float* bv,
+    threadgroup int* bi,
+    uint lid,
+    uint simd_gid,
+    uint simd_lid,
+    thread float& out_v,
+    thread int& out_i) {
+  float best = -INFINITY;
+  int at = INT_MAX;
+  int slot = -1;
+  for (int j = 0; j < n; j++) {
+    if (v[j] > best || (v[j] == best && id[j] < at)) {
+      best = v[j];
+      at = id[j];
+      slot = j;
+    }
+  }
+  for (ushort o = 16; o >= 1; o >>= 1) {
+    const float ov = simd_shuffle_down(best, o);
+    const int oi = simd_shuffle_down(at, o);
+    if (ov > best || (ov == best && oi < at)) {
+      best = ov;
+      at = oi;
+    }
+  }
+  if (simd_lid == 0) {
+    bv[simd_gid] = best;
+    bi[simd_gid] = at;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    best = bv[simd_lid];
+    at = bi[simd_lid];
+    for (ushort o = 16; o >= 1; o >>= 1) {
+      const float ov = simd_shuffle_down(best, o);
+      const int oi = simd_shuffle_down(at, o);
+      if (ov > best || (ov == best && oi < at)) {
+        best = ov;
+        at = oi;
+      }
+    }
+    if (simd_lid == 0) {
+      bv[0] = best;
+      bi[0] = at;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  out_v = bv[0];
+  out_i = bi[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int j = 0; j < n; j++) {
+    if (id[j] == out_i) {
+      v[j] = -INFINITY;
+      id[j] = INT_MAX;
+    }
+  }
+}
+
+[[kernel]] void tq_topk_chunks(
+    const device float* logits [[buffer(0)]],
+    device float* cv [[buffer(1)]],
+    device int* ci [[buffer(2)]],
+    constant TqTopK& p [[buffer(3)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float bv[32];
+  threadgroup int bi[32];
+  const int row = int(tid.y);
+  const int span = (p.vocab + p.chunks - 1) / p.chunks;
+  const int start = int(tid.x) * span;
+  const int end = min(start + span, p.vocab);
+  const device float* x = logits + size_t(row) * p.vocab;
+  float v[TQ_TOPK_PER];
+  int id[TQ_TOPK_PER];
+  for (int j = 0; j < TQ_TOPK_PER; j++) {
+    const int at = start + int(lid) + j * TQ_TOPK_THREADS;
+    const bool ok = at < end;
+    v[j] = ok ? x[at] : -INFINITY;
+    id[j] = ok ? at : INT_MAX;
+  }
+  const size_t out = (size_t(row) * p.chunks + tid.x) * p.k;
+  for (int r = 0; r < p.k; r++) {
+    float bvv;
+    int bii;
+    tq_round(v, id, TQ_TOPK_PER, bv, bi, lid, simd_gid, simd_lid, bvv, bii);
+    if (lid == 0) {
+      cv[out + r] = bvv;
+      ci[out + r] = bii;
+    }
+  }
+}
+
+[[kernel]] void tq_topk_merge(
+    const device float* cv [[buffer(0)]],
+    const device int* ci [[buffer(1)]],
+    device uint32_t* picks [[buffer(2)]],
+    constant TqTopK& p [[buffer(3)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float bv[32];
+  threadgroup int bi[32];
+  const int row = int(tid.y);
+  const int n = p.chunks * p.k;
+  float v[1];
+  int id[1];
+  const bool ok = int(lid) < n;
+  v[0] = ok ? cv[size_t(row) * n + lid] : -INFINITY;
+  id[0] = ok ? ci[size_t(row) * n + lid] : INT_MAX;
+  for (int r = 0; r < p.k; r++) {
+    float bvv;
+    int bii;
+    tq_round(v, id, 1, bv, bi, lid, simd_gid, simd_lid, bvv, bii);
+    if (lid == 0) {
+      picks[size_t(row) * p.k + r] = uint32_t(bii);
+    }
+  }
+}
+"#;
+
+thread_local! {
+    static TOP_K: std::cell::OnceCell<(tachyon_mlx::FusedKernel, tachyon_mlx::FusedKernel)> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// The ids of the `k` largest of each of `rows` rows of f32 `logits`
+/// `[1, rows, vocab]`, best first (ties to the lower id), as u32
+/// `[1, rows, k]`; one dispatch pair instead of a sort of every row.
+fn top_k_rows(logits: &MlxArray, rows: usize, k: usize) -> R<MlxArray> {
+    use tachyon_mlx::{MathMode, MetalOutput};
+    let vocab = *logits.shape().last().expect("logits have a vocab axis");
+    // Chunks of at most 8 x 1024 entries; the merge holds every pick in one
+    // threadgroup of 1024 threads.
+    let chunks = vocab.div_ceil(8 * 1024);
+    if k == 0 || k > 32 || chunks * k > 1024 {
+        let order = logits
+            .multiply_scalar(-1.0)?
+            .argpartition(k as i32 - 1, -1)?;
+        return order.slice(&[0, 0, 0], &[1, rows as i32, k as i32], &[1, 1, 1]);
+    }
+    let params: Vec<u8> = [vocab, k, chunks]
+        .iter()
+        .flat_map(|&v| (v as i32).to_le_bytes())
+        .collect();
+    TOP_K.with(|cell| -> R<MlxArray> {
+        if cell.get().is_none() {
+            let kernel = |name: &str| {
+                tachyon_mlx::fused_kernel(TOP_K_LIBRARY, TOP_K_SOURCE, name, MathMode::Safe)
+            };
+            let _ = cell.set((kernel("tq_topk_chunks")?, kernel("tq_topk_merge")?));
+        }
+        let (chunk_kernel, merge_kernel) = cell.get().expect("set above");
+        // The kernels read row-contiguous f32 (a no-op for the draft head's).
+        let logits = logits.astype(DType::F32)?.contiguous()?;
+        let mut part = chunk_kernel.launch(
+            &[&logits],
+            &[
+                MetalOutput {
+                    shape: vec![rows, chunks * k],
+                    dtype: DType::F32,
+                },
+                MetalOutput {
+                    shape: vec![rows, chunks * k],
+                    dtype: DType::I32,
+                },
+            ],
+            &params,
+            [1024 * chunks as u32, rows as u32, 1],
+            [1024, 1, 1],
+        )?;
+        let ci = part.remove(1);
+        let cv = part.remove(0);
+        let picks = merge_kernel
+            .launch(
+                &[&cv, &ci],
+                &[MetalOutput {
+                    shape: vec![1, rows, k],
+                    dtype: DType::U32,
+                }],
+                &params,
+                [1024, rows as u32, 1],
+                [1024, 1, 1],
+            )?
+            .remove(0);
+        Ok(picks)
+    })
+}
+
 /// `hidden` raw little-endian bf16 values as a `[1, 1, hidden]` array.
 fn read_mask_row(path: &Path, hidden: usize) -> R<MlxArray> {
     let bytes = std::fs::read(path)
@@ -789,6 +1002,51 @@ fn read_mask_row(path: &Path, hidden: usize) -> R<MlxArray> {
 mod tests {
     use super::super::dflash_plan::tests::{DIMS, DIR, draft_dir, rng};
     use super::*;
+
+    /// The two-pass top-k gives the sorted top `k` (ties to the lower id) of
+    /// rows with ties, a vocabulary that does not fill its last chunk and
+    /// rows of equal values.
+    #[test]
+    fn top_k_rows_matches_a_sort() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        for (vocab, k) in [(248_320usize, 16usize), (1000, 16), (70_000, 8), (8192, 32)] {
+            let rows = 7;
+            let mut state = 0x9e37_79b9_u64 ^ vocab as u64;
+            let mut values = Vec::with_capacity(rows * vocab);
+            for r in 0..rows {
+                for _ in 0..vocab {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    // Row 3 is constant; the others draw from 64 levels, so ties are common.
+                    let v = if r == 3 {
+                        1.5
+                    } else {
+                        ((state >> 40) % 64) as f32 / 8.0 - 4.0
+                    };
+                    values.push(v);
+                }
+            }
+            let logits = MlxArray::from_f32(&[1, rows, vocab], &values).unwrap();
+            let got = super::top_k_rows(&logits, rows, k)
+                .unwrap()
+                .to_vec_i32()
+                .unwrap();
+            for r in 0..rows {
+                let row = &values[r * vocab..(r + 1) * vocab];
+                let mut order: Vec<usize> = (0..vocab).collect();
+                order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                let want: Vec<i32> = order[..k].iter().map(|&i| i as i32).collect();
+                assert_eq!(
+                    &got[r * k..(r + 1) * k],
+                    &want[..],
+                    "vocab {vocab} k {k} row {r}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn grouped_conv_matches_reference() {
