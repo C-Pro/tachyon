@@ -135,6 +135,26 @@ void main() {
         }
         return;
     }
+    if (weight_type == 33) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            float scaled = x[i] / float(p.rows);
+            y[i] = scaled / (1.0 + exp(-scaled));
+        }
+        return;
+    }
+    if (weight_type == 34) {
+        uint i = row * 64 + lane;
+        if (i < p.cols) {
+            precise float sum = 0.0;
+            for (uint j = 0; j < p.rows; ++j) {
+                uint at = j * p.cols + i;
+                sum += (1.0 / (1.0 + exp(-x[at]))) * uintBitsToFloat(weights[at]);
+            }
+            y[i] = sum / float(p.rows);
+        }
+        return;
+    }
     uint offset = p.offsets[p.indexed_rows == 0 ? 0 : batch];
     float sum = 0.0;
     uint base = p.indexed_rows == 2 ? 0 : batch * p.cols;

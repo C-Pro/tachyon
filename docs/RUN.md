@@ -48,9 +48,10 @@ heap, in addition to the standard weight cache. Standard staging handles
 unsupported devices, banks that do not fit and calls that mix banks.
 On systems with limited RAM or signs of swapping, use `--backend vulkan`.
 
-Set `TACHYON_VULKAN_FUSED=1` with `vulkan-resident` to run resident routed
-experts in a single submission during single-token decode. The GPU evaluates
-SiLU and combines the selected experts. Its exponential can change logits
+Set `TACHYON_VULKAN_FUSED=1` with `vulkan-resident` to chain dependent
+projections during single-token decode. Each resident routed expert group,
+shared expert pair and combining hyper-connection uses one submission.
+The GPU evaluates SiLU, mixes streams and combines selected experts. Its exponential can change logits
 and generated tokens. Leave the variable unset for the exact path. Prompt
 batches and layers without compatible resident weights use the standard path.
 

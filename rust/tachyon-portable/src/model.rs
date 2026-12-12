@@ -1001,6 +1001,14 @@ impl<D: Device> Model<D> {
     ) -> Result<(D::Buf, Option<D::Buf>), Error> {
         let c = &self.cfg;
         let normed = dev.rms_norm(hyper, &g.norm, c.hidden, c.eps)?;
+        if rows == 1
+            && g.combine
+            && g.up.cols == c.lowrank
+            && g.up.rows == c.hidden * c.hc
+            && let Some((mixed, inject)) = dev.projection_pair(&g.down.w, &g.up.w, &normed, c.hc)?
+        {
+            return Ok((mixed, Some(inject)));
+        }
         let down = dev.linear(&g.down.w, &normed, rows)?;
         let (low, inject) = dev.hc_gates(&down, rows, c.lowrank, c.hc, g.combine)?;
         let up = dev.linear(&g.up.w, &low, rows)?;
@@ -1095,9 +1103,17 @@ impl<D: Device> Model<D> {
 
     fn moe(&self, dev: &D, m: &Moe<D>, x: &D::Buf, rows: usize) -> Result<D::Buf, Error> {
         let mut acc = dev.moe(&m.experts, x, rows)?;
-        let [sg, mut mid] = m.sh_gate_up.forward(dev, x, rows)?;
-        dev.mul_act(&mut mid, &sg, Act::Silu)?;
-        let shared = dev.linear(&m.sh_down.w, &mid, rows)?;
+        let shared = if rows == 1
+            && let Pair::Fused { linear, widths } = &m.sh_gate_up
+            && widths[0] == widths[1]
+            && let Some((shared, _)) = dev.projection_pair(&linear.w, &m.sh_down.w, x, 0)?
+        {
+            shared
+        } else {
+            let [sg, mut mid] = m.sh_gate_up.forward(dev, x, rows)?;
+            dev.mul_act(&mut mid, &sg, Act::Silu)?;
+            dev.linear(&m.sh_down.w, &mid, rows)?
+        };
         let gate = dev.linear(&m.sh_g.w, x, rows)?;
         dev.gated_add(&mut acc, &shared, &gate, rows, self.cfg.hidden)?;
         Ok(acc)

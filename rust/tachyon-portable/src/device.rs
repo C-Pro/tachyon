@@ -116,6 +116,17 @@ pub trait Device: Send {
     /// The backend name, as `--backend` takes it.
     fn name(&self) -> &str;
 
+    /// Decode a shared expert (zero streams) or a combining hyper-connection.
+    fn projection_pair(
+        &self,
+        _first: &Self::Weight,
+        _second: &Self::Weight,
+        _input: &Self::Buf,
+        _streams: usize,
+    ) -> crate::kernels::PairOutput<Self::Buf> {
+        Ok(None)
+    }
+
     /// Pack compatible GGUF projections at load to save a dispatch per step.
     fn pack_projections(&self) -> bool {
         false
@@ -511,6 +522,16 @@ fn open_trace() -> Option<Mutex<BufWriter<File>>> {
 }
 
 impl Device for Host {
+    fn projection_pair(
+        &self,
+        first: &Linear,
+        second: &Linear,
+        input: &Vec<f32>,
+        streams: usize,
+    ) -> crate::kernels::PairOutput<Vec<f32>> {
+        self.kernels.projection_pair(first, second, input, streams)
+    }
+
     fn pack_projections(&self) -> bool {
         self.kernels.pack_projections()
     }

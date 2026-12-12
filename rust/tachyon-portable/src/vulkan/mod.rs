@@ -32,7 +32,55 @@ struct Route {
     scale: f32,
 }
 
+#[repr(C)]
+struct Projection {
+    data: *const u8,
+    bytes: usize,
+    key: u64,
+    ty: u32,
+    rows: u32,
+    cols: u32,
+}
+
+impl Projection {
+    fn checked(w: &Linear) -> Option<Self> {
+        let Weights::Gguf(q) = &w.weights else {
+            return None;
+        };
+        let block = q.ty.block_size() as usize;
+        if !(1..=65535).contains(&w.rows)
+            || !(1..=65535).contains(&w.cols)
+            || !w.cols.is_multiple_of(block)
+            || q.bytes.len() > 128 << 20
+            || w.cols / block * q.ty.block_bytes() as usize * w.rows != q.bytes.len()
+            || w.id >= u32::MAX as usize
+        {
+            return None;
+        }
+        Some(Self {
+            data: q.bytes.as_slice().as_ptr(),
+            bytes: q.bytes.len(),
+            key: (w.id as u64 + 1) << 32,
+            ty: q.ty.id(),
+            rows: w.rows as u32,
+            cols: w.cols as u32,
+        })
+    }
+}
+
 unsafe extern "C" {
+    fn tv_pair(
+        ctx: *mut c_void,
+        a: *const Projection,
+        b: *const Projection,
+        streams: u32,
+        x: *const f32,
+        y: *mut f32,
+        inject: *mut f32,
+        err: *mut c_char,
+        cap: usize,
+    ) -> i32;
+
     fn tv_moe(
         ctx: *mut c_void,
         routes: *const Route,
@@ -357,6 +405,64 @@ impl Kernels for Vulkan {
         }
         Ok(())
     }
+    fn projection_pair(
+        &self,
+        first: &Linear,
+        second: &Linear,
+        input: &[f32],
+        streams: usize,
+    ) -> crate::kernels::PairOutput<Vec<f32>> {
+        if !self.fused || first.cols != input.len() || first.id == second.id {
+            return Ok(None);
+        }
+        let (Some(a), Some(b)) = (Projection::checked(first), Projection::checked(second)) else {
+            return Ok(None);
+        };
+        if streams == 0 {
+            if first.rows != 2 * second.cols {
+                return Ok(None);
+            }
+        } else if streams > first.rows
+            || first.rows != second.cols + streams
+            || second.rows != input.len()
+            || !second.rows.is_multiple_of(streams)
+        {
+            return Ok(None);
+        }
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| Error::Io("Vulkan context poisoned".into()))?;
+        let mut y = vec![0.; second.rows / streams.max(1)];
+        let mut inject = vec![0.; streams];
+        let mut err = [0u8; 512];
+        // SAFETY: the two validated matrices live through submission. The
+        // output and optional injection buffers have the checked dimensions.
+        let status = unsafe {
+            tv_pair(
+                ctx.0.as_ptr(),
+                &a,
+                &b,
+                streams as u32,
+                input.as_ptr(),
+                y.as_mut_ptr(),
+                inject.as_mut_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        match status {
+            0 => {
+                for v in &mut inject {
+                    *v = 2.0 * reference::sigmoid(*v / streams as f32);
+                }
+                Ok(Some((y, inject)))
+            }
+            -1 => Ok(None),
+            _ => Err(Error::Io(message(&err))),
+        }
+    }
+
     fn routed_token(
         &self,
         bank: &crate::device::ExpertBank,
@@ -583,32 +689,67 @@ mod tests {
     use super::*;
     use GgmlType::*;
 
+    fn test_matrix(id: usize, rows: usize, cols: usize) -> Linear {
+        use crate::kernels::GgufWeights;
+        use crate::weights::Bytes;
+
+        let data: Vec<_> = (0..rows * cols)
+            .flat_map(|i| (((i * 29 + id * 17) % 41) as f32 / 100. - 0.2).to_le_bytes())
+            .collect();
+        Linear {
+            id,
+            rows,
+            cols,
+            weights: Weights::Gguf(GgufWeights {
+                ty: F32,
+                bytes: Bytes::from_slice(&data),
+            }),
+        }
+    }
+    #[test]
+    fn fused_dense_pairs_match_separate_projections() {
+        let mut gpu = Vulkan::resident().unwrap();
+        gpu.fused = true;
+        let x = (0..132).map(|i| (i as f32 - 66.) / 50.).collect::<Vec<_>>();
+        for streams in [0, 4] {
+            let a = test_matrix(11 + streams, if streams == 0 { 66 } else { 37 }, 132);
+            let b = test_matrix(12 + streams, 132, 33);
+            let mut first = vec![0.; a.rows];
+            gpu.linear(&a, &x, 1, &mut first).unwrap();
+            let (low, inject) = if streams == 0 {
+                let (g, u) = first.split_at_mut(33);
+                reference::mul_act(u, g, crate::device::Act::Silu);
+                (u.to_vec(), None)
+            } else {
+                reference::hc_gates(&first, 1, 33, 4, true)
+            };
+            let mut out = vec![0.; 132];
+            gpu.linear(&b, &low, 1, &mut out).unwrap();
+            if streams != 0 {
+                out = reference::hc_mix(&out, &x, 1, 4, 33);
+            }
+            for _ in 0..2 {
+                let (actual, gate) = gpu.projection_pair(&a, &b, &x, streams).unwrap().unwrap();
+                assert_eq!(gate, inject.clone().unwrap_or_default());
+                assert_eq!(actual.len(), out.len());
+                for (v, w) in actual.iter().zip(&out) {
+                    assert!((v - w).abs() < 1e-5, "{v} vs {w}");
+                }
+            }
+            assert!(gpu.projection_pair(&a, &b, &x, 2).unwrap().is_none());
+        }
+    }
+
     #[test]
     fn fused_routes_preserve_expert_order_and_handle_tail_columns() {
         use crate::device::ExpertBank;
-        use crate::kernels::GgufWeights;
-        use crate::weights::Bytes;
-        let mat = |id, rows, cols| {
-            let data: Vec<_> = (0..rows * cols)
-                .flat_map(|i| (((i * 29 + id * 17) % 41) as f32 / 100. - 0.2).to_le_bytes())
-                .collect();
-            Linear {
-                id,
-                rows,
-                cols,
-                weights: Weights::Gguf(GgufWeights {
-                    ty: F32,
-                    bytes: Bytes::from_slice(&data),
-                }),
-            }
-        };
         let bank = ExpertBank {
             layer: 0,
             router: vec![0.; 3 * 67],
             top_k: 2,
-            gate: (1..4).map(|id| mat(id, 39, 67)).collect(),
-            up: (4..7).map(|id| mat(id, 39, 67)).collect(),
-            down: (7..10).map(|id| mat(id, 67, 39)).collect(),
+            gate: (1..4).map(|id| test_matrix(id, 39, 67)).collect(),
+            up: (4..7).map(|id| test_matrix(id, 39, 67)).collect(),
+            down: (7..10).map(|id| test_matrix(id, 67, 39)).collect(),
         };
         let mut gpu = Vulkan::resident().unwrap();
         gpu.fused = true;

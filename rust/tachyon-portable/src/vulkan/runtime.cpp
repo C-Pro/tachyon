@@ -50,7 +50,7 @@ struct Runtime {
     VkQueue queue = VK_NULL_HANDLE;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipelines[33]{};
+    VkPipeline pipelines[35]{};
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet sets[4]{};
     VkCommandPool command_pool = VK_NULL_HANDLE;
@@ -160,6 +160,30 @@ struct Runtime {
         release(b);
         b = next;
         return true;
+    }
+    Buffer *cached(uint64_t key, const unsigned char *data, size_t bytes) {
+        const size_t size = (bytes + 3) & ~size_t(3);
+        auto found = cache.find(key);
+        if (found != cache.end())
+            return found->second.size == size ? &found->second : nullptr;
+        const auto left = (VkDeviceSize(3) << 30) - cache_bytes;
+        if (cache.size() >= 1024 || size > left)
+            return nullptr;
+        try {
+            auto it = cache.try_emplace(key).first;
+            auto &buffer = it->second;
+            if (!grow(buffer, size, left)) {
+                cache.erase(it);
+                return nullptr;
+            }
+            std::memcpy(buffer.mapped, data, bytes);
+            if (size > bytes)
+                std::memset(static_cast<char *>(buffer.mapped) + bytes, 0, size - bytes);
+            cache_bytes += buffer.allocated;
+            return &buffer;
+        } catch (const std::bad_alloc &) {
+            return nullptr;
+        }
     }
     Buffer *resident_experts(const Product *jobs, size_t bytes, uint32_t count, Params &params) {
         const uint32_t id = jobs[0].slot.bank;
@@ -310,7 +334,7 @@ bool init(Runtime &r, const unsigned char *spirv, size_t len, const unsigned cha
     pi.layout = r.pipeline_layout;
     VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
     VkResult result = VK_SUCCESS;
-    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u, 31u, 32u}) {
+    for (uint32_t type : {0u, 1u, 8u, 12u, 13u, 14u, 20u, 23u, 30u, 31u, 32u, 33u, 34u}) {
         VkSpecializationInfo info{1, &entry, sizeof(type), &type};
         pi.stage.pSpecializationInfo = &info;
         result = vkCreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pi, nullptr, &r.pipelines[type]);
@@ -513,31 +537,8 @@ extern "C" int tv_linear(void *ctx, const Product *jobs, size_t bytes, uint32_t 
         Buffer *weight_buffer = nullptr;
         if (jobs[0].slot.bank)
             weight_buffer = r->resident_experts(jobs, bytes, count, constants);
-        if (!weight_buffer && cache_id) {
-            auto found = r->cache.find(cache_id);
-            if (found != r->cache.end()) {
-                if (found->second.size != sizes[0]) {
-                    message(error, cap, "Cached weight size mismatch");
-                    return 1;
-                }
-                weight_buffer = &found->second;
-            } else if (r->cache.size() < 1024 && sizes[0] <= (VkDeviceSize(3) << 30) - r->cache_bytes) {
-                try {
-                    auto inserted = r->cache.emplace(cache_id, Buffer{});
-                    if (r->grow(inserted.first->second, sizes[0], (VkDeviceSize(3) << 30) - r->cache_bytes)) {
-                        weight_buffer = &inserted.first->second;
-                        std::memcpy(weight_buffer->mapped, jobs->weights, bytes);
-                        if (sizes[0] > bytes)
-                            std::memset(static_cast<char *>(weight_buffer->mapped) + bytes, 0,
-                                        sizes[0] - bytes);
-                        r->cache_bytes += weight_buffer->allocated;
-                    } else {
-                        r->cache.erase(inserted.first);
-                    }
-                } catch (const std::bad_alloc &) {
-                }
-            }
-        }
+        if (!weight_buffer && cache_id)
+            weight_buffer = r->cached(cache_id, jobs->weights, bytes);
         if (!weight_buffer) {
             if (!r->grow(r->buffers[0], sizes[0])) {
                 message(error, cap, "Vulkan weight buffer allocation failed");
@@ -620,5 +621,54 @@ extern "C" int tv_moe(void *ctx, const Route *routes, uint32_t count, const floa
     if (!submit_commands(r, error, cap))
         return 1;
     std::memcpy(y, out.mapped, width * 4);
+    return 0;
+}
+
+struct Projection {
+    const unsigned char *data;
+    size_t bytes;
+    uint64_t key;
+    uint32_t type, rows, cols;
+};
+
+// A zero stream count selects the packed shared expert. Otherwise mix the
+// hyper-connection streams and return the injection logits alongside the mix.
+extern "C" int tv_pair(void *ctx, const Projection *a, const Projection *b, uint32_t streams,
+                       const float *x, float *y, float *inject, char *error, size_t cap) {
+    auto *r = static_cast<Runtime *>(ctx);
+    if (r->poisoned || a->type > 30 || b->type > 30 ||
+        !r->pipelines[a->type] || !r->pipelines[b->type])
+        return -1;
+    auto *first = r->cached(a->key, a->data, a->bytes);
+    auto *second = r->cached(b->key, b->data, b->bytes);
+    if (!first || !second)
+        return -1;
+    auto &input = r->buffers[1], &out = r->buffers[2], &tmp = r->buffers[3], &mid = r->buffers[4];
+    if (!r->grow(input, a->cols * 4) || !r->grow(out, b->rows * 4) ||
+        !r->grow(tmp, std::max(a->rows, b->rows) * 4) || !r->grow(mid, std::max(b->cols, b->rows) * 4))
+        return -1;
+    std::memcpy(input.mapped, x, a->cols * 4);
+    if (!begin_commands(r, error, cap))
+        return 1;
+    record(r, r->sets[0], *first, input, tmp, a->type, Params{a->cols, a->rows, 0, {}}, a->rows, 1);
+    compute_barrier(r);
+    record(r, r->sets[1], input, tmp, mid, streams ? 33 : 31,
+           Params{b->cols, streams, 0, {}}, (b->cols + 63) / 64, 1);
+    compute_barrier(r);
+    record(r, r->sets[2], *second, mid, out, b->type, Params{b->cols, b->rows, 0, {}}, b->rows, 1);
+    if (streams) {
+        compute_barrier(r);
+        uint32_t width = b->rows / streams;
+        // Reuse the low-rank scratch buffer after the up projection has consumed it.
+        record(r, r->sets[3], input, out, mid, 34, Params{width, streams, 0, {}}, (width + 63) / 64, 1);
+    }
+    if (!submit_commands(r, error, cap))
+        return 1;
+    if (streams) {
+        std::memcpy(inject, static_cast<float *>(tmp.mapped) + b->cols, streams * 4);
+        std::memcpy(y, mid.mapped, b->rows / streams * 4);
+    } else {
+        std::memcpy(y, out.mapped, b->rows * 4);
+    }
     return 0;
 }
