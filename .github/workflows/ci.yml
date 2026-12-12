@@ -195,6 +195,8 @@ jobs:
           python -m unittest discover -s harness/quality/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/soak/tests -p 'test_*.py' -v
           python -m unittest discover -s harness/ondemand -p 'test_*.py' -v
+          python bench/energy/energy_bench.py --self-test
+          python -m unittest discover -s bench/energy -p 'test_*.py' -v
 
   deny:
     name: cargo-deny / ${{ matrix.checks }}

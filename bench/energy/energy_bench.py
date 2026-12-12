@@ -2,12 +2,20 @@
 """J/token and sustained-performance measurement for a running tachyon server.
 
 The client sends streaming chat completions; `powermetrics` samples package
-power, frequency and thermal pressure at 1 Hz. Each request's decode window
-(first token to last token) is integrated against those samples, so the
-reported J/token excludes model load and prefill.
+power, frequency and thermal pressure every `--interval-ms` (200 by default).
+Each request's decode window (first token to last token) is integrated against
+those samples, so the reported J/token excludes model load and prefill.
 
 `--mode sustained` repeats requests for a fixed duration and reports throughput
-retention, peak power, thermal pressure and the CPU speed limit before/after.
+retention, time to settle, peak power, thermal pressure and the CPU speed limit
+before/after.
+
+A run is marked invalid (`validation.valid` false, reasons listed, exit code 3)
+when the host swapped out more than 256 MiB, thermal pressure left nominal, the
+CPU speed limit dropped below 100, sustained throughput fell below
+`--throttle-ratio`, or no repetition produced an energy window. An interrupted
+run (Ctrl-C, SIGTERM) still stops `powermetrics` and writes what it collected,
+marked incomplete.
 
 `--self-test` checks the parser and the integration math with a fixture: no
 server, no model and no sudo. The exact commands and the interpretation limits
@@ -36,8 +44,16 @@ from pathlib import Path
 
 SCHEMA = "tachyon-energy/1"
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_PROMPT = "Write a short Python function that reverses a linked list."
+# Long on purpose: the API has no way to suppress EOS, so a short answer would
+# end before the 5 s energy floor and leave every rep without a result.
+DEFAULT_PROMPT = (
+    "Write a long, detailed essay about the history of the printing press, "
+    "from woodblock printing to modern offset presses. Use many paragraphs."
+)
 MIN_ENERGY_WINDOW_S = 5.0
+# CONTRIBUTING.md: a run is invalid past 256 MiB of swap-outs.
+SWAP_LIMIT_BYTES = 256 * 2**20
+SETTLE_TOLERANCE = 0.05
 COOLDOWN_S = 2.0
 
 _PRESSURE_RANK = {
@@ -53,7 +69,11 @@ _POWER = re.compile(
 )
 _PRESSURE = re.compile(r"^Current pressure level:\s*([A-Za-z]+)\s*$")
 _FREQ = re.compile(r"^(.+?)\s+frequency:\s*([0-9.]+)\s*MHz\s*$")
-_RESIDENCY = re.compile(r"^(.+?)\s+residency:\s*([0-9.]+)\s*%\s*$")
+# powermetrics prints "GPU HW active residency:   5.78% (338 MHz: 5.8% ...)" with
+# a per-frequency tail, and "GPU idle residency:  94.22%" without one. The CPU
+# cores have the same pair per core, so only the GPU lines are read here.
+_GPU_ACTIVE = re.compile(r"^GPU(?: HW)? active residency:\s*([0-9.]+)\s*%")
+_GPU_IDLE = re.compile(r"^GPU idle residency:\s*([0-9.]+)\s*%")
 
 
 def _run(argv: list[str], timeout: float = 10.0) -> str | None:
@@ -198,9 +218,14 @@ class PowerParser:
             self._cur["frequency_mhz"][freq.group(1).strip().lower()] = float(freq.group(2))
             self._cur["t_s"] = now
             return
-        residency = _RESIDENCY.match(line)
-        if residency:
-            self._cur["gpu_active_pct"] = float(residency.group(2))
+        active = _GPU_ACTIVE.match(line)
+        if active:
+            self._cur["gpu_active_pct"] = float(active.group(1))
+            self._cur["t_s"] = now
+            return
+        idle = _GPU_IDLE.match(line)
+        if idle and self._cur["gpu_active_pct"] is None:
+            self._cur["gpu_active_pct"] = round(100.0 - float(idle.group(1)), 3)
             self._cur["t_s"] = now
 
     def finish(self) -> list[dict]:
@@ -234,9 +259,9 @@ class PowerParser:
 
 
 class PowerSampler:
-    """1 Hz powermetrics sampler; needs `sudo -v` in the calling terminal."""
+    """powermetrics sampler; needs `sudo -v` in the calling terminal."""
 
-    def __init__(self, interval_ms: int = 1000) -> None:
+    def __init__(self, interval_ms: int = 200) -> None:
         self.interval_ms = interval_ms
         self.argv = [
             "sudo",
@@ -260,6 +285,8 @@ class PowerSampler:
         self._thread: threading.Thread | None = None
         self._stderr: tempfile.TemporaryFile | None = None
         self._lock = threading.Lock()
+        self._stopped = False
+        self.stop_waits = (5.0, 3.0, 3.0)  # after SIGINT, SIGTERM, SIGKILL
 
     def start(self) -> None:
         self.t0 = time.monotonic()
@@ -301,21 +328,31 @@ class PowerSampler:
                 self.raw.append(line.rstrip("\n"))
             self._parser.feed(line, now)
 
+    def _signal(self, sig: int) -> None:
+        # powermetrics runs as root under sudo; as a normal user only sudo itself
+        # accepts the signal, and sudo relays it to its child.
+        try:
+            os.killpg(os.getpgid(self._proc.pid), sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def stop(self) -> list[dict]:
+        """Stop the sampler and parse what it printed. Safe to call twice."""
+        if self._stopped:
+            return self.samples
+        self._stopped = True
         was_running = self._proc is not None and self._proc.poll() is None
         if was_running:
-            try:
-                os.killpg(os.getpgid(self._proc.pid), signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                self._proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
+            # Escalate, with a bound on every wait: a signal that is refused must
+            # not leave the harness blocked after the measurement is done.
+            signals = (signal.SIGINT, signal.SIGTERM, signal.SIGKILL)
+            for sig, wait in zip(signals, self.stop_waits):
+                self._signal(sig)
                 try:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                self._proc.wait()
+                    self._proc.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         if self._thread is not None:
             self._thread.join(timeout=2.0)
         self.samples = self._parser.finish()
@@ -477,6 +514,11 @@ def attach_energy(
         return
     if req.get("window_s", 0) < min_window:
         req["energy_reason"] = f"decode window < {min_window:g} s"
+        if req.get("finish") == "stop":
+            req["energy_reason"] += (
+                f" (the model stopped by itself after {req.get('tokens')} tokens;"
+                " use a prompt that asks for a longer answer)"
+            )
         return
     if not req.get("tokens"):
         req["energy_reason"] = "no generated tokens"
@@ -544,6 +586,71 @@ def _retention(buckets: list[dict]) -> tuple[float | None, float | None, float |
     if head is None or tail is None or head <= 0:
         return None, head, tail
     return tail / head * 100.0, head, tail
+
+
+def settle_time(buckets: list[dict], tolerance: float = SETTLE_TOLERANCE) -> float | None:
+    """Start of the first bucket after which throughput stays within `tolerance`
+    of its final level (median of the last quarter), in seconds from the start
+    of the measured phase. None when there is too little data to say."""
+    rates = [(b["t_s"], b["decode_tok_s"]) for b in buckets if b["decode_tok_s"] is not None]
+    if len(rates) < 4:
+        return None
+    edge = max(1, len(rates) // 4)
+    final = _median([r for _, r in rates[-edge:]])
+    if not final or final <= 0:
+        return None
+    settled = None
+    for t, rate in reversed(rates):
+        if abs(rate - final) / final > tolerance:
+            break
+        settled = t
+    return settled
+
+
+def run_validity(
+    *,
+    swapouts_delta: int | None,
+    page_bytes: int,
+    thermal_max: str | None,
+    speed_before: int | None,
+    speed_after: int | None,
+    extra: list[str] | None = None,
+) -> list[str]:
+    """Reasons a run must not be averaged into a result; empty when it may be."""
+    reasons: list[str] = []
+    if swapouts_delta is None:
+        reasons.append("swap-outs could not be read, so a quiet host is not shown")
+    elif swapouts_delta * page_bytes > SWAP_LIMIT_BYTES:
+        reasons.append(
+            f"{swapouts_delta * page_bytes / 2**20:.0f} MiB swapped out during the run "
+            f"(limit {SWAP_LIMIT_BYTES // 2**20} MiB)"
+        )
+    if thermal_max is None:
+        reasons.append("thermal pressure was not reported")
+    elif _PRESSURE_RANK.get(thermal_max, 1) > 0:
+        reasons.append(f"thermal pressure reached {thermal_max}")
+    for when, limit in (("before", speed_before), ("after", speed_after)):
+        if limit is not None and limit < 100:
+            reasons.append(f"CPU_Speed_Limit {limit} {when} the run")
+    return reasons + list(extra or [])
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """argv for the report without the value of --api-key."""
+    out: list[str] = []
+    hide = False
+    for arg in argv:
+        if hide:
+            out.append("REDACTED")
+            hide = False
+        elif arg == "--api-key":
+            out.append(arg)
+            hide = True
+        elif arg.startswith("--api-key="):
+            out.append("--api-key=REDACTED")
+        else:
+            out.append(arg)
+    return out
 
 
 def _public_rep(rep: dict, t0: float) -> dict:
@@ -674,7 +781,133 @@ Current pressure level: Moderate
         {"ok": True, "t_start": 10.0, "_start": 10.0, "window_s": 1.0}, 9.0
     )
     assert public["t_s"] == 1.0 and "t_start" not in public, public
-    print("self-test: ok (parser, energy integration, coverage, buckets, retention)")
+
+    _self_test_edges()
+    print(
+        "self-test: ok (parser, energy integration, edge error, validity, settle, "
+        "redaction, sampler shutdown)"
+    )
+
+
+def _step_trace(interval_s: float, total_s: float, decode: tuple[float, float]) -> list[dict]:
+    """Samples of a 30 W decode burst on a 10 W idle floor, one value per interval:
+    each sample reports the average power over its own interval, as powermetrics does."""
+    lo, hi = decode
+    samples = []
+    n = int(round(total_s / interval_s))
+    for i in range(n):
+        a, b = i * interval_s, (i + 1) * interval_s
+        busy = max(0.0, min(b, hi) - max(a, lo))
+        samples.append(
+            {
+                "t_s": b,
+                "elapsed_s": interval_s,
+                "combined_w": (10.0 * (interval_s - busy) + 30.0 * busy) / interval_s,
+                "pressure": "nominal",
+            }
+        )
+    return samples
+
+
+def _self_test_edges() -> None:
+    # Partial edge samples count in proportion to their overlap: a window
+    # covering a quarter of a 4 W sample and all of a 2 W sample.
+    two = [
+        {"t_s": 1.0, "elapsed_s": 1.0, "combined_w": 4.0},
+        {"t_s": 2.0, "elapsed_s": 1.0, "combined_w": 2.0},
+    ]
+    joules, covered = window_energy(two, 0.75, 2.0)
+    assert abs(joules - (4.0 * 0.25 + 2.0)) < 1e-9 and abs(covered - 1.25) < 1e-9, (joules, covered)
+
+    # A decode burst that starts and ends mid-sample: 5.3 s at 30 W = 159 J.
+    truth = 30.0 * 5.3
+    errors = {}
+    for interval in (1.0, 0.2):
+        samples = _step_trace(interval, 12.0, (3.4, 8.7))
+        joules, covered = window_energy(samples, 3.4, 8.7)
+        assert abs(covered - 5.3) < 1e-9, covered
+        errors[interval] = (joules - truth) / truth
+    # At 1 Hz the two edge samples average decode with idle and under-count by
+    # about 8%; at 200 ms the bound is a fifth of that.
+    assert -0.12 < errors[1.0] < -0.05, errors
+    assert abs(errors[0.2]) < 0.02, errors
+
+    # powermetrics prints the active line with a per-frequency tail and the idle
+    # line without one; the stored value must be the GPU active percentage.
+    parser = PowerParser()
+    for line in (
+        "*** Sampled system activity (t) (200.00ms elapsed) ***",
+        "CPU 0 idle residency:  87.95%",
+        "GPU HW active frequency: 338 MHz",
+        "GPU HW active residency:   5.78% (338 MHz: 5.8% 618 MHz:   0%)",
+        "GPU idle residency:  94.22%",
+        "GPU Power: 53 mW",
+    ):
+        parser.feed(line, 1.0)
+    parser.finish()
+    assert parser.samples[0]["gpu_active_pct"] == 5.78, parser.samples[0]
+    parser = PowerParser()
+    for line in ("*** x (200.00ms elapsed) ***", "GPU idle residency:  94.22%"):
+        parser.feed(line, 1.0)
+    parser.finish()
+    assert abs(parser.samples[0]["gpu_active_pct"] - 5.78) < 1e-9, parser.samples[0]
+
+    # A model that stops early is named, not just reported as a short window.
+    req = {"ok": True, "window_s": 2.0, "tokens": 120, "finish": "stop", "_first": 0, "_last": 2}
+    attach_energy(req, [])
+    assert "stopped by itself after 120 tokens" in req["energy_reason"], req
+
+    # Validity: swap past the limit, pressure above nominal, a lowered speed limit.
+    page = 16384
+    quiet = dict(page_bytes=page, thermal_max="nominal", speed_before=100, speed_after=100)
+    assert run_validity(swapouts_delta=0, **quiet) == []
+    assert run_validity(swapouts_delta=SWAP_LIMIT_BYTES // page, **quiet) == []
+    over = run_validity(swapouts_delta=SWAP_LIMIT_BYTES // page + 1, **quiet)
+    assert len(over) == 1 and "swapped out" in over[0], over
+    hot = run_validity(swapouts_delta=0, **{**quiet, "thermal_max": "moderate"})
+    assert hot == ["thermal pressure reached moderate"], hot
+    slow = run_validity(swapouts_delta=0, **{**quiet, "speed_after": 80})
+    assert slow == ["CPU_Speed_Limit 80 after the run"], slow
+    assert run_validity(swapouts_delta=None, **quiet)
+    assert run_validity(swapouts_delta=0, **{**quiet, "thermal_max": None})
+    assert run_validity(swapouts_delta=0, extra=["x"], **quiet) == ["x"]
+
+    # Settle time: slow ramp, then flat within 5% of the final level.
+    def buckets_of(rates):
+        return [{"t_s": 10.0 * i, "decode_tok_s": r} for i, r in enumerate(rates)]
+
+    assert settle_time(buckets_of([50, 70, 90, 100, 101, 99, 100, 100])) == 30.0
+    assert settle_time(buckets_of([100, 100, 100, 100, 100, 100, 100, 100])) == 0.0
+    assert settle_time(buckets_of([100, 90, 100])) is None
+    # A dip below the tolerance after reaching the level resets the settle time.
+    assert settle_time(buckets_of([100, 100, 80, 100, 100, 100, 100, 100])) == 30.0
+
+    assert redact_argv(["x.py", "--api-key", "sk-secret", "--label", "a"]) == [
+        "x.py", "--api-key", "REDACTED", "--label", "a"]
+    assert redact_argv(["--api-key=sk-secret"]) == ["--api-key=REDACTED"]
+
+    # Shutdown without sudo or powermetrics: a child that ignores SIGINT and
+    # SIGTERM is killed within the bounded waits, and a second stop() is a no-op.
+    child = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('*** s (200.00ms elapsed) ***', flush=True)\n"
+        "print('Combined Power (CPU + GPU + ANE): 1000 mW', flush=True)\n"
+        "print('*** s (200.00ms elapsed) ***', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    sampler = PowerSampler()
+    sampler.argv = [sys.executable, "-c", child]
+    sampler.stop_waits = (0.3, 0.3, 3.0)
+    sampler.start()
+    time.sleep(0.5)
+    begun = time.monotonic()
+    samples = sampler.stop()
+    assert time.monotonic() - begun < 5.0
+    assert sampler._proc.poll() is not None
+    assert abs(samples[0]["combined_w"] - 1.0) < 1e-9, samples
+    assert sampler.stop() is samples
 
 
 def _env_block(args: argparse.Namespace) -> dict:
@@ -715,6 +948,9 @@ def _print_summary(label: str, env: dict, workload: dict, summary: dict, paths: 
             print(f"{key}: {summary[key]:.4f}")
     if summary.get("throttle_reasons"):
         print("throttle: " + ", ".join(summary["throttle_reasons"]))
+    if summary.get("settle_s") is not None:
+        print(f"settle_s: {summary['settle_s']:.1f}")
+    print(f"valid: {summary.get('valid')}")
     for path in paths:
         print(f"artifact: {path}")
 
@@ -737,7 +973,13 @@ def main() -> int:
     ap.add_argument("--bucket-s", type=float, default=10.0)
     ap.add_argument("--throttle-ratio", type=float, default=0.90)
     ap.add_argument("--timeout", type=float, default=900.0)
-    ap.add_argument("--interval-ms", type=int, default=1000)
+    ap.add_argument(
+        "--interval-ms",
+        type=int,
+        default=200,
+        help="powermetrics sample interval; the first and last sample of a decode "
+        "window are shared with the idle time around it, so shorter is more exact",
+    )
     ap.add_argument("--model-sha256", default=None)
     ap.add_argument("--quant", default="unknown")
     ap.add_argument("--build-profile", default="unknown")
@@ -776,6 +1018,11 @@ def main() -> int:
     swapouts_before = _swapouts()
     speed_before = _speed_limit()
     sampler = PowerSampler(args.interval_ms)
+
+    def _terminate(signum, frame):  # noqa: ARG001
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         sampler.start()
     except RuntimeError as exc:
@@ -785,6 +1032,7 @@ def main() -> int:
     client = Client(args.base_url, args.model, args.api_key, args.timeout)
     reps: list[dict] = []
     measure_start = measure_end = None
+    interrupted: str | None = None
     try:
         warm = client.stream(args.prompt, 8)
         if not warm["ok"]:
@@ -818,10 +1066,19 @@ def main() -> int:
         print(f"energy: {exc}", file=sys.stderr)
         sampler.stop()
         return 2
+    except BaseException as exc:  # Ctrl-C, SIGTERM or a bug: keep what was measured
+        interrupted = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        print(f"energy: interrupted ({interrupted}); writing partial results", file=sys.stderr)
+    if measure_start is not None and measure_end is None:
+        measure_end = time.monotonic()
 
-    # Let the sampler close its last 1 s window before stopping.
-    time.sleep(min(1.5, max(0.2, args.interval_ms / 1000.0 * 1.5)))
-    samples = sampler.stop()
+    try:
+        # Let the sampler close its last window before stopping.
+        time.sleep(min(1.5, max(0.5, args.interval_ms / 1000.0 * 1.5)))
+    except KeyboardInterrupt:
+        interrupted = interrupted or "KeyboardInterrupt"
+    finally:
+        samples = sampler.stop()
     if not samples:
         print(f"energy: {sampler.error or 'no power samples'}", file=sys.stderr)
         return 2
@@ -914,6 +1171,7 @@ def main() -> int:
             "requests": len(measured),
             "tokens": total_tokens,
             "decode_tok_s": total_tokens / total_window if total_window > 0 else None,
+            "settle_s": settle_time(buckets),
             "decode_tok_s_first_quarter": first_rate,
             "decode_tok_s_last_quarter": last_rate,
             "retention_pct": retention,
@@ -936,10 +1194,35 @@ def main() -> int:
             "notes": sorted({r["energy_reason"] for r in measured if r.get("energy_reason")}),
         }
 
+    extra: list[str] = []
+    if interrupted:
+        extra.append(f"run interrupted ({interrupted}); results are partial")
+    if args.mode == "energy":
+        if summary["valid_reps"] == 0:
+            extra.append(
+                "no repetition produced an energy window: "
+                + ("; ".join(summary["notes"]) or "no repetitions finished")
+            )
+    else:
+        extra += summary["throttle_reasons"]
+        if summary["j_per_token"] is None:
+            extra.append("no energy window of at least "
+                         f"{MIN_ENERGY_WINDOW_S:g} s in the measured phase")
+    swapouts_delta = summary["swapouts_delta"]
+    invalid_reasons = run_validity(
+        swapouts_delta=swapouts_delta,
+        page_bytes=os.sysconf("SC_PAGE_SIZE"),
+        thermal_max=thermal_max,
+        speed_before=speed_before,
+        speed_after=speed_after,
+        extra=extra,
+    )
+    summary["valid"] = not invalid_reasons
+
     report = {
         "schema": SCHEMA,
         "started": datetime.now(timezone.utc).isoformat(),
-        "command": {"argv": sys.argv, "sampler": " ".join(sampler.argv)},
+        "command": {"argv": redact_argv(sys.argv), "sampler": " ".join(sampler.argv)},
         "env": env,
         "workload": workload,
         "mode": args.mode,
@@ -951,7 +1234,15 @@ def main() -> int:
             "gate_reason": "this harness measures energy and sustained power only; "
             "the full claim checklist is CONTRIBUTING.md, Performance claims",
             "power_samples": len(samples),
-            "quiet_host": swap_before == 0,
+            "valid": not invalid_reasons,
+            "invalid_reasons": invalid_reasons,
+            "complete": interrupted is None,
+            "interrupted": interrupted,
+            # No swap-outs past the limit during the run; swap in use before it is
+            # recorded below but is normal on a Mac that has ever been busy.
+            "quiet_host": swapouts_delta is not None
+            and swapouts_delta * os.sysconf("SC_PAGE_SIZE") <= SWAP_LIMIT_BYTES,
+            "swap_used_mib_before": round(swap_before / 2**20, 1) if swap_before is not None else None,
             "sampler_error": sampler.error,
         },
         "power_trace": f"{safe_label}-power.ndjson",
@@ -965,7 +1256,13 @@ def main() -> int:
             handle.write(json.dumps(_public_sample(sample, sampler.t0)) + "\n")
     raw_path.write_text("\n".join(sampler.raw) + "\n")
     _print_summary(args.label, env, workload, summary, [json_path, trace_path, raw_path])
-    return 0
+    if invalid_reasons:
+        print("INVALID RUN, do not average it into a result:", file=sys.stderr)
+        for reason in invalid_reasons:
+            print(f"  - {reason}", file=sys.stderr)
+    if interrupted:
+        return 130
+    return 3 if invalid_reasons else 0
 
 
 if __name__ == "__main__":
