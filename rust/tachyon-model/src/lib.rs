@@ -29,6 +29,7 @@ pub fn fused_enabled() -> bool {
 }
 
 pub mod chat_template;
+pub mod family;
 pub mod load;
 pub mod probe;
 pub mod sampling;

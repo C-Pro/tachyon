@@ -9,11 +9,27 @@ pub enum Architecture {
 }
 
 impl Architecture {
+    /// Every family a checkpoint can identify.
+    pub const ALL: [Architecture; 2] = [Architecture::Qwen4, Architecture::Zaya];
+
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::Qwen4 => &["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"],
             Self::Zaya => &["ZayaForCausalLM"],
         }
+    }
+
+    /// Stable identifier for logs, registry keys and model ids.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "qwen4",
+            Self::Zaya => "zaya",
+        }
+    }
+
+    /// The family whose [`id`](Self::id) is `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|family| family.id() == id)
     }
 }
 
@@ -75,6 +91,19 @@ mod tests {
         let (_, choices) = error.split_once("supported: ").unwrap();
         assert!(choices.contains("Qwen4MoeForConditionalGeneration"));
         assert!(!choices.contains("ZayaForCausalLM"));
+    }
+
+    #[test]
+    fn every_architecture_has_one_stable_id() {
+        let ids: Vec<_> = Architecture::ALL.iter().map(|a| a.id()).collect();
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), Architecture::ALL.len());
+        for family in Architecture::ALL {
+            assert_eq!(Architecture::from_id(family.id()), Some(family));
+            assert!(MLX.contains(&family));
+            assert!(!family.names().is_empty());
+        }
+        assert_eq!(Architecture::from_id("qwen2"), None);
     }
 
     #[test]

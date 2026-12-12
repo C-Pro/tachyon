@@ -17,6 +17,7 @@ pub mod cache;
 pub mod config;
 #[cfg(feature = "mlx")]
 pub mod dflash;
+pub mod family;
 #[cfg(feature = "mlx")]
 mod fused;
 #[cfg(feature = "mlx")]
