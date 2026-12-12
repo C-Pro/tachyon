@@ -199,7 +199,9 @@ and `TACHYON_TORCH_GRAPH=1` (CUDA or ROCm builds with graph support) and
   The eager decode reads the expert id back once per layer and selects the
   weights without a copy. Greedy tokens of the graph differ from the eager
   decode where two router scores are within a bf16 step (the attention is a
-  different kernel), so it is opt-in.
+  different kernel), so it is opt-in. All 40 layers attend over the KV
+  buffer, so unlike the Qwen path the graph's decode rate falls as the
+  context grows.
 - Prefill runs rows in chunks of `TACHYON_TORCH_PREFILL_CHUNK` and groups
   rows by expert.
 - Not supported on torch: the draft heads and the 16-row canvas (the

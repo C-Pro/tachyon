@@ -166,8 +166,14 @@ fn prefill_and_greedy_match_the_reference() {
 
     let want = ids(&golden("greedy.json")["tokens"]);
     let mut got = vec![first];
-    for &fed in &want[..want.len() - 1] {
-        got.push(graph.decode_token(fed).unwrap());
+    let mut gap = vec![f32::NAN; want.len()];
+    gap[0] = rows[(tail.len() - 1) * vocab + first as usize]
+        - rows[(tail.len() - 1) * vocab + want[0] as usize];
+    for (i, &fed) in want[..want.len() - 1].iter().enumerate() {
+        let row = graph.decode(fed).unwrap();
+        let am = argmax(&row);
+        got.push(am as u32);
+        gap[i + 1] = row[am] - row[want[i + 1] as usize];
     }
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
     let misses: Vec<usize> = (0..want.len()).filter(|&i| got[i] != want[i]).collect();
@@ -175,6 +181,17 @@ fn prefill_and_greedy_match_the_reference() {
         "greedy (teacher-forced): {same}/{} match, misses at {misses:?}",
         want.len()
     );
+    for &i in &misses {
+        eprintln!(
+            "  step {i}: ours {} the reference's {} by {:.4} of our own logits",
+            got[i], want[i], gap[i]
+        );
+        assert!(
+            gap[i] <= NEAR_TIE,
+            "step {i}: our pick leads the reference's token by {} logits",
+            gap[i]
+        );
+    }
     let rate = same as f64 / want.len() as f64;
     assert!(
         rate >= min_greedy(),
@@ -183,10 +200,11 @@ fn prefill_and_greedy_match_the_reference() {
 }
 
 /// The same prompt decoded on its own tokens, no teacher: how far the
-/// free-running greedy text follows the reference. Reported, not asserted
-/// beyond the first token (one bf16 near-tie flip legitimately ends it).
+/// free-running greedy text follows the reference (reported; one bf16
+/// near-tie flip legitimately ends it) and that a second run gives the same
+/// text.
 #[test]
-fn free_running_greedy_follows_the_reference() {
+fn free_running_greedy_is_repeatable() {
     if !enabled() {
         eprintln!("skipped: set TACHYON_RUN_ZAYA=1 (needs libtorch)");
         return;
@@ -194,13 +212,18 @@ fn free_running_greedy_follows_the_reference() {
     let mut graph = load();
     let prompt = ids(&golden("prompt.json")["ids"]);
     let want = ids(&golden("greedy.json")["tokens"]);
-    let mut next = graph.prefill_token(&prompt).unwrap();
-    let mut got = vec![next];
-    for _ in 1..want.len() {
-        next = graph.decode_token(next).unwrap();
-        got.push(next);
-    }
-    let prefix = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
-    eprintln!("free-running greedy: first {prefix} of {} tokens match", want.len());
-    assert!(prefix >= 1, "ours {got:?} ref {want:?}");
+    let run = |graph: &mut TorchZayaGraph| {
+        let mut next = graph.prefill_token(&prompt).unwrap();
+        let mut got = vec![next];
+        for _ in 1..want.len() {
+            next = graph.decode_token(next).unwrap();
+            got.push(next);
+        }
+        got
+    };
+    let first = run(&mut graph);
+    let second = run(&mut graph);
+    let prefix = first.iter().zip(&want).take_while(|(a, b)| a == b).count();
+    eprintln!("free-running greedy: first {prefix} of {} tokens match the reference", want.len());
+    assert_eq!(first, second, "two runs of one prompt differ");
 }

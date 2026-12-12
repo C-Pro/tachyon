@@ -154,8 +154,11 @@ tiny-checkpoint test (CPU, every build) and `tests/zaya_golden.rs`, which
 compares against the golden files of the MLX port: the argmax at the last 8
 prompt positions must be the reference's top-1 or within 0.25 of it, the
 router's choice must agree on 98% of the 40 x 29 decisions, and the
-teacher-forced greedy tokens on 95% of 64 (the MLX bf16 bound is 100%; a GPU
-sums in another order than the CPU the reference ran on).
+teacher-forced greedy tokens on 95% of 64, each miss being a tie of our own
+logits within 0.25 (the MLX bf16 bound is 100%; a GPU sums in another order
+than the CPU the reference ran on, and the first greedy token of the golden
+prompt is a one-step bf16 tie in the reference itself). The free-running text
+follows the reference only up to the first such tie.
 
 ## Not done
 
