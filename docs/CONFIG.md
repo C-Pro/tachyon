@@ -188,6 +188,34 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | `MLX_MAX_MB_PER_BUFFER` | `2048` | MLX command-buffer size cap, set by `tachyon-cli` unless already in the environment |
 | `MLX_MAX_OPS_PER_BUFFER` | `60` | MLX command-buffer op cap, same rule |
 
+### Memory plan before load
+
+`serve` prints one `memory plan:` line before it loads anything: the weights
+that stay in memory and the routed experts read on demand, the KV cache at the
+configured context, the state and runtime overhead, and the budget the plan was
+checked against: the `TACHYON_MEM_BUDGET` value, or this machine's memory less
+2 GB kept for the system when the variable is unset. A plan above this
+machine's memory (less the same 2 GB) is refused too, even when the budget
+itself is larger. The numbers come from the checkpoint headers and the
+same planner the loader applies after the load, so no weight byte is read to
+make the plan. The plan counts device memory, not the file: the vision tower
+is not loaded, and the PLE n-gram tables stay out of it while `TACHYON_PLE_HOST`
+reads them from the checkpoint file; `TACHYON_PLE_HOST=0` puts them on the
+device and into the plan.
+
+When the plan does not fit the budget, `serve` stops before reading a weight
+byte and names the number that does not fit and the flags that change it
+(`TACHYON_MEM_BUDGET`, `TACHYON_MAX_CONTEXT`, `TACHYON_PREFIX_SLOTS`).
+`serve --force-load` overrides a refused plan: the process logs that it
+ignored the plan and loads anyway, and the loader's own budget check still
+runs after the load. A plan above this machine's memory is a swap risk; a
+budget is the supported way to serve a checkpoint larger than RAM.
+
+`tachyon-cli plan [--model DIR] [--json]` prints the same plan without loading
+and exits 1 when it does not fit. The desktop app runs it for the selected
+profile, so the start warning and the stopped-server status line show the
+server's plan rather than a separate estimate.
+
 ## Expert cache
 
 With `TACHYON_MEM_BUDGET`, the routed experts that do not fit the budget stay

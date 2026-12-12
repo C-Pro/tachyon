@@ -21,6 +21,8 @@ use tachyon_serve::{
 mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
+#[cfg(feature = "mlx")]
+mod plan;
 mod report;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
@@ -56,7 +58,7 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     if matches!(
         cmd.as_str(),
-        "probe" | "serve" | "ablate" | "worker" | "report"
+        "probe" | "serve" | "plan" | "ablate" | "worker" | "report"
     ) {
         for problem in tachyon_core::knobs::problems(std::env::vars()) {
             eprintln!("tachyon: {problem}");
@@ -66,6 +68,13 @@ fn main() {
         "probe" => probe(),
         "knobs" => knobs(),
         "serve" => serve(),
+        #[cfg(feature = "mlx")]
+        "plan" => plan::run(),
+        #[cfg(not(feature = "mlx"))]
+        "plan" => {
+            eprintln!("tachyon plan: needs the mlx backend");
+            std::process::exit(2);
+        }
         "report" => report::run(),
         "doctor" => doctor::run(),
         #[cfg(feature = "mlx")]
@@ -79,7 +88,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|plan|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -187,8 +196,10 @@ fn usage() {
          \x20                       [--allow-host HOST]... [--allow-origin ORIGIN]...\n\
          \x20                       [--max-queue N] [--max-tokens-limit N] [--max-body-mb N]\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
+         \x20                       [--force-load]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
+         \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
@@ -213,6 +224,13 @@ fn usage() {
          \x20    TACHYON_MCP_TOKEN (bearer token for serve --mcp and the mcp bridge; default: the API token),\n\
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
+         \n\
+         serve prints the memory plan before it loads: the weights it keeps in memory\n\
+         and the routed experts it reads on demand, the KV cache at the configured\n\
+         context, and the runtime overhead, checked against TACHYON_MEM_BUDGET or\n\
+         this machine's memory. An over-budget plan fails before a weight byte is\n\
+         read; --force-load loads anyway and says so. `tachyon-cli plan` prints the\n\
+         same plan without loading (--json for the desktop).\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
@@ -298,6 +316,7 @@ fn serve() {
     };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
+    let mut force_load = false;
     let mut api_token = std::env::var("TACHYON_API_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
@@ -371,6 +390,7 @@ fn serve() {
                     .saturating_mul(1024 * 1024)
             }
             "--nice" => nice = true,
+            "--force-load" => force_load = true,
             #[cfg(feature = "mesh")]
             "--mesh" => mesh_args.peers.extend(
                 next_arg(&mut args, "--mesh")
@@ -411,6 +431,8 @@ fn serve() {
              or listen on 127.0.0.1"
         ));
     }
+    #[cfg(not(feature = "mlx"))]
+    let _ = force_load;
     if !mcp.allowed_hosts.is_empty() {
         mcp.allowed_hosts
             .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
@@ -441,17 +463,49 @@ fn serve() {
         fail("--ablation-default needs --ablation FILE");
     }
 
-    match tachyon_engine::nice::start_from_env(nice) {
-        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
-        Ok(None) => {}
-        Err(e) => fail(format!("nice mode: {e}")),
-    }
     #[cfg(feature = "mesh")]
     let mesh_on = !mesh_args.peers.is_empty();
     #[cfg(not(feature = "mesh"))]
     let mesh_on = false;
     if mesh_on && backend_kind != "mlx" {
         fail("--mesh runs on --backend mlx");
+    }
+
+    // The plan comes from the checkpoint headers and this machine: no shard is
+    // read before an over-budget plan has stopped the process.
+    #[cfg(feature = "mlx")]
+    if backend_kind == "mlx"
+        && !mesh_on
+        && !tachyon_model::zaya::ZayaConfig::is_zaya_dir(&model_dir)
+        && model_dir.join("model.safetensors.index.json").is_file()
+    {
+        let described = plan::resolve(&model_dir);
+        if let Ok(plan) = &described {
+            eprintln!("tachyon serve: {}", plan.summary());
+            for warning in &plan.warnings {
+                eprintln!("tachyon serve: memory plan warning: {warning}");
+            }
+            if let Some(advice) = &plan.advice {
+                eprintln!("tachyon serve: memory plan: {advice}");
+            }
+        }
+        let decision = match &described {
+            Ok(plan) => plan::verdict(plan, force_load),
+            Err(error) => plan::failed_verdict(error, force_load),
+        };
+        match decision {
+            plan::Verdict::Load => {}
+            plan::Verdict::Override(why) => {
+                eprintln!("tachyon serve: --force-load: ignoring the memory plan: {why}");
+            }
+            plan::Verdict::Refuse(why) => fail(why),
+        }
+    }
+
+    match tachyon_engine::nice::start_from_env(nice) {
+        Ok(Some(summary)) => eprintln!("tachyon serve: nice mode: {summary}"),
+        Ok(None) => {}
+        Err(e) => fail(format!("nice mode: {e}")),
     }
     let state = match backend_kind.as_str() {
         #[cfg(feature = "mesh")]

@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -408,6 +409,7 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
         ));
     }
     let ckpt = state.checkpoint(&cfg, &p);
+    let mut launch = settings::compose(&p, Some(&ckpt.display().to_string()));
     let mut warnings = Vec::new();
     if backend != "mock" {
         if !ckpt.join("model.safetensors.index.json").is_file() {
@@ -416,32 +418,21 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
                 ckpt.display()
             ));
         }
-        let mut need = safetensors_bytes(&ckpt);
-        if let Some(d) = settings::value(&p, "TACHYON_DFLASH") {
-            need += safetensors_bytes(&config::expand_home(d));
-        }
         // Only mlx loads the weights into memory it owns; the cpu backend maps
         // the checkpoint and reads what does not fit from disk, so it neither
-        // swaps nor takes a memory budget.
-        if backend == "mlx"
-            && settings::value(&p, "TACHYON_MEM_BUDGET").is_none()
-            && settings::mesh_workers(&p).is_empty()
-        {
-            let sysv = state.probe.lock().unwrap().view(None);
-            let margin = 2_000_000_000u64;
-            if need + margin > sysv.mem_total {
-                let suggest = (sysv.mem_total as f64 / 1e9 - 8.0).max(8.0).floor();
-                warnings.push(format!(
-                    "The model needs about {} and this computer has {} of memory. Set a memory budget (for example {suggest} GB) so cold experts stream from disk instead of swapping.",
-                    hf::gb(need),
-                    hf::gb(sysv.mem_total)
-                ));
-            } else if need + margin > sysv.mem_available {
-                warnings.push(format!(
-                    "The model needs about {} and {} is free right now. Loading it will push other apps into swap. Close some apps, or start anyway.",
-                    hf::gb(need),
-                    hf::gb(sysv.mem_available)
-                ));
+        // swaps nor takes a memory budget. The plan is the server's own: the
+        // same `tachyon-cli plan` output, not a second estimate here.
+        if backend == "mlx" && settings::mesh_workers(&p).is_empty() {
+            match memory_plan(&cli, &launch.env, &ckpt) {
+                Some(plan) if !plan.fits => {
+                    warnings.push(plan.failure.clone().unwrap_or_else(|| plan.summary.clone()))
+                }
+                Some(plan) => {
+                    if let Some(advice) = plan.advice {
+                        warnings.push(advice);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -451,7 +442,9 @@ pub fn start_server(state: &App, force: bool) -> Res<StartOutcome> {
             warnings,
         });
     }
-    let mut launch = settings::compose(&p, Some(&ckpt.display().to_string()));
+    if force {
+        launch.args.push("--force-load".into());
+    }
     if let Some(i) = launch.args.iter().position(|a| a == "--addr") {
         launch.args[i + 1] = addr.clone();
     }
@@ -981,6 +974,31 @@ pub fn schema() -> &'static [settings::Setting] {
     settings::SCHEMA
 }
 
+/// The memory plan `tachyon-cli plan --json` prints: the same numbers the
+/// server prints before it loads.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PlanView {
+    pub fits: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub failure: Option<String>,
+    #[serde(default)]
+    pub advice: Option<String>,
+}
+
+fn memory_plan(cli: &Path, env: &[(String, String)], ckpt: &Path) -> Option<PlanView> {
+    let out = Command::new(cli)
+        .arg("plan")
+        .arg("--model")
+        .arg(ckpt)
+        .arg("--json")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 #[derive(Serialize)]
 pub struct ProfileView {
     name: String,
@@ -990,13 +1008,23 @@ pub struct ProfileView {
     checkpoint: String,
     /// Expected decode speed with this profile's budget on this computer.
     speed: Option<catalog::Speed>,
+    /// The server's memory plan for this profile; read on the page load and
+    /// save, not on every keystroke.
+    plan: Option<PlanView>,
 }
 
-fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileView {
+fn profile_view(
+    state: &App,
+    cfg: &Config,
+    name: &str,
+    p: &Profile,
+    with_plan: bool,
+) -> ProfileView {
     let ckpt = state.checkpoint(cfg, p);
     let launch = settings::compose(p, Some(&ckpt.display().to_string()));
-    let cli = state
-        .cli(cfg)
+    let cli_path = state.cli(cfg);
+    let cli = cli_path
+        .as_ref()
         .map(|c| c.display().to_string())
         .unwrap_or_else(|| "tachyon-cli".into());
     let mut issues = settings::validate(p);
@@ -1014,12 +1042,20 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
         });
     }
     let need = safetensors_bytes(&ckpt);
-    let speed = (need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt)))
+    let supported = need > 0 && catalog::supported_architecture(&catalog::architectures(&ckpt));
+    let speed = supported
         .then(|| {
             let budget =
                 settings::value(p, "TACHYON_MEM_BUDGET").and_then(|v| v.parse::<f64>().ok());
             let mem_total = state.probe.lock().unwrap().view(None).mem_total;
             catalog::speed(&backend, budget, need, mem_total)
+        })
+        .flatten();
+    let plan = (with_plan && supported && backend == "mlx")
+        .then(|| {
+            cli_path
+                .as_deref()
+                .and_then(|cli| memory_plan(cli, &launch.env, &ckpt))
         })
         .flatten();
     ProfileView {
@@ -1029,6 +1065,7 @@ fn profile_view(state: &App, cfg: &Config, name: &str, p: &Profile) -> ProfileVi
         command: settings::preview(&cli, &launch, true),
         checkpoint: ckpt.display().to_string(),
         speed,
+        plan,
     }
 }
 
@@ -1040,6 +1077,7 @@ pub async fn profile_get(state: State<'_, App>) -> Res<ProfileView> {
         &cfg,
         &cfg.active_profile.clone(),
         &cfg.profile(),
+        true,
     ))
 }
 
@@ -1050,7 +1088,13 @@ pub async fn profile_check(
 ) -> Res<ProfileView> {
     let cfg = state.store.get();
     let p = Profile { values };
-    Ok(profile_view(&state, &cfg, &cfg.active_profile.clone(), &p))
+    Ok(profile_view(
+        &state,
+        &cfg,
+        &cfg.active_profile.clone(),
+        &p,
+        false,
+    ))
 }
 
 #[tauri::command]
@@ -1080,6 +1124,7 @@ pub async fn profile_save(
         &cfg,
         &cfg.active_profile.clone(),
         &cfg.profile(),
+        true,
     ))
 }
 

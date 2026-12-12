@@ -396,7 +396,7 @@ const serverPage = {
         }
         title = "The server is stopped";
         sub = S.profileView
-          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
+          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>${S.profileView.plan ? `<br><span class="small muted">${esc(S.profileView.plan.summary)}</span>` : ""}`
           : "";
     }
     const workerOn = s.worker && ["starting", "ready", "stopping"].includes(s.worker.phase);
