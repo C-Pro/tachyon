@@ -236,7 +236,7 @@
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
     if (view === "models") { paintModels(); localRefresh(); }
-    if (view === "agent") agentShow();
+    if (view === "agent") { agentShow(); tachyState(); }
     schedule(0);
   }
 
@@ -556,7 +556,12 @@
       schedule(S.view === "status" ? 2500 : 8000);
     }, ms);
   }
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(0); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    schedule(0);
+    // Back from the Accessibility settings: Tachy may be on now.
+    if (S.view === "agent") tachyState();
+  });
 
   /* ---- menu ---- */
 
@@ -735,6 +740,13 @@
         <p class="muted small">Runs on this phone with ${esc((L.state && L.state.model) || "the model from the Models tab")}: files in its own folder, web pages, a calculator and JavaScript, the phone's location, battery and speech${n ? `, and ${n} MCP server${n > 1 ? "s" : ""}` : ""}. It asks before a web page, an MCP tool, the location or a deletion.</p>
         ${err}${notes}
         <div class="agent-suggest">${tries.map((t) => `<button type="button" class="pill" data-say="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+        ${A.tachy == null ? "" : `<div class="tachy-card">
+          <div class="tachy-face" aria-hidden="true"></div>
+          <div class="tachy-text"><b>Tachy</b><p class="muted small">${A.tachy
+            ? "Floats over your apps: tap it and ask, or have it do something on the phone. It sees the screen and taps and types, asking first."
+            : "A bubble over your apps that sees the screen and taps, types and scrolls for you. Turn on Tachy in the phone's Accessibility settings."}</p></div>
+          <button type="button" class="pill" data-tachy="${A.tachy ? "show" : "settings"}">${A.tachy ? "Show" : "Turn on"}</button>
+        </div>`}
       </div>`;
     }
     const choice = S.prefs.agent || (k.agents[0] && k.agents[0].id) || "";
@@ -884,7 +896,17 @@
   agentLog.addEventListener("click", (e) => {
     const b = e.target.closest("[data-say]");
     if (b) agentSend(b.dataset.say);
+    const t = e.target.closest("[data-tachy]");
+    if (t) core.invoke("phone_pet", { action: t.dataset.tachy }).catch((err) => toast(errText(err)));
   });
+  /* Tachy, the bubble over other apps, is an accessibility service of the
+     Android app; the card says whether it is on. Elsewhere there is no card. */
+  async function tachyState() {
+    if (S.mode !== "local") return;
+    let on = null;
+    try { on = !!(await core.invoke("phone_pet", { action: "state" })).on; } catch { on = null; }
+    if (on !== A.tachy) { A.tachy = on; if (!agentCurrent()) agentPaint(); }
+  }
   agentLog.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act='acp-answer']");
     const s = agentCurrent();

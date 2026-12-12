@@ -309,8 +309,10 @@ each model call it sends a `usage_update` (`used`: tokens the call held,
 tokens read, those from the cache left out) and `outputTokens` over the
 turn. Its `run_js` tool calls have kind `execute`. Its
 `open` also takes `mcp` (MCP server lines, `URL [token]`) and `now` (the
-phone's local time, for the system prompt). See the desktop app's README,
-"Phone agent".
+phone's local time, for the system prompt), and `pet: true` opens a session of
+Tachy, the bubble over other apps, with the screen tools; its entry in
+`sessions` has `pet: true`. See the desktop app's README, "Phone agent" and
+"Tachy".
 
 ## Example
 

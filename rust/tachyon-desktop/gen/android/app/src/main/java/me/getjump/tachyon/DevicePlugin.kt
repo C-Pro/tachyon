@@ -10,6 +10,9 @@ import android.location.LocationManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
@@ -126,6 +129,63 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             if (ttsReady && engine != null) say(engine, s, inv) else inv.reject("The phone has no speech engine.")
           }
         }
+      }
+    }
+  }
+
+  // Tachy (TachyService, src/pet.rs): the bubble's messages, its view, and the screen.
+
+  @Command
+  fun petNext(invoke: Invoke) = Pet.next(invoke)
+
+  @Command
+  fun petShow(invoke: Invoke) {
+    Pet.show(invoke.getArgs())
+    invoke.resolve()
+  }
+
+  @Command
+  fun petState(invoke: Invoke) {
+    val o = JSObject()
+    o.put("on", TachyService.instance != null)
+    invoke.resolve(o)
+  }
+
+  @Command
+  fun petSettings(invoke: Invoke) {
+    activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    invoke.resolve()
+  }
+
+  @Command
+  fun petWake(invoke: Invoke) {
+    val s = TachyService.instance ?: return invoke.reject(TachyService.OFF)
+    Handler(Looper.getMainLooper()).post { s.wake() }
+    invoke.resolve()
+  }
+
+  @Command
+  fun screen(invoke: Invoke) {
+    val s = TachyService.instance ?: return invoke.reject(TachyService.OFF)
+    s.work {
+      try {
+        val o = JSObject()
+        o.put("screen", s.screen())
+        invoke.resolve(o)
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The screen could not be read.")
+      }
+    }
+  }
+
+  @Command
+  fun screenAct(invoke: Invoke) {
+    val s = TachyService.instance ?: return invoke.reject(TachyService.OFF)
+    s.work {
+      try {
+        invoke.resolve(s.act(invoke.getArgs()))
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "That did not work.")
       }
     }
   }

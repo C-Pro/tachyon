@@ -53,6 +53,21 @@
             android:value="Keeps an answer of a language model, on the phone or on a computer, going while the app is in the background, and shows its progress" />
         </service>
 
+        <!-- Tachy: a bubble over other apps that reads the screen and taps for the phone's agent;
+             the user turns it on in Settings, Accessibility -->
+        <service
+          android:name=".TachyService"
+          android:label="@string/tachy_name"
+          android:exported="true"
+          android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+          <intent-filter>
+            <action android:name="android.accessibilityservice.AccessibilityService" />
+          </intent-filter>
+          <meta-data
+            android:name="android.accessibilityservice"
+            android:resource="@xml/tachy_service" />
+        </service>
+
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
     </application>
@@ -61,6 +76,11 @@
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <!-- Tachy's open_app: the apps on the home screen -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 </manifest>

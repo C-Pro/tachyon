@@ -128,6 +128,7 @@ impl Model for PhoneModel {
 /// app, something else in tests.
 pub type Device = Arc<dyn Fn(&str, Value) -> Res<Value> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct Agents(Arc<Inner>);
 
 struct Inner {
@@ -292,6 +293,87 @@ fn builtins() -> Vec<ToolDef> {
     ]
 }
 
+/// Tachy's tools: the screen of whatever app is open, through the app's
+/// accessibility service (`TachyService.kt`). A tap or typing asks first; each
+/// action answers with the screen after it, so the model sees what it did.
+fn screen_tools() -> Vec<ToolDef> {
+    let n = |d: &str| json!({ "type": "integer", "description": d });
+    let s = |d: &str| json!({ "type": "string", "description": d });
+    vec![
+        builtin(
+            "screen_read",
+            "See what is on the phone's screen now: the app, and its buttons, fields and texts, each with a number for the other screen functions.",
+            "read",
+            false,
+            json!({}),
+            &[],
+        ),
+        builtin(
+            "screen_tap",
+            "Tap an element of the screen by its number from the last screen.",
+            "other",
+            true,
+            json!({ "element": n("The element's number, as in [12]") }),
+            &["element"],
+        ),
+        builtin(
+            "screen_type",
+            "Type text into a text field of the screen, replacing what is in it. With enter true, then press the keyboard's action key (send, search, go).",
+            "other",
+            true,
+            json!({ "element": n("The field's number; leave out for the field in focus"),
+                    "text": s("The text to type"),
+                    "enter": { "type": "boolean", "description": "Press the action key after typing" } }),
+            &["text"],
+        ),
+        builtin(
+            "screen_scroll",
+            "Scroll the screen, or a list on it, to see more.",
+            "other",
+            false,
+            json!({ "direction": { "type": "string", "enum": ["down", "up", "left", "right"] },
+                    "element": n("A list's number; leave out for the main list") }),
+            &["direction"],
+        ),
+        builtin(
+            "screen_key",
+            "Press a key of the phone: back, home, recents (the open apps), notifications.",
+            "other",
+            false,
+            json!({ "key": { "type": "string", "enum": ["back", "home", "recents", "notifications"] } }),
+            &["key"],
+        ),
+        builtin(
+            "open_app",
+            "Open an app of the phone by its name, as on the home screen.",
+            "other",
+            false,
+            json!({ "name": s("The app's name, such as Chrome or Settings") }),
+            &["name"],
+        ),
+    ]
+}
+
+/// The tools of a Tachy session: the screen, and those of the phone agent a
+/// helper over other apps needs, so the prompt stays short.
+fn pet_tools() -> Vec<ToolDef> {
+    let keep = [
+        "calculate",
+        "run_js",
+        "fetch_url",
+        "phone_location",
+        "phone_status",
+        "speak",
+    ];
+    let mut tools = screen_tools();
+    tools.extend(
+        builtins()
+            .into_iter()
+            .filter(|t| keep.contains(&t.name.as_str())),
+    );
+    tools
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -316,7 +398,7 @@ fn py_json(v: &Value) -> String {
 
 /// The system prompt: the tools as Qwen3.5's template lists them, then what
 /// the agent is for.
-fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str) -> String {
+fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str, pet: bool) -> String {
     let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
     for t in tools {
         s.push('\n');
@@ -329,6 +411,13 @@ fn system_prompt(tools: &[ToolDef], dir: &Path, now: &str) -> String {
     }
     s.push_str("\n</tools>");
     s.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+    if pet {
+        s.push_str(&format!(
+            "\n\nYou are Tachy, a small helper that floats over the apps on the user's phone, on a model that runs on the phone itself. You can see the screen and use it like the user: screen_read shows the open app's elements with numbers; tap, type, scroll, press keys and open apps with the other screen functions, one step at a time. Every action answers with the screen after it: read it before the next step. When the user asks to do something on the phone, do it, then say in a sentence what you did. Before anything that sends a message, pays, deletes or changes a setting, ask the user unless they asked for exactly that. Never type a password or a code: ask the user to type it. Keep answers short, one or two sentences, in the user's language.{}",
+            if now.is_empty() { String::new() } else { format!(" The time on the phone: {now}.") }
+        ));
+        return s;
+    }
     s.push_str(&format!(
         "\n\nYou are an assistant that runs on the user's phone, on a model on the phone itself. Use the functions when the task needs them: they work on files in your workspace, fetch web pages, run JavaScript, use the MCP servers the user connected, and ask the phone where it is, about its battery, or to speak. A long text is not shown to you whole: you get its start and a JavaScript variable that holds it, and work on it with run_js. Paths are relative to your workspace ({}). Keep answers short and in the user's language.{}",
         dir.display(),
@@ -806,6 +895,15 @@ fn title_of(def: &ToolDef, args: &Value) -> String {
             "Calculate {}",
             short(args["expression"].as_str().unwrap_or(""), 60)
         ),
+        "screen_read" => "Look at the screen".into(),
+        "screen_tap" => format!("Tap [{}]", args["element"].to_string().trim_matches('"')),
+        "screen_type" => format!(
+            "Type \"{}\"",
+            short(args["text"].as_str().unwrap_or(""), 50)
+        ),
+        "screen_scroll" => format!("Scroll {}", args["direction"].as_str().unwrap_or("down")),
+        "screen_key" => format!("Press {}", args["key"].as_str().unwrap_or("?")),
+        "open_app" => format!("Open {}", args["name"].as_str().unwrap_or("?")),
         "run_js" => {
             let code = args["code"].as_str().unwrap_or("");
             let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -928,6 +1026,29 @@ impl Inner {
                     let a = json!({ "text": arg("text") });
                     let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
                     Ok(Outcome::ok(if v.is_null() || v == json!({}) { "Done.".into() } else { v.to_string() }))
+                }
+                (None, "screen_read" | "screen_tap" | "screen_type" | "screen_scroll" | "screen_key" | "open_app") => {
+                    let device = self.device.clone();
+                    let element = args["element"].as_u64().or_else(|| {
+                        args["element"].as_str().and_then(|v| v.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
+                    });
+                    let enter = args["enter"].as_bool().unwrap_or_else(|| args["enter"].as_str().is_some_and(|v| v.trim() == "true"));
+                    let (cmd, a) = match def.name.as_str() {
+                        "screen_read" => ("screen", json!({})),
+                        n => (
+                            "screenAct",
+                            json!({ "action": n.trim_start_matches("screen_"), "element": element, "text": arg("text"),
+                                    "enter": enter, "direction": arg("direction"), "key": arg("key"), "name": arg("name") }),
+                        ),
+                    };
+                    let v = tokio::task::spawn_blocking(move || device(cmd, a)).await.map_err(|e| e.to_string())??;
+                    let done = v["done"].as_str().unwrap_or_default();
+                    let screen = v["screen"].as_str().unwrap_or_default();
+                    Ok(Outcome::ok(match (done.is_empty(), screen.is_empty()) {
+                        (_, true) => done.to_string(),
+                        (true, false) => screen.to_string(),
+                        (false, false) => format!("{done}\n\nThe screen now:\n{screen}"),
+                    }))
                 }
                 (None, n) => Err(format!("There is no function {n}.")),
             }
@@ -1219,7 +1340,13 @@ impl Inner {
                 if out.finish.is_some() {
                     finish = out.finish;
                 }
-                let mut text = clip(&Self::name_long(&s, out.text, None), FOR_MODEL);
+                // A screen is read and acted on at once: never a variable.
+                let screen = def.name.starts_with("screen_") || def.name == "open_app";
+                let mut text = if screen {
+                    clip(&out.text, FOR_MODEL)
+                } else {
+                    clip(&Self::name_long(&s, out.text, None), FOR_MODEL)
+                };
                 if !out.ok {
                     let key = (call.name.clone(), call.args.to_string());
                     // A small model repeats a failing call word for word until
@@ -1328,7 +1455,8 @@ impl Agents {
         }
         let dir = self.0.dir.clone();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make the workspace: {e}"))?;
-        let mut tools = builtins();
+        let pet = body["pet"].as_bool().unwrap_or(false);
+        let mut tools = if pet { pet_tools() } else { builtins() };
         let mut servers = Vec::new();
         let mut notes = Vec::new();
         for (url, token) in servers_from(&body["mcp"]) {
@@ -1367,15 +1495,19 @@ impl Agents {
         }
         let now = body["now"].as_str().unwrap_or_default();
         let key = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let name = format!("Phone agent ({})", self.0.model.name());
+        let name = if pet {
+            format!("Tachy ({})", self.0.model.name())
+        } else {
+            format!("Phone agent ({})", self.0.model.name())
+        };
         let s = Arc::new(Session {
             key,
-            system: system_prompt(&tools, &dir, now),
+            system: system_prompt(&tools, &dir, now, pet),
             dir: dir.clone(),
             log: Journal::default(),
             meta: Mutex::new(json!({
                 "key": key, "agent": AGENT_ID, "name": name, "cwd": dir.display().to_string(),
-                "title": "", "started": now_secs(),
+                "title": if pet { "Tachy" } else { "" }, "started": now_secs(), "pet": pet,
             })),
             busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1644,7 +1776,7 @@ mod tests {
 
     #[test]
     fn tools_are_listed_as_the_template_lists_them() {
-        let p = system_prompt(&builtins()[..1], Path::new("/w"), "");
+        let p = system_prompt(&builtins()[..1], Path::new("/w"), "", false);
         assert!(p.starts_with("# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"list_files\", \"description\": \"List the files and folders in a folder of your workspace.\", \"parameters\": {\"properties\": {\"path\": {\"description\": "));
         assert!(p.contains("</tools>\n\nIf you choose to call a function ONLY reply"));
         assert_eq!(

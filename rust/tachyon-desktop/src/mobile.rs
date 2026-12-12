@@ -383,11 +383,17 @@ pub fn run() {
             tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
             let models = app.path().app_data_dir()?.join("models");
             let local = crate::local::Local::new(models, app.path().download_dir().ok(), &config);
-            app.manage(crate::phone_agent::Agents::new(
+            let agents = crate::phone_agent::Agents::new(
                 std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),
                 std::sync::Arc::new(crate::device::call),
                 app.path().app_data_dir()?.join("workspace"),
+            );
+            #[cfg(target_os = "android")]
+            tauri::async_runtime::spawn(crate::pet::run(
+                agents.clone(),
+                std::sync::Arc::new(crate::device::call),
             ));
+            app.manage(agents);
             app.manage(local);
             Ok(())
         })
@@ -411,7 +417,8 @@ pub fn run() {
             crate::local::phone_hub_search,
             crate::local::phone_hub_files,
             crate::local::phone_local_chat,
-            crate::phone_agent::phone_local_agent
+            crate::phone_agent::phone_local_agent,
+            crate::pet::phone_pet
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

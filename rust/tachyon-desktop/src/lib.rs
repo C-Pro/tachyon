@@ -48,6 +48,8 @@ mod mcp_client;
 mod mesh;
 mod mobile;
 #[cfg_attr(desktop, allow(dead_code))]
+mod pet;
+#[cfg_attr(desktop, allow(dead_code))]
 mod phone_agent;
 #[cfg(desktop)]
 mod quick;

@@ -178,6 +178,21 @@ adb shell chmod 644 /sdcard/Android/data/me.getjump.tachyon/files/Download/Qwen3
 
 The file `adb` writes belongs to the shell user, so without `chmod` the app cannot read it. Checking and moving the file takes about 12 s on a recent phone.
 
+### Tachy
+
+Tachy is the phone agent in a bubble over the other apps: a small round creature that blinks, looks about while it works and stares when it has a question. Tap it for a panel at the top of the screen with the last message, the answer, what it does now and a box to type in; drag it to either edge; **New** starts over, **Hide** puts it away until the Agent tab's **Show**. It can see the screen and use it, so "turn on Wi-Fi", "find the last photo in Telegram" or "what does this page say" work in any app.
+
+It is an accessibility service of the app (`TachyService.kt`), which one switch gives a window over every app, the text of the screen and taps: Settings, Accessibility, Tachy (the Agent tab's Tachy card opens that page). Android 13 and newer may grey the switch out for an app that was not installed from a store; then App info, the menu, **Allow restricted settings**, and the switch works.
+
+The model reads text, so the screen reaches it as text: the open app's name, then its buttons, fields, switches, lists and texts, each with a number (`[12] Button "Send"`, `[3] Field "" (hint: Search, in focus)`, `[7] Switch "Wi-Fi" (on)`). A row of a list that has no text of its own is named after the texts in it. Up to 150 elements and about 5,500 characters; passwords read as `(password)`. Its tools, on top of `calculate`, `run_js`, `fetch_url`, the phone's location, battery and speech:
+
+- `screen_read`: the screen as above;
+- `screen_tap` (an element), `screen_type` (text into a field, replacing what is there; `enter` presses the keyboard's action key), `screen_scroll` (up, down, left, right; a list or the biggest one), `screen_key` (back, home, recents, notifications), `open_app` (by its name on the home screen).
+
+Each action answers with what it did and the screen after it, read about a second later, so a small model sees the effect without being told to look again. A tap uses the element's click action, or a gesture at its middle when it has none; Tachy's own windows let gestures through meanwhile. It asks before a tap or typing, in the panel, with Allow, Always allow (for the rest of the session) and Deny; it never types into a password field, and the prompt tells it to ask before it sends, pays, deletes or changes a setting unless asked for exactly that. Stop in the panel ends the turn.
+
+The panel talks to an agent session like the Agent tab does (`src/pet.rs`): the app waits for the panel's messages (`petNext` of `DevicePlugin`, answered when the user sends or after 25 s with nothing) and paints the panel from the session's events (`petShow`). So Tachy's session, with its tool cards, is also in the Agent tab's list, as *Tachy*. Tachy needs the app's process: after the app is swiped away from recent apps, open it once for Tachy to answer again.
+
 ### Build the Android app
 
 Needs the Android SDK (a platform and build tools for the `compileSdk` in `gen/android/app/build.gradle.kts`), an NDK (r27 or newer), JDK 17 or newer, and the Rust targets and Tauri CLI:
@@ -252,6 +267,7 @@ cargo test
 | `src/journal.rs` | an agent session's numbered event log that readers follow and wait on (the ACP host's and the phone agent's) |
 | `src/phone_agent.rs` | the phone agent: its loop on the phone's model, tools, MCP servers, permission questions; the `/agent` calls answered on the phone |
 | `src/mcp_client.rs` | MCP client over Streamable HTTP for the phone agent (both protocol eras, JSON and SSE answers) |
+| `src/pet.rs` | Tachy: the bubble's messages to an agent session with the screen tools, and the session's answer, questions and progress back to the bubble |
 | `src/repl.rs` | the phone agent's JavaScript sandbox (QuickJS): values kept between runs, workspace files, `llm()` and `finish()`, time, memory and stack limits |
 | `src/device.rs` | the phone's location, battery and speech for the phone agent, through `DevicePlugin.kt` |
 | `src/chat.rs` | chat streaming, chat storage |
@@ -276,7 +292,7 @@ cargo test
 | `src/work.rs` | the notification while the Android app answers: progress and load once a second, Stop |
 | `src/lib.rs` | app entry: the tray app on desktop, `mobile.rs` on Android (`src/main.rs` only calls it) |
 | `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; `agent-core.js` and `agent.css` (an agent session: events to transcript, tool cards, diffs, plan; shared with the phone page); `chat-core.js` (streaming, Markdown) shared with the quick prompt (`quick.html`, `quick.js`, `quick.css`) and the phone page (`mobile.html`, `mobile.css`, `mobile.js`) |
-| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`, the notification's foreground service in `WorkService.kt` and `WorkPlugin.kt`, the phone agent's location, battery and speech in `DevicePlugin.kt`) |
+| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`, the notification's foreground service in `WorkService.kt` and `WorkPlugin.kt`, the phone agent's location, battery and speech in `DevicePlugin.kt`, Tachy's accessibility service, bubble and screen in `TachyService.kt`, `TachyView.kt` and `Pet.kt`) |
 | `brand/` | logo sources; `brand/render.sh` renders `icons/` (needs `rsvg-convert`, and `iconutil` on macOS) |
 
 Config is stored in the OS config directory (`me.getjump.tachyon/config.json`, mode 0600 on Unix; builds before 0.1 used `dev.tachyon.desktop`, and the app moves that folder on first start); agent profiles that need a directory go in the app data directory.
