@@ -80,9 +80,10 @@ swapping; treat them as +-5%. Speculative decoding (MTP head, DFlash draft)
 is not in the table: its gain depends on the prompt. On the `torch` backend,
 two MTP drafts per pass (`TACHYON_TORCH_SPEC=2`) sped up the ATen graph on
 the same chat prompts in an earlier build, 1.41x on the RTX 5090 and 1.59x on
-the MI300X, with rounding-level differences from plain greedy decode; with
-the fused kernels they are slower than plain decoding for now (150-185
-tok/s), because the verify pass still runs on ATen. The `torch` backend is
+the MI300X, with rounding-level differences from plain greedy decode. With
+the fused kernels the verify pass runs on them too and keeps the plain greedy
+tokens: one MTP draft per pass (`TACHYON_TORCH_SPEC=1`) decodes 448-462 tok/s
+on the RTX 5090 against 330 plain on those prompts (`docs/BACKENDS.md`). The `torch` backend is
 experimental: it serves one sequence at a time and may change or go away.
 
 Speed claims that compare two arms follow the rules in `CONTRIBUTING.md`:

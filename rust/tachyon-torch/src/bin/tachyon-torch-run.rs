@@ -138,6 +138,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let summary = model.summary();
     eprintln!("loaded in {load_s:.1} s: {summary}");
     let mut graph = TorchGraph::new(model)?;
+    if graph.has_dflash() {
+        // A loaded draft turns speculative decode on; the plain arms stay plain
+        // and the `dflash` arm switches it on for its own runs.
+        graph.set_spec_drafts(0)?;
+    }
 
     if let Ok(path) = std::env::var("TACHYON_LOGITS_OUT") {
         use std::io::Write;
@@ -300,8 +305,20 @@ fn spec_run(
     kind: &str,
     generated: &[u32],
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let dflash = kind == "dflash";
+    let k = if dflash {
+        // The draft proposes its whole block; a pass takes the first `k` of it.
+        graph.set_spec_drafts(1)?;
+        k.min(
+            graph
+                .dflash_width()
+                .ok_or("kind dflash needs TACHYON_TORCH_DFLASH")?,
+        )
+    } else {
+        k
+    };
     let t_pre = Instant::now();
-    let (first, mut head_drafts) = if kind == "mtp" || graph.has_mtp() {
+    let (first, mut head_drafts) = if kind == "mtp" || dflash || graph.has_mtp() {
         graph.prefill_spec(prompt, k as u32)?
     } else {
         (graph.prefill_token(prompt)?, Vec::new())
@@ -318,6 +335,7 @@ fn spec_run(
         let drafts = match kind {
             "wrong" => vec![1u32; k],
             "mtp" => head_drafts.clone(),
+            "dflash" => head_drafts[..k.min(head_drafts.len())].to_vec(),
             "oracle" => {
                 let at = out.len();
                 let mut d: Vec<u32> = generated.iter().copied().skip(at).take(k).collect();
@@ -341,6 +359,30 @@ fn spec_run(
         .zip(generated)
         .take_while(|(a, b)| a == b)
         .count();
+    if dflash {
+        graph.set_spec_drafts(0)?;
+    }
+    // Where the speculative stream leaves the plain one: how far the two
+    // tokens are apart in the logits of the shared prefix (an eager prefill),
+    // so a rounding-level tie can be told from a wrong round.
+    let diverge = if same < out.len().min(generated.len())
+        && std::env::var("TACHYON_SPEC_AUDIT").is_ok_and(|v| v == "1")
+    {
+        let mut ctx = prompt.to_vec();
+        ctx.extend(&out[..same]);
+        let logits = graph.prefill(&ctx)?;
+        let top = logits.iter().copied().fold(f32::MIN, f32::max);
+        let (plain_tok, spec_tok) = (generated[same] as usize, out[same] as usize);
+        serde_json::json!({
+            "at": same,
+            "plain_token": plain_tok,
+            "spec_token": spec_tok,
+            "plain_minus_spec_logit": logits[plain_tok] - logits[spec_tok],
+            "top_minus_spec_logit": top - logits[spec_tok],
+        })
+    } else {
+        serde_json::Value::Null
+    };
     let steady: Vec<f64> = rounds_ms.iter().skip(2).copied().collect();
     let mut sorted = rounds_ms.clone();
     sorted.sort_by(f64::total_cmp);
@@ -352,6 +394,7 @@ fn spec_run(
         "round_ms_steady": steady.iter().sum::<f64>() / steady.len().max(1) as f64,
         "accepted_per_round": accepted as f64 / rounds_ms.len().max(1) as f64,
         "same_prefix_as_plain": same,
+        "first_divergence": diverge,
         "tokens": out.len(),
     }))
 }

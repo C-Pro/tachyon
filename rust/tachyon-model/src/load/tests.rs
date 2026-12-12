@@ -410,3 +410,96 @@ fn loader_loads_single_shard_file() {
 
     let _ = std::fs::remove_file(path);
 }
+
+/// An indexed checkpoint of F32 tensors; `shard_of[i]` is the shard of
+/// tensor `i`.
+fn write_checkpoint(dir: &Path, tensors: &[(&str, Vec<f32>)], shard_of: &[usize]) {
+    std::fs::create_dir_all(dir).unwrap();
+    let shards = shard_of.iter().max().map_or(1, |m| m + 1);
+    let mut weight_map = BTreeMap::new();
+    for shard in 0..shards {
+        let file = format!("model-{:05}-of-{shards:05}.safetensors", shard + 1);
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for ((name, values), _) in tensors.iter().zip(shard_of).filter(|(_, s)| **s == shard) {
+            let start = payload.len();
+            for v in values {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": [values.len()],
+                    "data_offsets": [start, payload.len()],
+                }),
+            );
+            weight_map.insert(name.to_string(), file.clone());
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        write_safetensors(&dir.join(&file), &header, &payload);
+    }
+    let index = serde_json::json!({ "weight_map": weight_map }).to_string();
+    std::fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+}
+
+/// `big` is 8 KiB (sampled), `mid` 6000 bytes (sampled), `small` 16 bytes (whole).
+fn id_tensors() -> Vec<(&'static str, Vec<f32>)> {
+    vec![
+        ("big", (0..2048).map(|i| i as f32).collect()),
+        ("mid", (0..1500).map(|i| -(i as f32)).collect()),
+        ("small", vec![1.0, 2.0, 3.0, 4.0]),
+    ]
+}
+
+fn id_of(tag: &str, tensors: &[(&str, Vec<f32>)], shard_of: &[usize]) -> String {
+    let dir = temp_path(tag);
+    write_checkpoint(&dir, tensors, shard_of);
+    let id = checkpoint_id(&dir).expect("checkpoint id");
+    let _ = std::fs::remove_dir_all(&dir);
+    id
+}
+
+#[test]
+fn checkpoint_id_ignores_path_and_shard_layout() {
+    let tensors = id_tensors();
+    let one = id_of("id-one", &tensors, &[0, 0, 0]);
+    assert_eq!(one.len(), 16);
+    assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
+    // Another directory, and the same tensors spread over two shards.
+    assert_eq!(id_of("id-again", &tensors, &[0, 0, 0]), one);
+    assert_eq!(id_of("id-two", &tensors, &[0, 1, 1]), one);
+}
+
+#[test]
+fn checkpoint_id_follows_names_shapes_and_sampled_bytes() {
+    let base = id_of("id-base", &id_tensors(), &[0, 0, 0]);
+    let changed = |tag: &str, edit: &dyn Fn(&mut Vec<(&'static str, Vec<f32>)>)| {
+        let mut tensors = id_tensors();
+        edit(&mut tensors);
+        id_of(tag, &tensors, &[0, 0, 0])
+    };
+    // Start, middle and end windows of a sampled tensor; any byte of a small one.
+    assert_ne!(changed("id-start", &|t| t[0].1[0] = 0.5), base);
+    assert_ne!(
+        changed("id-middle", &|t| t[0].1[(8192 - 64) / 2 / 4] = 0.5),
+        base
+    );
+    assert_ne!(changed("id-end", &|t| t[0].1[2047] = 0.5), base);
+    assert_ne!(changed("id-small", &|t| t[2].1[3] = 0.5), base);
+    assert_ne!(changed("id-name", &|t| t[2].0 = "small2"), base);
+    assert_ne!(changed("id-shape", &|t| t[2].1.push(5.0)), base);
+    // Bytes outside the windows are not read: the id samples the weights.
+    assert_eq!(changed("id-unsampled", &|t| t[0].1[500] = 0.5), base);
+}
+
+#[test]
+#[ignore = "reads sampled weight bytes of ~/.cache/qwen4-35b (TACHYON_QWEN4_DIR)"]
+fn checkpoint_id_of_the_local_checkpoint() {
+    let Some(dir) = need_checkpoint() else { return };
+    let started = std::time::Instant::now();
+    let id = checkpoint_id(&dir).expect("checkpoint id");
+    eprintln!("checkpoint {id} in {:.2}s", started.elapsed().as_secs_f64());
+    assert_eq!(id.len(), 16);
+    assert_eq!(checkpoint_id(&dir).unwrap(), id);
+}
