@@ -207,6 +207,7 @@ pub fn run() {
             app::agent_connect,
             app::storage_get,
             app::prefix_clear,
+            app::pins_clear,
             app::hub_search,
             app::hub_probe,
             app::board_get,
