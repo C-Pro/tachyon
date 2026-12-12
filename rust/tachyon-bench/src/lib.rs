@@ -413,6 +413,259 @@ pub fn footprint() -> (u64, u64) {
     }
 }
 
+/// Host preflight shared by every model-loading probe.
+///
+/// The rules live in `tools/bench-guard.sh`: a probe refuses to start while
+/// another model process holds the host or free memory is below the plan
+/// (`--force` / `TACHYON_BENCH_FORCE=1` overrides, recorded in the JSON), and
+/// samples swap-outs and GPU utilization while it runs. `GUARD_JSON` marks a
+/// run that swapped more than 256 MiB as invalid, matching CONTRIBUTING.md.
+///
+/// `TACHYON_BENCH_GUARD` points at the script when the checkout is not the
+/// crate's parent; `TACHYON_BENCH_PLAN_MB` sets the plan.
+pub mod guard {
+    use serde::{Deserialize, Serialize};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    /// Qwen4-35B-A3B checkpoint footprint; the probes load it before measuring.
+    pub const PLAN_MB: u64 = 32 * 1024;
+    /// A run that swapped more is invalid (CONTRIBUTING.md, "Performance claims").
+    const SWAP_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+    const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+
+    /// The preflight record a probe prints as `GUARD_JSON` before it loads.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Preflight {
+        pub ok: bool,
+        pub forced: bool,
+        pub plan_mb: u64,
+        pub free_mb: Option<u64>,
+        pub busy: Option<String>,
+        pub refusals: Vec<String>,
+        pub swapouts: u64,
+        pub page_size: u64,
+        pub gpu_util: Option<f64>,
+    }
+
+    /// One host sample while the probe runs.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Sample {
+        pub swapouts: u64,
+        pub page_size: u64,
+        pub gpu_util: Option<f64>,
+        pub free_mb: Option<u64>,
+    }
+
+    fn script() -> PathBuf {
+        if let Some(path) = std::env::var_os("TACHYON_BENCH_GUARD") {
+            return PathBuf::from(path);
+        }
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/bench-guard.sh")
+    }
+
+    fn force() -> bool {
+        std::env::args().any(|arg| arg == "--force")
+            || std::env::var("TACHYON_BENCH_FORCE").is_ok_and(|value| value == "1")
+    }
+
+    fn call(args: &[&str]) -> Option<(String, String)> {
+        let out = Command::new(script()).args(args).output().ok()?;
+        Some((
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
+    /// Run the preflight; panics (before any model load) when it refuses.
+    pub fn preflight() -> Preflight {
+        let plan = std::env::var("TACHYON_BENCH_PLAN_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(PLAN_MB);
+        let plan = plan.to_string();
+        let mut args = vec!["check", "--json", "--plan-mb", plan.as_str()];
+        if force() {
+            args.push("--force");
+        }
+        let (stdout, stderr) = call(&args).unwrap_or_else(|| {
+            panic!(
+                "bench guard: cannot run {} (set TACHYON_BENCH_GUARD)",
+                script().display()
+            )
+        });
+        let record: Preflight = serde_json::from_str(stdout.trim()).unwrap_or_else(|err| {
+            panic!(
+                "bench guard: bad record from {}: {err}\n{stderr}",
+                script().display()
+            )
+        });
+        if !record.ok {
+            panic!(
+                "bench guard: refusing: {}; rerun with --force to override",
+                record.refusals.join("; ")
+            );
+        }
+        eprintln!(
+            "GUARD_JSON {}",
+            serde_json::to_string(&record).expect("guard record")
+        );
+        record
+    }
+
+    /// One host sample, through the same script the shell wrapper uses.
+    pub fn sample() -> Option<Sample> {
+        let (stdout, _) = call(&["sample", "--json"])?;
+        serde_json::from_str(stdout.trim()).ok()
+    }
+
+    /// Swap-out bytes between two samples.
+    pub fn swap_bytes(start: &Sample, end: &Sample) -> u64 {
+        end.swapouts.saturating_sub(start.swapouts) * end.page_size
+    }
+
+    /// A preflighted probe: samples the host until it drops and prints the
+    /// `GUARD_JSON` record, so a swap-tainted run is visibly invalid.
+    pub struct Guard {
+        record: Preflight,
+        start: Option<Sample>,
+        stop: mpsc::Sender<()>,
+        samples: Arc<Mutex<Vec<Sample>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Guard {
+        /// Preflight the host and start sampling; panics when the guard refuses.
+        pub fn start() -> Self {
+            let record = preflight();
+            let start = sample();
+            let (stop, rx) = mpsc::channel();
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            let thread = {
+                let samples = Arc::clone(&samples);
+                std::thread::spawn(move || {
+                    loop {
+                        match rx.recv_timeout(SAMPLE_PERIOD) {
+                            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) => {
+                                if let Some(one) = sample() {
+                                    samples.lock().unwrap().push(one);
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+            Self {
+                record,
+                start,
+                stop,
+                samples,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    /// Preflight the host and start sampling; the returned [`Guard`] prints
+    /// and marks the run on drop.
+    pub fn start() -> Guard {
+        Guard::start()
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let sampled = self
+                .samples
+                .lock()
+                .map(|samples| samples.iter().map(|one| one.swapouts).max())
+                .ok()
+                .flatten();
+            let end = sample();
+            let page = end.as_ref().map_or(0, |one| one.page_size);
+            let start = self.start.as_ref().map_or(0, |one| one.swapouts);
+            let peak = sampled
+                .unwrap_or(0)
+                .max(end.as_ref().map_or(0, |one| one.swapouts));
+            let delta = peak.saturating_sub(start);
+            let bytes = delta * page;
+            let invalid = bytes > SWAP_LIMIT_BYTES;
+            let reason = if invalid {
+                Some(format!(
+                    "swapped {} MiB during the run",
+                    bytes / (1024 * 1024)
+                ))
+            } else {
+                None
+            };
+            let record = RunRecord {
+                forced: self.record.forced,
+                plan_mb: self.record.plan_mb,
+                free_mb: self.record.free_mb,
+                busy: self.record.busy.as_deref(),
+                refusals: &self.record.refusals,
+                swapouts_delta: delta,
+                swapout_bytes: bytes,
+                invalid,
+                invalid_reason: reason.as_deref(),
+            };
+            eprintln!(
+                "GUARD_JSON {}",
+                serde_json::to_string(&record).expect("guard record")
+            );
+            if let Some(reason) = &reason {
+                eprintln!("guard: run invalid: {reason}");
+                // Mark the run for direct invocations too; the shell wrapper
+                // exits 4 on the same rule.
+                if !std::thread::panicking() {
+                    std::process::exit(4);
+                }
+            }
+        }
+    }
+
+    #[derive(Serialize)]
+    struct RunRecord<'a> {
+        forced: bool,
+        plan_mb: u64,
+        free_mb: Option<u64>,
+        busy: Option<&'a str>,
+        refusals: &'a [String],
+        swapouts_delta: u64,
+        swapout_bytes: u64,
+        invalid: bool,
+        invalid_reason: Option<&'a str>,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample(swapouts: u64) -> Sample {
+            Sample {
+                swapouts,
+                page_size: 16384,
+                gpu_util: None,
+                free_mb: None,
+            }
+        }
+
+        #[test]
+        fn swap_limit_is_256_mib() {
+            assert_eq!(swap_bytes(&sample(10), &sample(10)), 0);
+            assert!(swap_bytes(&sample(10), &sample(10 + 16384)) <= SWAP_LIMIT_BYTES);
+            assert!(swap_bytes(&sample(10), &sample(10 + 16385)) > SWAP_LIMIT_BYTES);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

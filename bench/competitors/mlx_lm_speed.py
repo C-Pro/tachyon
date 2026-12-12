@@ -11,11 +11,17 @@ mlx-lm's own ``stream_generate``, so the numbers are what an mlx-lm user gets.
 
 import argparse
 import json
+import os
 import statistics
+import sys
 import time
 from pathlib import Path
 
-GOLDEN = Path(__file__).resolve().parents[2] / "rust/tachyon-bench/golden"
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+import bench_guard  # the one host preflight, shared with the Rust probes
+
+GOLDEN = REPO / "rust/tachyon-bench/golden"
 
 
 def load_model(path):
@@ -58,7 +64,24 @@ def main():
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--lengths", default="34,128,512,1024,2040")
+    ap.add_argument("--plan-mb", type=int,
+                    default=int(os.environ.get("GUARD_PLAN_MB", "32768")),
+                    help="free memory the run needs in MiB")
+    ap.add_argument("--force", action="store_true",
+                    help="start despite a busy host or low free memory; "
+                         "the override is recorded in the JSON")
     args = ap.parse_args()
+
+    try:
+        preflight = bench_guard.check(args.plan_mb, args.force)
+    except bench_guard.GuardRefused as exc:
+        print(f"guard: refusing: {exc}", file=sys.stderr)
+        sys.exit(3)
+    if preflight["forced"]:
+        print(f"guard: FORCED: {'; '.join(preflight['refusals'])}",
+              file=sys.stderr)
+    sampler = bench_guard.Sampler(2.0)
+    sampler.start()
 
     import mlx.core as mx
     import mlx_lm
@@ -94,6 +117,10 @@ def main():
             run(model, tokenizer, p, 1)
         ms = statistics.median(run(model, tokenizer, p, 1)[0] for _ in range(args.reps))
         print(f"METRIC ttft_{n}_ms={ms:.2f}")
+
+    guard = bench_guard.record(True, preflight, sampler.stop())
+    print("GUARD_JSON " + json.dumps(guard))
+    sys.exit(0 if not guard["invalid"] else 4)
 
 
 if __name__ == "__main__":

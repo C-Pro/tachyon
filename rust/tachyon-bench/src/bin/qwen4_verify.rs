@@ -49,6 +49,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
+    let _guard = tachyon_bench::guard::start();
     let dir = tachyon_model::default_checkpoint_dir();
     let prompt = golden("prompt_ids.json");
     let reference = golden("tokens128.json");

@@ -49,6 +49,7 @@ fn bf16(x: f32) -> f32 {
 }
 
 fn main() {
+    let _guard = tachyon_bench::guard::start();
     let path = std::env::args()
         .nth(1)
         .expect("usage: qwen4_qsa_parity <qsa_parity.json>");

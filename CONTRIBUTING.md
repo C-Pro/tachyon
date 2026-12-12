@@ -87,6 +87,12 @@ A speed number in a commit or a doc needs:
 `rust/tachyon-bench` has the harness (`BenchConfig`, `RunResult`,
 `token_hash`); `qwen4_speed` is the canonical decode/prefill probe.
 
+Every bench entry point runs `tools/bench-guard.sh` first. It refuses to start
+when another model process holds the lock or free memory is below the run's
+plan, unless `--force` (or `TACHYON_BENCH_FORCE=1`) is given; the override is
+recorded in the result's `guard` block. During the run it samples swap-outs and
+GPU utilization, and more than 256 MiB of swap-outs marks the run invalid.
+
 ## Style
 
 Run `cargo fmt`; new code adds no compiler or clippy warnings. Commit

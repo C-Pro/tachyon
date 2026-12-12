@@ -54,6 +54,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
+    let _guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     if !dir.join("model.safetensors.index.json").is_file() {
         eprintln!("qwen4 prefix_e2e: checkpoint absent at {}", dir.display());

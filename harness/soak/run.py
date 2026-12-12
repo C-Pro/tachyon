@@ -13,6 +13,11 @@ Safety: the 32 GB checkpoint is never loaded here. ``TACHYON_RUN_QWEN4=1`` and
 a runner command naming ``qwen4`` are refused. ``gate`` is true only for a real
 run on a quiet host with limits applied; dry-run reports are schema evidence,
 not quotable results.
+
+A real run takes the shared bench preflight (``--plan-mb``, ``--force``): it
+refuses while another model process holds the host or free memory is below the
+plan, records the override, and samples host swap-outs and GPU utilization; a
+swap marks the run invalid.
 """
 
 from __future__ import annotations
@@ -34,6 +39,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import bench_guard  # the one host preflight, shared with tools/bench-guard.sh
 
 SCHEMA_VERSION = "tachyon-soak/1"
 SCHEMA_PATH = Path(__file__).resolve().with_name("schema.json")
@@ -762,7 +770,8 @@ def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
           thermal: list[dict[str, Any]], before: dict[str, int],
           after: dict[str, int], info: dict[str, Any],
           limits: dict[str, int | None], simulated: bool,
-          mode: str, power_source: str | None) -> dict[str, Any]:
+          mode: str, power_source: str | None,
+          guard: dict[str, Any]) -> dict[str, Any]:
     tps = [float(b["decode_tps"]) for b in buckets]
     p99s = [float(b["itl_ms_p99"]) for b in buckets]
     p50s = [float(b["itl_ms_p50"]) for b in buckets]
@@ -844,6 +853,11 @@ def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
         {"name": "zero_swap", "ok": swap_ok,
          "detail": f"swapouts_delta={swapouts_delta} "
                    f"swap_used_delta={swap_used_delta} per_bucket_ok={per_bucket_swap_ok}"},
+        {"name": "host_no_swap", "ok": not guard["invalid"],
+         "detail": f"host swapouts_delta={guard['swapouts_delta']} "
+                   f"over {len(guard['samples'])} samples"
+                   + (f" ({guard['invalid_reason']})"
+                      if guard["invalid_reason"] else "")},
         {"name": "wired_growth_le_2pct", "ok": wired_growth <= 2.0 + 1e-9,
          "detail": f"{wired_growth:+.3f}% over {wall_s:.0f}s "
                    f"({first_wired} -> {last_wired} bytes)"},
@@ -868,11 +882,13 @@ def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
 
     env = env_block(args, info, limits, simulated, before)
     # A gate needs a real checkpoint hash, a real backend, applied limits and a
-    # quiet host. The fixture backend and a null sha stay schema evidence only.
+    # quiet host. The fixture backend and a null sha stay schema evidence only,
+    # and a forced preflight is not a gate.
     real_model = bool(env.get("model_sha256")) and env.get("backend") not in (
         None, "fake", "fixture",
     )
-    gate = (not simulated) and real_model and env["quiet_host"] and env["limits_applied"]
+    gate = ((not simulated) and real_model and env["quiet_host"]
+            and env["limits_applied"] and not guard["forced"])
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -881,6 +897,7 @@ def score(args: argparse.Namespace, buckets: list[dict[str, Any]],
         "gate": bool(gate),
         "ok": all(item["ok"] for item in assertions),
         "env": env,
+        "guard": guard,
         "config": {
             "duration_s": args.duration_s,
             "warmup_s": args.warmup_s,
@@ -987,8 +1004,9 @@ def validate_report(report: Any) -> list[str]:
     for key, kind in (
         ("schema", str), ("generated_at", str), ("mode", str),
         ("simulated", bool), ("gate", bool), ("ok", bool), ("env", dict),
-        ("config", dict), ("swap", dict), ("energy", dict), ("thermal", dict),
-        ("samples", list), ("metrics", dict), ("assertions", list),
+        ("guard", dict), ("config", dict), ("swap", dict), ("energy", dict),
+        ("thermal", dict), ("samples", list), ("metrics", dict),
+        ("assertions", list),
     ):
         require("report", report, key, kind)
     if errors:
@@ -1005,6 +1023,22 @@ def validate_report(report: Any) -> list[str]:
         ("swapouts_before", int), ("swap_used_bytes_before", int),
     ):
         require("report.env", report["env"], key, kind)
+
+    for key, kind in (
+        ("checked", bool), ("forced", bool), ("plan_mb", int),
+        ("free_mb", int), ("busy", str), ("refusals", list),
+        ("samples", list), ("swapouts_delta", int), ("swapout_bytes", int),
+        ("gpu_util_p50", (int, float)), ("gpu_util_max", (int, float)),
+        ("invalid", bool), ("invalid_reason", str),
+    ):
+        require("report.guard", report["guard"], key, kind,
+                nullable=key in ("free_mb", "busy", "gpu_util_p50",
+                                 "gpu_util_max", "invalid_reason"))
+    for i, sample in enumerate(report["guard"].get("samples") or []):
+        where = f"report.guard.samples[{i}]"
+        for key, kind in (("t_s", (int, float)), ("swapouts", int),
+                          ("gpu_util", (int, float))):
+            require(where, sample, key, kind, nullable=key == "gpu_util")
 
     config = report["config"]
     for key, kind in (
@@ -1174,6 +1208,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--allow-large-model", action="store_true",
                         help="opt in to a runner that names qwen4; also needs "
                              "TACHYON_RUN_QWEN4=1")
+    parser.add_argument("--plan-mb", type=int,
+                        default=int(os.environ.get("GUARD_PLAN_MB", "32768")),
+                        help="free memory the runner's model needs in MiB; "
+                             "0 disables the memory preflight")
+    parser.add_argument("--force", action="store_true",
+                        help="start despite a busy host or low free memory; "
+                             "the override is recorded in the JSON")
     parser.add_argument("--out", help="write JSON here (default stdout)")
     parser.add_argument("--markdown",
                         help="write Markdown here (default: <out>.md when --out is set)")
@@ -1245,6 +1286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("--thermal-serious-level", args.thermal_serious_level, 1, False),
         ("--max-mb-per-buffer", args.max_mb_per_buffer, 1, False),
         ("--runner-timeout-s", args.runner_timeout_s, 0.0, True),
+        ("--plan-mb", args.plan_mb, 0, False),
     ):
         if value < minimum or (strict and value <= minimum):
             print(f"{name} must be {'>' if strict else '>='} {minimum}", file=sys.stderr)
@@ -1255,6 +1297,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.workload == "dependent_chain" and args.concurrency != 1:
         print("--workload dependent_chain requires --concurrency 1", file=sys.stderr)
         return 2
+
+    if args.dry_run:
+        preflight = None
+    else:
+        try:
+            preflight = bench_guard.check(args.plan_mb, args.force)
+        except bench_guard.GuardRefused as exc:
+            print(f"soak: guard: refusing: {exc}", file=sys.stderr)
+            return 3
+        if preflight["forced"]:
+            print(f"soak: guard: FORCED: {'; '.join(preflight['refusals'])}",
+                  file=sys.stderr)
 
     limits = memory_limits(args)
     if args.dry_run:
@@ -1281,15 +1335,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             "wired_bytes": max(int(b["peak_wired_bytes"]) for b in buckets),
         }
         mode, simulated = "dry-run", True
+        guard = bench_guard.record(False)
         power_source = fixture.get("power_source", "wall_meter")
     else:
         before = read_snapshot()
         os.environ["MLX_MAX_MB_PER_BUFFER"] = str(args.max_mb_per_buffer)
+        sampler = bench_guard.Sampler(args.interval_s)
+        sampler.start()
         try:
             buckets, thermal, harness_thermal, info = collect_runner(args, limits)
         except RunnerError as exc:
+            sampler.stop()
             print(f"soak: {exc}", file=sys.stderr)
             return 2
+        guard = bench_guard.record(True, preflight, sampler.stop())
         after = read_snapshot()
         if not thermal:
             thermal = harness_thermal
@@ -1305,7 +1364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         power_source = info.get("power_source", "runner")
 
     report = score(args, buckets, thermal, before, after, info, limits,
-                   simulated, mode, power_source)
+                   simulated, mode, power_source, guard)
     errors = validate_report(report)
     if errors:
         print("internal schema violation:", file=sys.stderr)

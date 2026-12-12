@@ -1365,6 +1365,7 @@ fn file_prompts(path: &Path, tokenizer: &Tokenizer) -> Vec<Prompt> {
 }
 
 fn main() {
+    let _guard = tachyon_bench::guard::start();
     let mut run_cost = false;
     let mut run_spec = false;
     let mut run_diverge = false;

@@ -35,6 +35,7 @@ Quality:
 | tasks | GSM8K and C-Eval score drop from the baseline is at most `--task-max-drop-points` (default 2.0 points) |
 | determinism | every token hash in the run is equal (greedy output is stable) |
 | finite metrics | no NaN or infinity anywhere |
+| host guard | the shared guard passed before the run and no swap-outs were sampled during it; `--force` overrides a refusal but is recorded and cannot pass a gate |
 
 Soak:
 
@@ -47,6 +48,7 @@ Soak:
 | determinism | one token hash across all buckets |
 | completeness | exactly `ceil(duration / bucket)` buckets, each with generated tokens |
 | energy | wall J/token was measured; waive only with `--no-require-energy` |
+| host guard | the shared guard passed before the run and no swap-outs were sampled during it; `--force` overrides a refusal but is recorded and cannot pass a gate |
 
 Baselines are prior `tachyon-quality/1` reports for the same tasks, from
 `--baseline`. A task or RULER row without a baseline still records its score,

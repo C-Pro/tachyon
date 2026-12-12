@@ -138,6 +138,9 @@ class SoakDryRun(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertEqual(len(report["samples"]), 60)
         self.assertEqual(len(report["thermal"]["samples"]), 600)
+        self.assertFalse(report["guard"]["checked"])
+        self.assertFalse(report["guard"]["forced"])
+        self.assertEqual(report["guard"]["samples"], [])
         self.assertEqual(report["metrics"]["wall_s"], 600.0)
         self.assertEqual(report["metrics"]["itl_p99_decay_ratio"], 1.0)
         self.assertEqual(report["metrics"]["wired_growth_pct"], 0.0)
@@ -178,7 +181,9 @@ class SoakDryRun(unittest.TestCase):
                              soak.render_markdown(report))
 
     def test_runner_protocol_with_fake_child(self):
-        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        # The fake child owns no model; --force keeps the test independent of
+        # whatever else runs on the host and records the override.
+        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", "--force")
         # The host may swap under an unrelated model process; zero_swap is
         # environmental, so accept exit 1 but never a protocol/schema failure.
         self.assertIn(proc.returncode, (0, 1), proc.stderr)
@@ -188,6 +193,8 @@ class SoakDryRun(unittest.TestCase):
         self.assertEqual(report["mode"], "runner")
         self.assertFalse(report["simulated"])
         self.assertFalse(report["gate"])
+        self.assertTrue(report["guard"]["checked"])
+        self.assertTrue(report["guard"]["forced"])
         self.assertEqual(len(report["samples"]), 60)
         self.assertTrue(report["metrics"]["token_hash_stable"])
         by_name = {item["name"]: item for item in report["assertions"]}
@@ -219,6 +226,9 @@ class SoakDryRun(unittest.TestCase):
         bad_thermal = copy.deepcopy(report)
         bad_thermal["thermal"]["valid"] = False
         cases.append(bad_thermal)
+        no_guard = copy.deepcopy(report)
+        no_guard.pop("guard")
+        cases.append(no_guard)
         unsorted = copy.deepcopy(report)
         unsorted["samples"][0]["itl_ms_p99"] = 0.1
         cases.append(unsorted)
@@ -370,7 +380,7 @@ class SoakSafety(unittest.TestCase):
         refused = _cli("--runner-cmd", cmd)
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--allow-large-model", refused.stderr)
-        opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+        opted = _cli("--runner-cmd", cmd, "--allow-large-model", "--force",
                      env={"TACHYON_RUN_QWEN4": "1"})
         self.assertIn(opted.returncode, (0, 1), opted.stderr)
         report = json.loads(opted.stdout)

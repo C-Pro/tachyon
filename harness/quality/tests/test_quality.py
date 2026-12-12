@@ -128,6 +128,8 @@ class QualityDryRun(unittest.TestCase):
                          [16384, 32768, 65536])
         self.assertTrue(all(row["ok"] for row in report["kld"]["contexts"]))
         self.assertEqual(set(report["tasks"]), {"gsm8k", "ceval"})
+        self.assertFalse(report["guard"]["checked"])
+        self.assertEqual(report["guard"]["samples"], [])
 
     def test_out_and_validate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +144,9 @@ class QualityDryRun(unittest.TestCase):
             self.assertTrue(payload["assertions_ok"])
 
     def test_runner_protocol_with_fake_child(self):
-        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        # The fake child owns no model; --force keeps the test independent of
+        # whatever else runs on the host and records the override.
+        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", "--force")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(proc.stdout)
         self.assertEqual(quality.validate_report(report), [])
@@ -153,12 +157,14 @@ class QualityDryRun(unittest.TestCase):
         self.assertEqual(report["env"]["model"], "/tmp/fake")
         # A fixture backend cannot produce a real-model gate.
         self.assertFalse(report["gate"])
+        self.assertTrue(report["guard"]["checked"])
+        self.assertTrue(report["guard"]["forced"])
 
     def test_runner_messages_carry_seed_and_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "messages.jsonl"
             proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
-                        env={"FAKE_RUNNER_LOG": str(log)})
+                        "--force", env={"FAKE_RUNNER_LOG": str(log)})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in log.read_text().splitlines()]
             requests = [m for m in messages if m.get("type") in
@@ -218,6 +224,9 @@ class QualityDryRun(unittest.TestCase):
         inconsistent = copy.deepcopy(report)
         inconsistent["kld"]["contexts"][0]["threshold"] = 0.0001
         cases.append(inconsistent)
+        no_guard = copy.deepcopy(report)
+        no_guard.pop("guard")
+        cases.append(no_guard)
         schema = json.loads(SCHEMA_PATH.read_text())
         for case in cases:
             self.assertTrue(quality.validate_report(case))
@@ -316,7 +325,7 @@ class QualitySafety(unittest.TestCase):
         refused = _cli("--runner-cmd", cmd)
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--allow-large-model", refused.stderr)
-        opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+        opted = _cli("--runner-cmd", cmd, "--allow-large-model", "--force",
                      env={"TACHYON_RUN_QWEN4": "1"})
         self.assertEqual(opted.returncode, 0, opted.stderr)
         report = json.loads(opted.stdout)
