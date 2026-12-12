@@ -56,7 +56,7 @@ either header the request declares nothing.
 | Claude Code | Anthropic Messages | `ANTHROPIC_*` variables, unset `ANTHROPIC_API_KEY`, passed with `--settings` |
 | Codex CLI | OpenAI Responses | `-c` provider flags for one session, or a `config.toml` snippet; agent turns with tools are refused until the Responses route takes tools |
 | OpenCode | OpenAI Chat | `OPENCODE_CONFIG_CONTENT` for one session, or `opencode.json` |
-| [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi, a terminal coding agent built on Pi) | OpenAI Chat | a profile folder in `PI_CODING_AGENT_DIR`, or the user's own `models.yml` |
+| [omp](https://omp.sh) (a terminal coding agent from Stencil Labs) | OpenAI Chat | a profile folder in `PI_CODING_AGENT_DIR`, or the user's own `models.yml` |
 | Aider | OpenAI Chat | `OPENAI_API_BASE`, `OPENAI_API_KEY` |
 | Continue, Zed, Cline, Roo, other OpenAI-compatible clients | OpenAI Chat | base URL, key and model pasted into their settings |
 
@@ -67,10 +67,10 @@ session.
 
 **ACP.** `tachyon-desktop agents --json` prints the ACP agents that run on
 this server for any ACP host: omp in `--mode acp` with the app's profile, and
-Claude Code through `claude-agent-acp` on `PATH` (or the adapter that Tern,
-Stencil Labs' terminal app with agent chats, installs, run with `node`; Tern
-is not generally available, so this applies only if you have it; `npm i -g @agentclientprotocol/claude-agent-acp`
-installs it). The app must be running; the JSON document and
+Claude Code through `claude-agent-acp` on `PATH` (or the adapter that [Tern](https://stencil.so/tern), Stencil's native terminal
+with agent chats over ACP, installs from its Agents page, run with `node`; Tern
+is in closed beta, so this applies only if you have it; `npm i -g @agentclientprotocol/claude-agent-acp`
+installs the adapter). The app must be running; the JSON document and
 each field are described in [HTTP API](API.md#desktop-app), under "Agents".
 Without `--json` the command prints each entry as a shell command line. For
 a server the app did not start, a launch asks first and `agents` refuses
