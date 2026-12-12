@@ -140,7 +140,7 @@ compiler fails on them, the build warns and goes on without them:
 
 | variable | default | meaning |
 |---|---|---|
-| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone |
+| `TACHYON_BATCH` | `0` | `1` decodes concurrent requests together instead of one after another. Each request gets the tokens it would get served alone. With a draft (`TACHYON_DFLASH`) a request drafts while it is the only one; once another queues it stops drafting and they decode together |
 | `TACHYON_BATCH_MAX` | `4` | most requests decoded together, at most 16 |
 | `TACHYON_BATCH_TOKENS` | `65536` | most tokens (prompts plus tokens generated so far) the requests decoded together may hold; a request whose prompt would pass it waits. A request alone is never refused for its size |
 

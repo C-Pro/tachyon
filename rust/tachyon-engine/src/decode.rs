@@ -1700,9 +1700,12 @@ impl DecodeGraph for ModelGraph {
 
     fn batch_supported(&self) -> bool {
         self.spec.is_none()
-            && self.rounds.is_none()
             && self.model.batch_supported()
             && (!self.lookahead || self.model.batch_device_supported())
+    }
+
+    fn drafts(&self) -> bool {
+        self.rounds.is_some()
     }
 
     fn park(&mut self) -> Result<u64, Error> {
@@ -1713,6 +1716,16 @@ impl DecodeGraph for ModelGraph {
         }
         if self.tokens.is_empty() {
             return Err(Error::InvalidConfig("park before prefill".into()));
+        }
+        if let Some(r) = &mut self.rounds {
+            // Drafting stops: the cache drops the last round's positions the
+            // caller has not passed back, and a sampled request's sampler
+            // goes to the device, as when the caller leaves the drafted path.
+            let sampler = r.inner.take_sampler();
+            self.settle();
+            if let Some(s) = sampler {
+                self.sampler = Some(s.into_device()?);
+            }
         }
         let id = self.next_parked;
         self.next_parked += 1;
