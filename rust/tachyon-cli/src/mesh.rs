@@ -135,7 +135,7 @@ pub fn worker(default_dir: PathBuf) {
     if cache_gb.is_some() && cache_dir.is_none() {
         fail("--cache-gb needs --cache DIR");
     }
-    let own = (named || cache_dir.is_none() || dir.join("config.json").is_file())
+    let own = (named || cache_dir.is_none() || dir.join("model.safetensors.index.json").is_file())
         .then(|| checkpoint(&dir));
     let fixed_span = layers.map(|raw| fixed_span(&raw, own.as_ref().map(|c| c.n_layers)));
     let mem_bytes = mem_offer(mem_gb);
