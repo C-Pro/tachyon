@@ -107,6 +107,8 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QSA` | `1` | sparse (picked-key) attention past the indexer budget, as in the reference; `0` turns it off. Needs Metal and the checkpoint's indexer weights |
 | `TACHYON_DENSE_LONG` | `0` | when QSA is off or unavailable, serve prompts past the indexer budget with dense attention: `1` unlimited, `N` up to N tokens, `0` refuse. Diverges from the reference above the budget |
 | `TACHYON_FUSED` | `1` | `0` runs every model op by op instead of on the fused Metal kernels and traced layers: the reference path for A/B and bug reports (Qwen4 decode and prefill, the expert cache's one-position steps, ZAYA). Always off without Metal |
+| `TACHYON_METAL_CACHE` | `1` | `0` disables the archive of compiled Metal pipelines for the fused kernels; each start then compiles them again. Use it for a cold/warm A/B |
+| `TACHYON_METAL_CACHE_DIR` | `~/.cache/tachyon/metal` | directory of the compiled Metal pipeline archives; safe to delete at any time. An archive is keyed by device, OS, MLX version, tachyon-mlx version and kernel source hash, so a changed key compiles again and never loads an older pipeline. The MSL library itself is still compiled by MLX on every start; only the pipeline is reused |
 | `TACHYON_DEVICE_SAMPLING` | `1` | `0` moves plain sampling (no logprobs, no structured output) from the GPU to the host |
 | `TACHYON_ANE_PREFILL` | `0` | `1` splits prefill between the GPU and the Neural Engine (experimental; needs the Core ML models built by `tools/ane`) |
 

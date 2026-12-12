@@ -7,6 +7,7 @@
 #include <Metal/Metal.hpp>
 
 #include "bridge.h"
+#include "metal_cache.h"
 #include "tachyon-mlx/src/lib.rs.h"
 
 #include <stdexcept>
@@ -242,10 +243,12 @@ Status fused_kernel(
     mx::fast::CompileOptions options;
     options.math_mode = static_cast<mx::fast::MathMode>(math_mode);
     const std::string text(source);
+    const std::string library_name(library);
     auto lib = device.get_library(
-        std::string(library), options, [&text] { return text; });
+        library_name, options, [&text] { return text; });
     const std::string name(function);
-    auto pipeline = device.get_kernel(name, lib);
+    auto pipeline = metal_cache::pipeline(
+        device, lib, library_name, name, text, math_mode);
     auto impl = std::make_shared<FusedKernel::Impl>();
     impl->pipeline = pipeline;
     impl->name = name;

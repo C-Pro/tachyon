@@ -53,6 +53,16 @@ mod ffi {
         dtype: String,
     }
 
+    /// Process counters of the compiled-pipeline archive cache.
+    struct MetalCacheInfo {
+        dir: String,
+        enabled: bool,
+        loads: u64,
+        writes: u64,
+        pipelines: u64,
+        failures: u64,
+    }
+
     extern "Rust" {
         /// Trace callback of [`Compiled`]: runs the function registered under
         /// `key` on `inputs` and appends its results to `outputs`; returns an
@@ -484,6 +494,9 @@ mod ffi {
             math_mode: i32,
             out: &mut UniquePtr<FusedKernel>,
         ) -> Status;
+
+        /// Counters and directory of the compiled-pipeline archive cache.
+        fn metal_cache_info() -> MetalCacheInfo;
 
         unsafe fn fused_kernel_launch(
             kernel: &FusedKernel,
@@ -2041,6 +2054,34 @@ pub struct MetalKernel {
 /// (`metal_kernel`, `fused_kernel`) can run.
 pub fn metal_available() -> bool {
     ffi::metal_available()
+}
+
+/// Process counters of the persistent compiled-Metal-pipeline cache.
+///
+/// The cache holds one `MTLBinaryArchive` per fused kernel under
+/// `TACHYON_METAL_CACHE_DIR` (default `~/.cache/tachyon/metal`); `loads` counts
+/// archives opened by this process, `writes` archives it wrote. `dir` is empty
+/// and `enabled` false when the cache is off or `HOME` is unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalCacheStats {
+    pub dir: String,
+    pub enabled: bool,
+    pub loads: u64,
+    pub writes: u64,
+    pub pipelines: u64,
+    pub failures: u64,
+}
+
+pub fn metal_cache_stats() -> MetalCacheStats {
+    let info = ffi::metal_cache_info();
+    MetalCacheStats {
+        dir: info.dir.to_string(),
+        enabled: info.enabled,
+        loads: info.loads,
+        writes: info.writes,
+        pipelines: info.pipelines,
+        failures: info.failures,
+    }
 }
 
 /// The backend the compute device runs on: `"metal"`, `"cuda"` or `"cpu"`.

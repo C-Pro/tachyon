@@ -19,6 +19,7 @@ struct MemoryStats;
 struct Status;
 struct MetalOutputSpec;
 struct MetalTemplateArg;
+struct MetalCacheInfo;
 
 /// Opaque handle to a refcounted MLX array.
 ///
@@ -698,6 +699,9 @@ Status fused_kernel(
     rust::Str function,
     int32_t math_mode,
     std::unique_ptr<FusedKernel>& out);
+
+/// Counters and directory of the compiled-pipeline archive cache.
+MetalCacheInfo metal_cache_info();
 
 /// One graph node that launches the kernel: inputs bind first, then outputs,
 /// then `params` as one constant buffer when non-empty.

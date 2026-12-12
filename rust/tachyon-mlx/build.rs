@@ -39,6 +39,8 @@ fn main() {
     println!("cargo:rustc-env=TACHYON_MLX_ROOT={}", mlx.display());
     println!("cargo:rerun-if-changed=src/direct.cc");
     println!("cargo:rerun-if-changed=src/fused.cc");
+    println!("cargo:rerun-if-changed=src/metal_cache.cc");
+    println!("cargo:rerun-if-changed=src/metal_cache.h");
     println!("cargo:rerun-if-changed=src/no_metal.cc");
 
     let mut build = cxx_build::bridge("src/lib.rs");
@@ -51,15 +53,21 @@ fn main() {
         build
             .file("src/direct.cc")
             .file("src/fused.cc")
+            .file("src/metal_cache.cc")
             .include(include.join("metal_cpp"))
             .define("TACHYON_METAL", "1");
     } else {
         write_empty_metal_sources();
         build.file("src/no_metal.cc");
     }
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0".into());
     build
         .include(&include)
         .include("src")
+        .define(
+            "TACHYON_MLX_VERSION",
+            Some(format!("\"{version}\"").as_str()),
+        )
         .flag_if_supported("-std=c++20")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-fexceptions")

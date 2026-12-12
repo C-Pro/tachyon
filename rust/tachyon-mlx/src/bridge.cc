@@ -1,6 +1,10 @@
 #include "bridge.h"
 #include "tachyon-mlx/src/lib.rs.h"
 
+#ifdef TACHYON_METAL
+#include "metal_cache.h"
+#endif
+
 #include "mlx/mlx.h"
 #include "mlx/compile.h"
 #include "mlx/compile_impl.h"
@@ -2677,6 +2681,21 @@ Status host_rows_gather_host(
     }
     out = std::make_unique<MlxArrayList>(std::move(arrays));
   });
+}
+
+MetalCacheInfo metal_cache_info() {
+#ifdef TACHYON_METAL
+  const auto cache = metal_cache::stats();
+  return MetalCacheInfo{
+      rust::String(cache.dir),
+      cache.enabled,
+      cache.loads,
+      cache.writes,
+      cache.pipelines,
+      cache.failures};
+#else
+  return MetalCacheInfo{rust::String(), false, 0, 0, 0, 0};
+#endif
 }
 
 } // namespace tachyon
