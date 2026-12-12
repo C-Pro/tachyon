@@ -16,6 +16,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# A test never looks at the host's real model lock or at what else runs on it:
+# every subprocess below inherits a lock of its own and no process matches.
+os.environ["GUARD_LOCK_DIR"] = os.path.join(
+    tempfile.mkdtemp(prefix="guardtest-"), "lock")
+os.environ["GUARD_PROC_NAMES"] = ""
+os.environ["GUARD_PY_MODULE"] = "guardtest_none"
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN_PATH = ROOT / "run.py"
 SCHEMA_PATH = ROOT / "schema.json"
@@ -100,6 +107,38 @@ def schema_errors(instance, schema, root=None, path="$"):
     return errors
 
 
+# A python process whose script is named like a model server (the guard's
+# GUARD_PY_MODULE is pointed at the fake name), listening on a local port.
+FAKE_SERVER = (
+    "import socket, sys, time\n"
+    "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n"
+    "print(s.getsockname()[1], flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+class _FakeModelServer:
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        script = Path(self.tmp.name) / "guardtest_model.server"
+        script.write_text(FAKE_SERVER)
+        self.proc = subprocess.Popen([sys.executable, str(script)],
+                                     stdout=subprocess.PIPE, text=True)
+        self.port = int(self.proc.stdout.readline())
+        self.env = {
+            "GUARD_LOCK_DIR": str(Path(self.tmp.name) / "lock"),
+            "GUARD_PROC_NAMES": "",
+            "GUARD_PY_MODULE": "guardtest_model",
+        }
+        return self
+
+    def __exit__(self, *exc):
+        self.proc.kill()
+        self.proc.wait()
+        self.proc.stdout.close()
+        self.tmp.cleanup()
+
+
 def _fixture_baseline(directory):
     """A --baseline file holding the dry-run fixture's baseline block."""
     path = Path(directory) / "baseline.json"
@@ -135,6 +174,8 @@ class QualityDryRun(unittest.TestCase):
                          [16384, 32768, 65536])
         self.assertTrue(all(row["ok"] for row in report["kld"]["contexts"]))
         self.assertEqual(set(report["tasks"]), {"gsm8k", "ceval"})
+        self.assertFalse(report["guard"]["checked"])
+        self.assertEqual(report["guard"]["samples"], [])
 
     def test_out_and_validate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,9 +190,11 @@ class QualityDryRun(unittest.TestCase):
             self.assertTrue(payload["assertions_ok"])
 
     def test_runner_protocol_with_fake_child(self):
+        # The fake child owns no model; --force keeps the test independent of
+        # whatever else runs on the host and records the override.
         with tempfile.TemporaryDirectory() as tmp:
             proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
-                        "--baseline", _fixture_baseline(tmp))
+                        "--baseline", _fixture_baseline(tmp), "--force")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(proc.stdout)
         self.assertEqual(quality.validate_report(report), [])
@@ -162,6 +205,8 @@ class QualityDryRun(unittest.TestCase):
         self.assertEqual(report["env"]["model"], "/tmp/fake")
         # A fixture backend cannot produce a real-model gate.
         self.assertFalse(report["gate"])
+        self.assertTrue(report["guard"]["checked"])
+        self.assertTrue(report["guard"]["forced"])
         self.assertIn("env.model_sha256", report["env"]["self_attested"])
         self.assertEqual(report["env"]["family"], "qwen4")
         self.assertEqual(report["kld"]["reference"], "fake reference")
@@ -178,7 +223,7 @@ class QualityDryRun(unittest.TestCase):
                          [16384, 32768, 65536])
 
     def test_runner_without_baseline_is_not_ok(self):
-        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", "--force")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         report = json.loads(proc.stdout)
         by_name = {item["name"]: item for item in report["assertions"]}
@@ -190,7 +235,7 @@ class QualityDryRun(unittest.TestCase):
     def test_runner_repeat_mismatch_fails_determinism(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
-                        "--baseline", _fixture_baseline(tmp),
+                        "--baseline", _fixture_baseline(tmp), "--force",
                         env={"FAKE_RUNNER_NONDET": "1"})
         self.assertEqual(proc.returncode, 1, proc.stderr)
         report = json.loads(proc.stdout)
@@ -202,12 +247,10 @@ class QualityDryRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "messages.jsonl"
             proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}",
-                        "--baseline", _fixture_baseline(tmp),
+                        "--baseline", _fixture_baseline(tmp), "--force",
                         env={"FAKE_RUNNER_LOG": str(log)})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in log.read_text().splitlines()]
-            requests = [m for m in messages if m.get("type") in
-                        ("kld", "ruler", "task")]
             requests = [m for m in messages if m.get("type") in
                         ("kld", "ruler", "task", "determinism")]
             self.assertEqual(len(requests), 11)
@@ -265,6 +308,9 @@ class QualityDryRun(unittest.TestCase):
         inconsistent = copy.deepcopy(report)
         inconsistent["kld"]["contexts"][0]["threshold"] = 0.0001
         cases.append(inconsistent)
+        no_guard = copy.deepcopy(report)
+        no_guard.pop("guard")
+        cases.append(no_guard)
         schema = json.loads(SCHEMA_PATH.read_text())
         for case in cases:
             self.assertTrue(quality.validate_report(case))
@@ -320,10 +366,12 @@ class QualityScoring(unittest.TestCase):
         quality.swap_state = lambda: (0, 0)
         try:
             with_base = quality.build_report(args, "runner", False, data, full,
-                                             info, limits, ctx, args.ruler_tasks)
+                                             info, limits, ctx, args.ruler_tasks,
+                                             quality.bench_guard.record(False))
             without = quality.build_report(args, "runner", False, data,
                                            {"ruler": {}, "tasks": {}}, info,
-                                           limits, ctx, args.ruler_tasks)
+                                           limits, ctx, args.ruler_tasks,
+                                           quality.bench_guard.record(False))
         finally:
             quality.swap_state = real_swap
         self.assertTrue(with_base["gate"], with_base["assertions"])
@@ -350,7 +398,8 @@ class QualityScoring(unittest.TestCase):
                 "determinism_groups": {"canary": [5, 5]},
             }
             report = quality.build_report(args, "runner", False, data, base, info,
-                                          limits, (1000,), args.ruler_tasks)
+                                          limits, (1000,), args.ruler_tasks,
+                                          quality.bench_guard.record(False))
             return {a["name"]: a["ok"] for a in report["assertions"]}
 
         self.assertTrue(build(1000, 0)["kld_prompt_tokens"])
@@ -381,7 +430,8 @@ class QualityScoring(unittest.TestCase):
         quality.swap_state = lambda: (0, 0)
         try:
             return quality.build_report(args, "runner", False, data, base, info,
-                                        limits, ctx, args.ruler_tasks)
+                                        limits, ctx, args.ruler_tasks,
+                                        quality.bench_guard.record(False))
         finally:
             quality.swap_state = real_swap
 
@@ -494,6 +544,41 @@ class QualityScoring(unittest.TestCase):
             self.assertFalse(report["ok"])
 
 
+class QualityGuard(unittest.TestCase):
+    def _run(self, server, *extra, base_url=True):
+        url = f" --base-url http://127.0.0.1:{server.port}" if base_url else ""
+        with tempfile.TemporaryDirectory() as tmp:
+            return _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}{url}",
+                        "--baseline", _fixture_baseline(tmp), *extra,
+                        env=server.env)
+
+    def test_documented_flow_passes_the_guard_without_force(self):
+        # A server is up (the thing under test) and no --force: the guard must
+        # recognise it from the runner command's --base-url, and the memory
+        # plan is 0 for this client-only harness.
+        with _FakeModelServer() as server:
+            proc = self._run(server)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["guard"]["checked"])
+            self.assertFalse(report["guard"]["forced"])
+            self.assertEqual(report["guard"]["plan_mb"], 0)
+            self.assertEqual(report["guard"]["refusals"], [])
+
+    def test_an_unnamed_model_server_is_refused(self):
+        with _FakeModelServer() as server:
+            proc = self._run(server, base_url=False)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn("python model process", proc.stderr)
+
+    def test_server_port_names_the_server_explicitly(self):
+        with _FakeModelServer() as server:
+            proc = self._run(server, "--server-port", str(server.port),
+                             base_url=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(json.loads(proc.stdout)["guard"]["forced"])
+
+
 class QualitySafety(unittest.TestCase):
     def test_env_guard(self):
         proc = _cli("--dry-run", env={"TACHYON_RUN_QWEN4": "1"})
@@ -511,7 +596,7 @@ class QualitySafety(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--allow-large-model", refused.stderr)
         with tempfile.TemporaryDirectory() as tmp:
-            opted = _cli("--runner-cmd", cmd, "--allow-large-model",
+            opted = _cli("--runner-cmd", cmd, "--allow-large-model", "--force",
                          "--baseline", _fixture_baseline(tmp),
                          env={"TACHYON_RUN_QWEN4": "1"})
         self.assertEqual(opted.returncode, 0, opted.stderr)

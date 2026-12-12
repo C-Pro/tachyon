@@ -367,6 +367,7 @@ mod ffi {
             shape: &[usize],
             out: &mut UniquePtr<MlxArray>,
         ) -> Status;
+        unsafe fn graph_census(outputs: &[*const MlxArray]) -> String;
         unsafe fn array_depends(
             inputs: &[*const MlxArray],
             dependencies: &[*const MlxArray],
@@ -1807,6 +1808,15 @@ pub fn concatenate(arrays: &[&MlxArray], axis: i32) -> Result<MlxArray> {
     // SAFETY: every pointer comes from a live `MlxArray` held by the caller.
     check(unsafe { ffi::array_concatenate(&pointers, axis, &mut out) })?;
     take(out)
+}
+
+/// The unevaluated nodes behind `outputs` by primitive name, once per
+/// primitive: `total=N Name=n ...`. A diagnostic for counting the kernels an
+/// eval would encode; it evaluates nothing.
+pub fn graph_census(outputs: &[&MlxArray]) -> String {
+    let pointers: Vec<*const ffi::MlxArray> = outputs.iter().map(|a| a.inner.as_ptr()).collect();
+    // SAFETY: every pointer comes from a live `MlxArray` held by the caller.
+    unsafe { ffi::graph_census(&pointers) }
 }
 
 /// `mx::depends(inputs, dependencies)`: the inputs unchanged, evaluated only

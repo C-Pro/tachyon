@@ -1,6 +1,9 @@
 fn main() {
-    let n: u32 = std::env::args()
-        .nth(1)
+    // Kernel timings measure the machine when another model holds the GPU:
+    // refuse a busy host and record the host samples in the result JSON.
+    let _guard = tachyon_bench::guard::start_with_plan(0);
+    let n: u32 = tachyon_bench::guard::args()
+        .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
     let r = tachyon_mlx::probe_replay(n);

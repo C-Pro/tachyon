@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": [
     "schema", "generated_at", "mode", "simulated", "gate", "ok", "env",
-    "config", "kld", "ruler", "tasks", "determinism", "assertions"
+    "guard", "config", "kld", "ruler", "tasks", "determinism", "assertions"
   ],
   "properties": {
     "schema": { "const": "tachyon-quality/1" },
@@ -49,6 +49,42 @@
         "swapouts_before": { "type": "integer", "minimum": 0 },
         "swap_used_bytes_before": { "type": "integer", "minimum": 0 },
         "self_attested": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checked", "forced", "plan_mb", "free_mb", "busy", "refusals",
+        "samples", "swapouts_delta", "swapout_bytes", "gpu_util_p50",
+        "gpu_util_max", "invalid", "invalid_reason"
+      ],
+      "properties": {
+        "checked": { "type": "boolean" },
+        "forced": { "type": "boolean" },
+        "plan_mb": { "type": "integer", "minimum": 0 },
+        "free_mb": { "type": ["integer", "null"], "minimum": 0 },
+        "busy": { "type": ["string", "null"] },
+        "refusals": { "type": "array", "items": { "type": "string" } },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["t_s", "swapouts", "gpu_util"],
+            "properties": {
+              "t_s": { "type": "number", "minimum": 0 },
+              "swapouts": { "type": "integer", "minimum": 0 },
+              "gpu_util": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+            }
+          }
+        },
+        "swapouts_delta": { "type": "integer" },
+        "swapout_bytes": { "type": "integer", "minimum": 0 },
+        "gpu_util_p50": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "gpu_util_max": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "invalid": { "type": "boolean" },
+        "invalid_reason": { "type": ["string", "null"] }
       }
     },
     "config": {

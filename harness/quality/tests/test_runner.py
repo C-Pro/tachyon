@@ -21,6 +21,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# A test never looks at the host's real model lock or at what else runs on it:
+# every subprocess below inherits a lock of its own and no process matches.
+os.environ["GUARD_LOCK_DIR"] = os.path.join(
+    tempfile.mkdtemp(prefix="guardtest-"), "lock")
+os.environ["GUARD_PROC_NAMES"] = ""
+os.environ["GUARD_PY_MODULE"] = "guardtest_none"
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "runner.py"
 QWEN4_DIR = ROOT / "fixtures" / "checkpoints" / "qwen4"

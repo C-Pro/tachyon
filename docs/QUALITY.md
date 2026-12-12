@@ -39,6 +39,7 @@ Quality:
 | family | the runner reports the model family (`env.family`) and it equals `--family` when given; the baseline report, when it records a family, is the same one |
 | determinism | each canary request, repeated `--determinism-repeats` times (default 2) per context, gives one token hash |
 | finite metrics | no NaN or infinity anywhere |
+| host guard | the shared guard passed before the run and no swap-outs were sampled during it; `--force` overrides a refusal but is recorded and cannot pass a gate |
 
 Soak:
 
@@ -51,6 +52,12 @@ Soak:
 | determinism | one token hash across all buckets |
 | completeness | exactly `ceil(duration / bucket)` buckets, each with generated tokens |
 | energy | wall J/token was measured; waive only with `--no-require-energy` |
+| host guard | the shared guard passed before the run and no swap-outs were sampled during it; `--force` overrides a refusal but is recorded and cannot pass a gate |
+
+The host guard allows the server under test: the harness passes the port in
+the runner command's `--base-url` (or each `--server-port`) to the guard, and
+the memory plan defaults to 0 because the harness loads no model. Without
+`--force`, a run against a quiet host with one server up can set `gate`.
 
 Baselines are prior `tachyon-quality/1` reports for the same tasks, from
 `--baseline`. A task or RULER row without a baseline still records its score,

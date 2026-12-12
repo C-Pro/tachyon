@@ -19,10 +19,14 @@ holds the ids, the tokens and the top 5 log-probabilities of every step.
 
 import argparse
 import json
+import os
+import sys
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+import bench_guard  # the one host preflight, shared with the Rust probes
 
 
 def default_text() -> str:
@@ -39,7 +43,25 @@ def main() -> None:
     p.add_argument("--prefill-step-size", type=int, default=2048)
     p.add_argument("--text", help="prompt source text file (default: repo docs)")
     p.add_argument("--out", required=True)
+    p.add_argument("--plan-mb", type=int,
+                   default=int(os.environ.get("GUARD_PLAN_MB", "32768")),
+                   help="free memory the checkpoint needs in MiB")
+    p.add_argument("--force", action="store_true",
+                   help="start despite a busy host or low free memory; the "
+                        "override is printed in GUARD_JSON")
     args = p.parse_args()
+
+    # Loads the 32 GB checkpoint: refuse while another model process holds the
+    # host, before the heavy imports.
+    try:
+        preflight = bench_guard.check(args.plan_mb, args.force)
+    except bench_guard.GuardRefused as exc:
+        print(f"guard: refusing: {exc}", file=sys.stderr)
+        sys.exit(3)
+    if preflight["forced"]:
+        print(f"guard: FORCED: {'; '.join(preflight['refusals'])}", file=sys.stderr)
+    sampler = bench_guard.Sampler(2.0)
+    sampler.start()
 
     import mlx.core as mx
     import mlx_lm.models.qwen4_exp.checkpoint as checkpoint
@@ -114,6 +136,10 @@ def main() -> None:
     print(f"wrote {args.out}: {len(ids)} prompt ids, {len(tokens)} tokens, "
           f"first token {first:.2f} s, total {total:.2f} s")
     print("text:", repr(tokenizer.decode(tokens)))
+    guard = bench_guard.record(True, preflight, sampler.stop())
+    print("GUARD_JSON " + json.dumps(guard))
+    if guard["invalid"]:
+        sys.exit(4)
 
 
 if __name__ == "__main__":

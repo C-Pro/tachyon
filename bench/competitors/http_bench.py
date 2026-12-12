@@ -6,8 +6,10 @@ a unique nonce at the start of each conversation so no prefix cache hits by
 accident. Timing is client-side: TTFT is the first delta that carries text,
 decode rate is (completion_tokens - 1) / (last delta - first delta).
 
-A swap watchdog samples swap-outs (`vm_stat` on macOS, `/proc/vmstat` on Linux);
-sustained swap-out aborts the run
+`tools/bench-guard.sh` refuses the run while another model process holds the
+host or free memory is below `--plan-mb` (`--force` records the override);
+during the run it samples swap-outs and GPU utilization, and an arm that
+swapped more than 256 MiB is marked invalid. Sustained swap-out aborts the run
 with exit code 3 so the caller can stop the server.
 
 The long-prompt arms (ttft, agent, long) take their context from the repo's
@@ -45,7 +47,7 @@ usage: http_bench.py --base-url http://127.0.0.1:9000/v1 --model qwen4-35b \
          --label tachyon --out DIR \
          [--arms decode,decode_sampled,decode_code,ttft,agent,concurrent,long,sweep] \
          [--concurrency 1,2,4,8] [--sweep-reps 5] [--sweep-tokens 256] \
-         [--server-pid PID] [--nonce-seed TEXT]
+         [--server-pid PID] [--nonce-seed TEXT] [--plan-mb MiB] [--force]
 """
 
 import argparse
@@ -62,6 +64,9 @@ import urllib.parse
 import uuid
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+sys.path.insert(0, os.path.join(REPO, "tools"))
+import bench_guard  # the one host preflight, shared with the Rust probes
 
 ESSAY = (
     "Write a long, detailed essay about the history of the printing press, "
@@ -120,23 +125,37 @@ class Abort(Exception):
     pass
 
 
+def swapouts():
+    """Cumulative swap-outs (0 when the host cannot say); the guard owns the read."""
+    return bench_guard.sample()["swapouts"] or 0
+
+
 class SwapWatch(threading.Thread):
-    """Abort when swapouts exceed `rate` pages/s for `n` consecutive samples."""
+    """Abort on sustained swap-out and keep every sample for the guard record."""
 
     def __init__(self, rate=2000, n=3, period=2.0):
         super().__init__(daemon=True)
         self.rate, self.n, self.period = rate, n, period
         self.tripped = None
-        self.start_swapouts = swapouts()
-        # Not `_stop`: Thread.join() calls self._stop() on Python <= 3.12.
+        self._start = time.monotonic()
+        self._first = bench_guard.sample()
+        self.samples = [{"t_s": 0.0, "swapouts": self._first["swapouts"],
+                         "gpu_util": self._first["gpu_util"]}]
+        # Not `_stop`: Thread.join() calls its own `_stop()` on Python 3.12 and
+        # earlier, so an Event under that name makes join() raise TypeError.
         self._halt = threading.Event()
 
     def run(self):
-        last, hot = swapouts(), 0
+        last, hot = self._first["swapouts"] or 0, 0
         while not self._halt.wait(self.period):
-            cur = swapouts()
-            r = (cur - last) / self.period
-            last = cur
+            cur = bench_guard.sample()
+            self.samples.append({"t_s": round(time.monotonic() - self._start, 3),
+                                 "swapouts": cur["swapouts"],
+                                 "gpu_util": cur["gpu_util"]})
+            if cur["swapouts"] is None:
+                continue
+            r = (cur["swapouts"] - last) / self.period
+            last = cur["swapouts"]
             hot = hot + 1 if r > self.rate else 0
             if hot >= self.n:
                 self.tripped = f"swapout {r:.0f} pages/s for {self.n} samples"
@@ -144,29 +163,18 @@ class SwapWatch(threading.Thread):
 
     def stop(self):
         self._halt.set()
-
-
-# CONTRIBUTING.md: a run is invalid past 256 MiB of swap-outs.
-SWAP_LIMIT_BYTES = 256 * 1024 * 1024
+        self.join(timeout=2.0)
 
 
 def swap_invalid(pages, page_bytes=None):
-    """True when `pages` swapped-out pages exceed the invalid-run limit."""
-    return pages * (page_bytes or os.sysconf("SC_PAGE_SIZE")) > SWAP_LIMIT_BYTES
+    """True when `pages` swapped-out pages exceed the invalid-run limit.
+
+    The limit (256 MiB, CONTRIBUTING.md) lives in `bench_guard.swap_invalid`.
+    """
+    return bench_guard.swap_invalid(pages, page_bytes or os.sysconf("SC_PAGE_SIZE"))[0]
 
 
-def swapouts():
-    if os.path.exists("/proc/vmstat"):
-        with open("/proc/vmstat") as f:
-            for line in f:
-                if line.startswith("pswpout "):
-                    return int(line.split()[1])
-        return 0
-    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        if line.startswith("Swapouts:"):
-            return int(line.split()[-1].rstrip("."))
-    return 0
+SWAP_LIMIT_BYTES = bench_guard.SWAP_LIMIT_BYTES
 
 
 class RssPeak(threading.Thread):
@@ -591,6 +599,13 @@ def main():
     ap.add_argument("--nonce-seed", default=None,
                     help="derive the sweep's conversation nonces from this text, so two "
                          "servers get identical prompts (default: random per request)")
+    ap.add_argument("--plan-mb", type=int,
+                    default=int(os.environ.get("GUARD_PLAN_MB", "4096")),
+                    help="free memory the run needs in MiB; the server already "
+                         "holds the checkpoint, so this is decode headroom")
+    ap.add_argument("--force", action="store_true",
+                    help="start despite a busy host or low free memory; "
+                         "the override is recorded in the JSON")
     a = ap.parse_args()
 
     levels = []
@@ -611,6 +626,22 @@ def main():
     if a.sweep_tokens < 1:
         ap.error("--sweep-tokens must be at least 1")
 
+    # The server this client talks to is allowed; any other model process is
+    # what the preflight is looking for.
+    base = urllib.parse.urlparse(a.base_url)
+    try:
+        preflight = bench_guard.check(
+            a.plan_mb, a.force,
+            allow_pids=[a.server_pid] if a.server_pid else [],
+            allow_ports=[base.port] if base.port else [],
+        )
+    except bench_guard.GuardRefused as exc:
+        print(f"[{a.label}] guard: refusing: {exc}", file=sys.stderr)
+        sys.exit(3)
+    if preflight["forced"]:
+        print(f"[{a.label}] guard: FORCED: {'; '.join(preflight['refusals'])}",
+              file=sys.stderr)
+
     os.makedirs(a.out, exist_ok=True)
     watch = SwapWatch()
     watch.start()
@@ -622,7 +653,11 @@ def main():
     path = os.path.join(a.out, f"{a.label}.json")
 
     def save():
-        result["swapouts_delta"] = swapouts() - watch.start_swapouts
+        result["guard"] = bench_guard.record(True, preflight, list(watch.samples))
+        result["swapouts_delta"] = result["guard"]["swapouts_delta"]
+        result["valid"] = ("aborted" not in result
+                           and not result["guard"]["invalid"]
+                           and all(arm["valid"] for arm in result["arms"].values()))
         with open(path, "w") as f:
             json.dump(result, f, indent=1)
 
@@ -639,13 +674,21 @@ def main():
     code = 0
     try:
         for name in a.arms.split(","):
-            s0 = swapouts()
+            first = bench_guard.sample()
             t0 = time.perf_counter()
             rows = arms[name]()
+            wall = time.perf_counter() - t0
+            last = bench_guard.sample()
+            delta = 0
+            if first["swapouts"] is not None and last["swapouts"] is not None:
+                delta = last["swapouts"] - first["swapouts"]
+            invalid, reason = bench_guard.swap_invalid(delta, last["page_size"])
             result["arms"][name] = {
                 "rows": rows,
-                "wall_s": time.perf_counter() - t0,
-                "swapouts": swapouts() - s0,
+                "wall_s": wall,
+                "swapouts": delta,
+                "valid": not invalid,
+                "invalid_reason": reason,
                 "rss_peak_mb": (rss.take() / 1024) if rss else None,
             }
             if name == "sweep":
@@ -660,7 +703,7 @@ def main():
                 }
                 with open(os.path.join(a.out, f"{a.label}.md"), "w") as f:
                     f.write(sweep_markdown(result, a.model))
-            print(f"[{a.label}] {name} done in {time.perf_counter() - t0:.1f}s", flush=True)
+            print(f"[{a.label}] {name} done in {wall:.1f}s", flush=True)
             save()
     except Abort as e:
         result["aborted"] = str(e)

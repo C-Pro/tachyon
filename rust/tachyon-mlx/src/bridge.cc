@@ -1642,6 +1642,41 @@ Status array_broadcast_to(
   });
 }
 
+rust::String graph_census(rust::Slice<const MlxArray* const> outputs) {
+  // Counts the unevaluated nodes the outputs depend on by primitive name,
+  // once per primitive (siblings share one): roughly the kernels an eval of
+  // the outputs encodes. A diagnostic; it does not evaluate anything.
+  std::unordered_set<std::uintptr_t> seen;
+  std::map<std::string, size_t> counts;
+  std::vector<mx::array> stack;
+  for (const MlxArray* array : outputs) {
+    if (array != nullptr) {
+      stack.push_back(*array->array());
+    }
+  }
+  while (!stack.empty()) {
+    mx::array a = stack.back();
+    stack.pop_back();
+    if (a.is_available() || !a.has_primitive()) {
+      continue;
+    }
+    if (!seen.insert(a.primitive_id()).second) {
+      continue;
+    }
+    counts[a.primitive().name()]++;
+    for (const auto& input : a.inputs()) {
+      stack.push_back(input);
+    }
+  }
+  std::string text;
+  size_t total = 0;
+  for (const auto& [name, n] : counts) {
+    total += n;
+    text += name + "=" + std::to_string(n) + " ";
+  }
+  return rust::String("total=" + std::to_string(total) + " " + text);
+}
+
 Status array_depends(
     rust::Slice<const MlxArray* const> inputs,
     rust::Slice<const MlxArray* const> dependencies,
