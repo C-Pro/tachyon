@@ -19,7 +19,7 @@ use std::time::Instant;
 use tachyon_core::DType;
 use tachyon_core::Error;
 use tachyon_mlx::MlxArray;
-use tachyon_model::qwen4::{Ablation, Cache, Model, Mtp, MtpCache, Verified};
+use tachyon_model::qwen4::{Ablation, Cache, DflashCache, Model, Mtp, MtpCache, Verified};
 use tachyon_model::tokenizer::Tokenizer;
 
 use crate::dflash_rounds::{DflashRounds, Drafter};
@@ -318,6 +318,12 @@ struct PrefixSnapshot<C = Cache> {
     /// computed: a prompt continues only from a snapshot of its own mode.
     ablated: bool,
     cache: C,
+    /// The DFlash draft's context when the snapshot was taken during a
+    /// DFlash prefill: a request that continues from the snapshot drafts
+    /// with the window before it, as the request that stored it did, instead
+    /// of from an empty context. Acceptance only, never output. Sharing the
+    /// arrays, it holds at most the draft's window (2048 positions).
+    draft: Option<DflashCache>,
 }
 
 impl<C> PrefixSnapshot<C> {
@@ -1053,6 +1059,7 @@ impl ModelGraph {
         splits: &[usize],
         kind: SnapKind,
         usage: PrefixUse,
+        draft: Option<DflashCache>,
     ) {
         if !self.prefix_enabled || tokens.is_empty() || usage == PrefixUse::ReadOnly {
             return;
@@ -1060,6 +1067,7 @@ impl ModelGraph {
         let Ok(cache) = self.cache.try_clone() else {
             return;
         };
+        let draft = draft.filter(|d| d.len == tokens.len());
         store_for_request(
             &mut self.prefix,
             &mut self.tombs,
@@ -1070,6 +1078,7 @@ impl ModelGraph {
                 tip: kind == SnapKind::Tip,
                 ablated: self.ablation_on,
                 cache,
+                draft,
             },
             self.prefix_budget,
             self.prefix_slots,
@@ -1175,6 +1184,7 @@ impl ModelGraph {
         let mut prefix_len = 0usize;
         let mut done = false;
         let mut source = "none";
+        let mut hit_draft: Option<DflashCache> = None;
         let mut hit_kind = HitKind::None;
         let (store_snapshots, store_tokens) = (
             self.prefix.len(),
@@ -1194,6 +1204,7 @@ impl ModelGraph {
                 self.touch_prefix(i);
                 let snap = self.prefix.last().expect("touched");
                 self.cache = snap.cache.try_clone()?;
+                hit_draft = snap.draft.clone();
                 prefix_len = snap.tokens.len();
                 hit_kind = snap.kind().hit_kind();
                 self.prefix_hit = prefix_len;
@@ -1208,7 +1219,9 @@ impl ModelGraph {
                 } else {
                     SnapKind::at(&plan, len)
                 };
-                self.remember_prefix(&tokens[..len], plan.splits_below(len), kind, usage);
+                // The disk keeps no draft context.
+                hit_draft = None;
+                self.remember_prefix(&tokens[..len], plan.splits_below(len), kind, usage, None);
                 hit_kind = HitKind::Disk;
                 done = true;
                 source = "disk";
@@ -1249,7 +1262,7 @@ impl ModelGraph {
             self.prefix_hit = 0;
         }
         if let Some(d) = dflash_of(&mut self.rounds, capture) {
-            d.start_prefill(tokens, if done { prefix_len } else { 0 });
+            d.start_prefill_from(tokens, if done { prefix_len } else { 0 }, hit_draft);
         }
         // Reserve full-attention KV for the whole prompt plus decode headroom
         // once: prefill chunks then write in place instead of growing (and
@@ -1346,7 +1359,8 @@ impl ModelGraph {
                 let snapshot = if plan.snapshot_after(&chunk, self.prefix_every) {
                     let s0 = t0.map(|_| Instant::now());
                     let kind = SnapKind::at(&plan, at);
-                    self.remember_prefix(&tokens[..at], plan.splits_below(at), kind, usage);
+                    let draft = dflash_of(&mut self.rounds, capture).map(|d| d.context().clone());
+                    self.remember_prefix(&tokens[..at], plan.splits_below(at), kind, usage, draft);
                     s0.map(|s0| (at, self.snapshot_bytes(at), ms_since(s0)))
                 } else {
                     None
@@ -2570,6 +2584,7 @@ mod tests {
             tip: true,
             ablated,
             cache: (),
+            draft: None,
         }
     }
 
@@ -2760,6 +2775,7 @@ mod tests {
                         tip: kind == SnapKind::Tip,
                         ablated: false,
                         cache: (),
+                        draft: None,
                     };
                     if self.legacy {
                         store_snapshot_with(

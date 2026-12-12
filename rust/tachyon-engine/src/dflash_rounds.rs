@@ -567,6 +567,12 @@ impl DflashRounds {
         self.ready
     }
 
+    /// The draft's context (a cheap clone), for a prefix snapshot taken
+    /// between prefill pieces, when it covers the target's positions.
+    pub fn context(&self) -> &DflashCache {
+        &self.cache
+    }
+
     pub fn stop(&mut self) {
         self.ready = false;
         self.last = None;
@@ -640,8 +646,18 @@ impl DflashRounds {
     /// positions prefilled from here (its attention reads at most its
     /// window anyway), which costs acceptance, never output.
     pub fn start_prefill(&mut self, tokens: &[u32], at: usize) {
+        self.start_prefill_from(tokens, at, None);
+    }
+
+    /// [`Self::start_prefill`] with the draft's context as it was when the
+    /// restored snapshot was taken (`context`, if it covers exactly `at`
+    /// positions): the first rounds see the window before `at` too.
+    pub fn start_prefill_from(&mut self, tokens: &[u32], at: usize, context: Option<DflashCache>) {
         self.stop_all();
-        self.cache = self.draft.new_cache_at(at);
+        self.cache = match context {
+            Some(c) if c.len == at => c,
+            _ => self.draft.new_cache_at(at),
+        };
         self.pending.clear();
         self.pending_rows = 0;
         self.policy.reset(tokens);

@@ -593,6 +593,10 @@ struct Selector {
 
 /// The draft's context keys and values: every committed position from
 /// `start` to `len - 1`, per draft layer `[1, kv_heads, len - start, head_dim]`.
+///
+/// A clone shares the arrays: they are never written in place (appends
+/// concatenate, trims slice), so a clone kept aside stays as it was.
+#[derive(Clone)]
 pub struct DflashCache {
     keys: Vec<Option<MlxArray>>,
     values: Vec<Option<MlxArray>>,
