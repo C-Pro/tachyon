@@ -3,9 +3,10 @@
 //! A family is the checkpoint architecture it claims, the parser that reads
 //! its `config.json`, the loader that materializes it, the renderer that
 //! builds its chat prompt, and the golden files that pin it. A new family is
-//! one entry in [`FAMILIES`]; the shared test in
-//! `tests/family.rs` runs every entry's template cases and golden logits, so
-//! registering is all it takes to be tested.
+//! one entry in [`FAMILIES`] (and the other places `docs/ADDING-A-MODEL.md`
+//! lists); the shared test in `tests/family.rs` runs every entry's template
+//! cases and golden logits, and fails when a family is missing from
+//! [`FAMILIES`].
 //!
 //! See `docs/ADDING-A-MODEL.md` for the capture commands and tolerances.
 
@@ -38,6 +39,8 @@ pub struct Tolerances {
     /// many logits of the reference top-1; `0.0` means the same id.
     pub argmax_margin: f32,
     /// Minimum expert agreement, when the golden capture records routing.
+    /// The shared test has no routing hook and does not read it; the family's
+    /// own parity test does.
     pub expert_agreement: Option<f64>,
     /// Minimum fraction of teacher-forced greedy tokens that match.
     pub greedy: f64,
@@ -95,9 +98,8 @@ pub struct Family {
     pub id: &'static str,
     /// Environment variable that opts the checkpoint-loading tests in.
     pub run_env: &'static str,
-    /// Environment variable that overrides the checkpoint directory.
-    pub checkpoint_env: &'static str,
-    /// The default checkpoint directory, honoring `checkpoint_env`.
+    /// The default checkpoint directory, honoring the family's override
+    /// environment variable.
     pub default_dir: fn() -> PathBuf,
     /// The chat shape the renderer produces.
     pub template: TemplateFamily,
@@ -128,24 +130,23 @@ impl Family {
         (self.default_dir)()
     }
 
-    /// One golden file of this family.
-    pub fn golden_path(&self, name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(self.golden_dir)
-            .join(name)
+    /// One golden file of this family. `root` is the crate directory; the
+    /// caller supplies it so no build path is compiled into the library.
+    pub fn golden_path(&self, root: &Path, name: &str) -> PathBuf {
+        root.join(self.golden_dir).join(name)
     }
 
     /// Parse `config.json` from the golden checkpoint.
-    pub fn golden_config(&self) -> Result<Geometry, String> {
-        let path = self.golden_path(self.config);
+    pub fn golden_config(&self, root: &Path) -> Result<Geometry, String> {
+        let path = self.golden_path(root, self.config);
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         (self.parse_config)(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Read the family's [`GoldenLogits`].
-    pub fn goldens(&self) -> Result<GoldenLogits, String> {
-        let path = self.golden_path(self.logits);
+    pub fn goldens(&self, root: &Path) -> Result<GoldenLogits, String> {
+        let path = self.golden_path(root, self.logits);
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         parse_goldens(&text).map_err(|e| format!("{}: {e}", path.display()))

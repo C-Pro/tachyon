@@ -1,22 +1,25 @@
 //! Shared contract test for every registered model family.
 //!
 //! The template cases and the golden config/logits schema run always; the
-//! golden logits run when the family's checkpoint is present and its
-//! `TACHYON_RUN_*` environment variable is `1` (the Qwen4 checkpoint is
-//! 32 GB, ZAYA's 19 GB; run one process at a time).
+//! golden logits run when the family's `TACHYON_RUN_*` environment variable
+//! is `1` (the Qwen4 checkpoint is 32 GB, ZAYA's 19 GB; run one process at a
+//! time). With the variable set, a missing checkpoint or loader fails the
+//! test; only an unset variable skips it.
+
+use std::path::Path;
 
 use serde_json::Value;
-#[cfg(feature = "mlx")]
-use tachyon_model::family::GoldenRow;
-use tachyon_model::family::{FAMILIES, Family};
+use tachyon_core::architecture::Architecture;
+use tachyon_model::family::{FAMILIES, Family, GoldenRow};
+
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 fn read_json(family: &Family, name: &str) -> Value {
-    let path = family.golden_path(name);
+    let path = family.golden_path(Path::new(ROOT), name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-#[cfg(feature = "mlx")]
 fn argmax(values: &[f32]) -> usize {
     let mut best = 0usize;
     for (i, &v) in values.iter().enumerate() {
@@ -25,6 +28,34 @@ fn argmax(values: &[f32]) -> usize {
         }
     }
     best
+}
+
+/// Fails to compile when an `Architecture` variant is added without being
+/// listed here, which is the prompt to extend `Architecture::ALL` as well.
+fn listed_in_all(architecture: Architecture) -> bool {
+    match architecture {
+        Architecture::Qwen4 | Architecture::Zaya => Architecture::ALL.contains(&architecture),
+    }
+}
+
+#[test]
+fn families_cover_every_architecture_exactly_once() {
+    for architecture in Architecture::ALL {
+        assert!(listed_in_all(architecture), "{architecture:?} not in ALL");
+        let entries = FAMILIES
+            .iter()
+            .filter(|f| f.architecture == architecture)
+            .count();
+        assert_eq!(
+            entries, 1,
+            "{architecture:?} has {entries} FAMILIES entries"
+        );
+    }
+    assert_eq!(FAMILIES.len(), Architecture::ALL.len());
+    let mut ids: Vec<_> = FAMILIES.iter().map(|f| f.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), FAMILIES.len(), "duplicate family ids");
 }
 
 #[test]
@@ -56,13 +87,17 @@ fn every_family_parses_its_golden_checkpoint() {
             "{}: architecture names",
             family.id
         );
-        let geometry = family.golden_config().unwrap_or_else(|e| panic!("{e}"));
+        let geometry = family
+            .golden_config(Path::new(ROOT))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(family.id, family.architecture.id());
         assert!(geometry.vocab > 0 && geometry.layers > 0 && geometry.hidden > 0);
         assert!(geometry.top_k > 0 && geometry.experts >= geometry.top_k);
         assert!(!geometry.eos.is_empty());
 
-        let goldens = family.goldens().unwrap_or_else(|e| panic!("{e}"));
+        let goldens = family
+            .goldens(Path::new(ROOT))
+            .unwrap_or_else(|e| panic!("{e}"));
         let vocab = geometry.vocab;
         for (label, ids) in [
             ("prompt_ids", &goldens.prompt_ids),
@@ -93,7 +128,6 @@ fn every_family_parses_its_golden_checkpoint() {
     }
 }
 
-#[cfg(feature = "mlx")]
 fn logsumexp(values: &[f32]) -> f64 {
     let peak = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     peak + values
@@ -103,51 +137,98 @@ fn logsumexp(values: &[f32]) -> f64 {
         .ln()
 }
 
-#[cfg(feature = "mlx")]
-fn check_row(family: &Family, row: &GoldenRow, ours: &[f32], margin: f32, logit: Option<f32>) {
+/// Compare one row of our logits with the reference: the argmax must be one
+/// of the reference top-k within `margin` of its top-1, and the top-k logits
+/// within `logit` when the family has a bound. Returns a log line.
+fn check_row(
+    id: &str,
+    row: &GoldenRow,
+    ours: &[f32],
+    margin: f32,
+    logit: Option<f32>,
+) -> Result<String, String> {
     let picked = argmax(ours);
     let top = row.logits[0];
     let accepted = row
         .ids
         .iter()
         .zip(&row.logits)
-        .any(|(&id, &value)| id as usize == picked && top - value <= margin);
-    assert!(
-        accepted,
-        "{} pos {}: argmax {picked} is not within {margin} of the reference top-1 {}",
-        family.id, row.pos, row.ids[0]
-    );
+        .any(|(&token, &value)| token as usize == picked && top - value <= margin);
+    if !accepted {
+        return Err(format!(
+            "{id} pos {}: argmax {picked} is not within {margin} of the reference top-1 {}",
+            row.pos, row.ids[0]
+        ));
+    }
     let worst = row
         .ids
         .iter()
         .zip(&row.logits)
-        .map(|(&id, &value)| (ours[id as usize] - value).abs())
+        .map(|(&token, &value)| (ours[token as usize] - value).abs())
         .fold(0f32, f32::max);
-    if let Some(limit) = logit {
-        assert!(
-            worst <= limit,
-            "{} pos {}: top-{} logit drift {worst} > {limit}",
-            family.id,
+    if let Some(limit) = logit
+        && worst > limit
+    {
+        return Err(format!(
+            "{id} pos {}: top-{} logit drift {worst} > {limit}",
             row.pos,
             row.ids.len()
-        );
+        ));
     }
-    eprintln!(
-        "{} pos {}: argmax {} vs reference {}; top-{} max |dlogit| {worst:.4}",
-        family.id,
+    let mut line = format!(
+        "{id} pos {}: argmax {picked} vs reference {}; top-{} max |dlogit| {worst:.4}",
         row.pos,
-        picked,
         row.ids[0],
         row.ids.len()
     );
     if let Some(want) = row.logsumexp {
-        eprintln!(
-            "{} pos {}: logsumexp diff {:.4}",
-            family.id,
-            row.pos,
+        line.push_str(&format!(
+            "; logsumexp diff {:.4}",
             (logsumexp(ours) - want).abs()
-        );
+        ));
     }
+    Ok(line)
+}
+
+fn synthetic_row() -> (GoldenRow, Vec<f32>) {
+    let row = GoldenRow {
+        pos: 3,
+        ids: vec![2, 0, 4],
+        logits: vec![5.0, 4.5, 1.0],
+        logsumexp: None,
+    };
+    (row, vec![4.5, 0.0, 5.0, 0.0, 1.0])
+}
+
+#[test]
+fn check_row_gates_argmax_and_logit_drift() {
+    let (row, ours) = synthetic_row();
+    check_row("t", &row, &ours, 0.0, Some(1e-6)).unwrap();
+
+    // Token 0 wins: outside a zero margin, inside a 0.5 margin of the top-1.
+    let mut flipped = ours.clone();
+    flipped[0] = 5.1;
+    assert!(check_row("t", &row, &flipped, 0.0, None).is_err());
+    check_row("t", &row, &flipped, 0.5, None).unwrap();
+
+    // An argmax outside the reference top-k is never accepted.
+    let mut stray = ours.clone();
+    stray[1] = 9.0;
+    assert!(check_row("t", &row, &stray, 100.0, None).is_err());
+
+    // Drift gates only when the family has a bound.
+    let mut drifted = ours.clone();
+    drifted[4] = 1.5;
+    assert!(check_row("t", &row, &drifted, 0.0, Some(0.1)).is_err());
+    check_row("t", &row, &drifted, 0.0, None).unwrap();
+}
+
+#[test]
+fn check_row_reports_logsumexp_when_recorded() {
+    let (mut row, ours) = synthetic_row();
+    row.logsumexp = Some(logsumexp(&ours));
+    let line = check_row("t", &row, &ours, 0.0, None).unwrap();
+    assert!(line.contains("logsumexp diff 0.0000"), "{line}");
 }
 
 #[cfg(feature = "mlx")]
@@ -161,20 +242,31 @@ fn every_family_matches_its_golden_logits() {
             );
             continue;
         }
+        // The variable is an explicit opt-in: a missing piece is a failure,
+        // not a skip.
         let dir = family.checkpoint_dir();
-        if !dir.join("model.safetensors.index.json").is_file() {
-            eprintln!("{}: skipped, no checkpoint at {}", family.id, dir.display());
-            continue;
-        }
-        let Some(load) = family.load else {
-            eprintln!("{}: skipped, no loader in this build", family.id);
-            continue;
-        };
+        assert!(
+            dir.join("model.safetensors.index.json").is_file(),
+            "{}: {}=1 but no checkpoint at {}",
+            family.id,
+            family.run_env,
+            dir.display()
+        );
+        let load = family.load.unwrap_or_else(|| {
+            panic!(
+                "{}: {}=1 but no loader in this build",
+                family.id, family.run_env
+            )
+        });
         let mut model = load(&dir).unwrap_or_else(|e| panic!("{}: load: {e}", family.id));
         let tol = (family.tolerances)(model.bits());
-        let geometry = family.golden_config().unwrap_or_else(|e| panic!("{e}"));
+        let geometry = family
+            .golden_config(Path::new(ROOT))
+            .unwrap_or_else(|e| panic!("{e}"));
         let vocab = geometry.vocab;
-        let goldens = family.goldens().unwrap_or_else(|e| panic!("{e}"));
+        let goldens = family
+            .goldens(Path::new(ROOT))
+            .unwrap_or_else(|e| panic!("{e}"));
 
         let rows = model
             .prefill(&goldens.logits_ids)
@@ -187,13 +279,15 @@ fn every_family_matches_its_golden_logits() {
         );
         for row in &goldens.rows {
             let start = row.pos * vocab;
-            check_row(
-                family,
+            let line = check_row(
+                family.id,
                 row,
                 &rows[start..start + vocab],
                 tol.argmax_margin,
                 tol.logit,
-            );
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            eprintln!("{line}");
         }
 
         let first = model

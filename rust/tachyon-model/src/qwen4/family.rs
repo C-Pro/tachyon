@@ -14,7 +14,6 @@ pub const FAMILY: Family = Family {
     architecture: Architecture::Qwen4,
     id: "qwen4",
     run_env: "TACHYON_RUN_QWEN4",
-    checkpoint_env: "TACHYON_QWEN4_DIR",
     default_dir: crate::default_checkpoint_dir,
     template: TemplateFamily::Qwen,
     golden_dir: "src/qwen4/golden",

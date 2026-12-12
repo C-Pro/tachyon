@@ -2,9 +2,11 @@
 
 A model family is one entry in the registry at
 `rust/tachyon-model/src/family.rs` plus the per-family module that fills it.
-Registering a family is all it takes to be covered by the shared contract
-test (`rust/tachyon-model/tests/family.rs`): it renders that family's
-template cases and compares its golden logits against the reference capture.
+An entry in `FAMILIES` is what puts a family under the shared contract test
+(`rust/tachyon-model/tests/family.rs`): it renders that family's template
+cases and compares its golden logits against the reference capture. The test
+fails when an `Architecture` variant has no entry, but it does not wire the
+family into serving; the checklist below lists every place that does.
 
 ## What a family brings
 
@@ -25,9 +27,12 @@ checkpoints before any weights are read; the registry keys off the same
 
 ## Checklist
 
-1. Add the `Architecture` variant and its `names()` aliases. A checkpoint's
-   `config.json` `architectures` list must match one family only; `model_type`
-   is not a fallback.
+1. Add the `Architecture` variant to `rust/tachyon-core/src/architecture.rs`
+   with its `names()` aliases and `id()`, and to `Architecture::ALL`. Add it
+   to the backend lists `MLX` and, when the portable, torch or mesh backends
+   serve it, `QWEN4` (`identify` looks names up in `MLX`, so a family missing
+   there is never recognized). A checkpoint's `config.json` `architectures`
+   list must match one family only; `model_type` is not a fallback.
 2. Parse the config and return `Geometry` (vocab, hidden, layers, experts,
    top-k, EOS ids). Reject variants the graph does not implement.
 3. Implement `ParityModel` for the loaded model: `prefill` returns every row
@@ -35,8 +40,16 @@ checkpoints before any weights are read; the registry keys off the same
    reports the load precision.
 4. Point the registry's `render` at the family's renderer and
    `template` at the right `TemplateFamily`.
-5. Capture the three golden files (commands below).
-6. Run `cargo test -p tachyon-model --test family`; the template and config
+5. Append the family's `FAMILY` to `FAMILIES` in
+   `rust/tachyon-model/src/family.rs`.
+6. Add the match arm for the new variant where `serve` picks a loader
+   (`load_backend` in `rust/tachyon-cli/src/main.rs`) and, if the desktop
+   app should list it, the arms in `rust/tachyon-desktop/src/caches.rs`
+   (which cache checkpoints count as usable); the compiler flags the
+   exhaustive matches, and `rust/tachyon-desktop/src/catalog.rs` follows the
+   core lists from step 1.
+7. Capture the three golden files (commands below).
+8. Run `cargo test -p tachyon-model --test family`; the template and config
    cases run without a checkpoint.
 
 ## Capturing the goldens
@@ -99,12 +112,16 @@ reference has a measured bound, and the teacher-forced greedy agreement.
 `Tolerances` in `src/<family>/family.rs` holds the values; `docs/ZAYA.md`
 records the measurements they come from.
 
-| family | load | argmax margin | expert agreement | greedy | top-k logit drift |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4 | 4-bit affine checkpoint (the oracle) | 0.0 | n/a | 1.0 | <= 1e-3 |
-| ZAYA | bf16 | 0.0 | >= 0.98 | 1.0 | logged, not gated |
-| ZAYA | 8-bit | 0.5 | >= 0.95 | >= 0.9 | logged, not gated |
-| ZAYA | 4-bit | 1.5 | >= 0.85 | >= 0.75 | logged, not gated |
+| family | load | argmax margin | greedy | top-k logit drift |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4 | 4-bit affine checkpoint (the oracle) | 0.0 | 1.0 | <= 1e-3 |
+| ZAYA | bf16 | 0.0 | 1.0 | logged, not gated |
+| ZAYA | 8-bit | 0.5 | >= 0.9 | logged, not gated |
+| ZAYA | 4-bit | 1.5 | >= 0.75 | logged, not gated |
+
+ZAYA also records a minimum expert agreement (>= 0.98 bf16, >= 0.95 8-bit,
+>= 0.85 4-bit) in `Tolerances`. The shared test has no routing hook and does
+not check it; `src/zaya/tests.rs` gates it from the same values.
 
 The Qwen4 capture and the Rust graph agree exactly on every row; the 1e-3
 bound is the one the existing parity test uses, not slack added here. ZAYA's
@@ -121,4 +138,5 @@ TACHYON_RUN_ZAYA=1 cargo test --release -p tachyon-model --test family -- --test
 
 The checkpoint tests load 32 GB (Qwen4) or 19 GB (ZAYA): one process at a
 time, and `TACHYON_QWEN4_DIR` / `TACHYON_ZAYA_DIR` select another checkpoint
-directory. Without the variable the family is skipped with a note.
+directory. Without the variable the family is skipped with a note; with
+`TACHYON_RUN_*=1` set, a missing checkpoint or loader fails the test.
