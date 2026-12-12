@@ -2106,11 +2106,17 @@ pub async fn poll(app: AppHandle) {
         }
         if tick % 2 == 1 && phase == Phase::Ready && state.server.owns_process() {
             let v = state.server.view();
-            if activity.busy(v.pid, &v.metrics) {
-                state.touch();
-            }
+            let busy = activity.busy(
+                v.pid,
+                &v.metrics,
+                watch::finished_requests(&state.server.clients()),
+            );
             let n = cfg.idle_stop_min;
-            if n > 0 && state.idle_for() >= Duration::from_secs(u64::from(n) * 60) {
+            let due = {
+                let mut last = state.last_activity.lock().unwrap();
+                watch::idle_stop_due(&mut last, Instant::now(), busy, n)
+            };
+            if due {
                 state.server.stop();
                 let again = if front::door_open(&state) {
                     "The next request starts it again."

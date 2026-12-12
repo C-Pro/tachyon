@@ -14,10 +14,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tachyon_serve::{
-    AppState, Metrics, MockBackend, ReasoningEffort, ServerConfig, Thinking, UpstreamConfig,
+    AppState, Backend, CancelToken, GenerateRequest, Metrics, MockBackend, ReasoningEffort, Script,
+    ServerConfig, Thinking, UpstreamConfig,
 };
 use tower::ServiceExt;
 
@@ -312,6 +314,83 @@ async fn metrics_render_backend_trait_values() {
         "text/plain; version=0.0.4; charset=utf-8"
     );
     assert_eq!(sent.body, include_str!("fixtures/metrics.txt"));
+}
+
+/// The queue depth is the number of producers still writing, not a fixed
+/// number: a request leaves the gauge on drop, failure and normal completion.
+#[tokio::test]
+async fn mock_queue_depth_tracks_live_producers() {
+    let mut script = Script::new(["one", "two"]);
+    script.error_after = Some(2);
+    let backend = MockBackend::new().with_capacity(1).with_script(script);
+    let app = common::app_with(backend.clone());
+    let depth = || async {
+        let response = common::get(&app, "/metrics").await;
+        gauge_value(&response.body, "tachyon_queue_depth").unwrap()
+    };
+
+    assert_eq!(depth().await, 0.0, "an idle backend has no queue");
+    let dropped = backend.stream(Default::default()).unwrap();
+    let mut failed = backend.stream(Default::default()).unwrap();
+    assert_eq!(depth().await, 2.0);
+
+    // Neither producer can finish until its receiver drains the bounded channel.
+    drop(dropped);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while backend.metrics().queue_depth != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped request left the queue");
+    assert_eq!(depth().await, 1.0);
+
+    assert!(failed.next().await.unwrap().is_ok());
+    assert!(failed.next().await.unwrap().is_ok());
+    assert!(failed.next().await.unwrap().is_err());
+    assert!(failed.next().await.is_none());
+    assert_eq!(depth().await, 0.0);
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let mut cancelled = backend
+        .stream(GenerateRequest {
+            cancel,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(cancelled.next().await.is_none());
+    assert_eq!(depth().await, 0.0);
+}
+
+/// A mock request is over before any poll of `/metrics` can see it queued, so
+/// the finished-request counter is what shows a client's request happened.
+#[tokio::test]
+async fn mock_requests_show_in_the_finished_counter_not_the_queue() {
+    let app = common::default_app();
+    let body =
+        r#"{"model":"tachyon-mock","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+    let before = common::get(&app, "/metrics").await;
+    assert!(!before.body.contains("tachyon_client_requests_total"));
+
+    let sent = common::post_with(
+        &app,
+        "/v1/chat/completions",
+        body,
+        &[("x-tachyon-client", "phone")],
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK);
+
+    let after = common::get(&app, "/metrics").await;
+    assert_eq!(gauge_value(&after.body, "tachyon_queue_depth"), Some(0.0));
+    assert!(
+        after
+            .body
+            .contains("tachyon_client_requests_total{client=\"phone\"} 1\n"),
+        "{}",
+        after.body
+    );
 }
 
 fn gauge_value(body: &str, name: &str) -> Option<f64> {
