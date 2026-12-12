@@ -235,6 +235,37 @@ pub fn attention(a: &Attention<'_>, out: &mut [f32]) {
     }
 }
 
+// Match dot's eight independent sums. Each pass consumes the updated
+// values immediately instead of streaming the recurrent state twice.
+#[inline]
+fn gdn_row(
+    row: &mut [f32; 128],
+    key: &[f32; 128],
+    query: &[f32; 128],
+    v: f32,
+    decay: f32,
+    beta: f32,
+) -> f32 {
+    let mut acc = [0.; 8];
+    for base in 0..16 {
+        for (j, total) in acc.iter_mut().enumerate() {
+            let i = base * 8 + j;
+            row[i] *= decay;
+            *total += row[i] * key[i];
+        }
+    }
+    let delta = (v - acc.iter().sum::<f32>()) * beta;
+    let mut out = [0.; 8];
+    for base in 0..16 {
+        for (j, total) in out.iter_mut().enumerate() {
+            let i = base * 8 + j;
+            row[i] += delta * key[i];
+            *total += row[i] * query[i];
+        }
+    }
+    out.iter().sum()
+}
+
 pub fn gdn(g: Gdn<'_>) {
     let Gdn {
         state,
@@ -267,6 +298,14 @@ pub fn gdn(g: Gdn<'_>) {
             let qv = &qt[kh * k_dim..(kh + 1) * k_dim];
             let gt = decay[t * v_heads + h];
             let bt = beta[t * v_heads + h];
+            if k_dim == 128 {
+                let key = kv.try_into().unwrap();
+                let query = qv.try_into().unwrap();
+                for (i, row) in s.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                    o[i] = gdn_row(row, key, query, vt[h * v_dim + i], gt, bt);
+                }
+                return;
+            }
             for (i, row) in s.chunks_exact_mut(k_dim).enumerate() {
                 for x in row.iter_mut() {
                     *x *= gt;
@@ -729,6 +768,30 @@ pub fn moe_routed(
 #[cfg(test)]
 mod gdn_tests {
     use super::*;
+
+    #[test]
+    fn fused_row_matches_repeated_decay_update_and_dot() {
+        let values = |seed: usize| {
+            std::array::from_fn::<f32, 128, _>(|i| ((i * seed) % 139) as f32 / 301. - 0.21)
+        };
+        let mut expected = values(31);
+        let mut actual = expected;
+        for t in 1..=32 {
+            let key = values(7 * t);
+            let query = values(13 * t);
+            let v = t as f32 / 53.;
+            for x in &mut expected {
+                *x *= 0.98;
+            }
+            let delta = (v - dot(&expected, &key)) * 0.35;
+            for (x, k) in expected.iter_mut().zip(key) {
+                *x += delta * k;
+            }
+            let y = gdn_row(&mut actual, &key, &query, v, 0.98, 0.35);
+            assert_eq!(actual, expected);
+            assert_eq!(y, dot(&expected, &query));
+        }
+    }
 
     #[test]
     fn value_head_order_survives_recurrent_updates() {
