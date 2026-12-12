@@ -537,9 +537,7 @@ impl Device for Host {
 
     fn experts(&mut self, bank: ExpertBank) -> Result<ExpertBank, Error> {
         let all = || bank.gate.iter().chain(&bank.up).chain(&bank.down);
-        for w in all() {
-            self.kernels.prepare(w)?;
-        }
+        self.kernels.prepare_experts(&bank)?;
         if self.prefetch.is_some() {
             // A step reads a few experts of 256, each prefetched whole: a
             // fault should not also read the neighbouring experts around it.

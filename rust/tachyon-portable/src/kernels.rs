@@ -160,6 +160,14 @@ pub trait Kernels: Send + Sync {
         Ok(())
     }
 
+    /// Prepare a routed layer, preserving the per-matrix hook for CPU kernels.
+    fn prepare_experts(&mut self, bank: &crate::device::ExpertBank) -> Result<(), Error> {
+        for w in bank.gate.iter().chain(&bank.up).chain(&bank.down) {
+            self.prepare(w)?;
+        }
+        Ok(())
+    }
+
     /// `y[r] = W x[r]` for `rows` rows: `x: [rows, w.cols]`, `y: [rows, w.rows]`.
     fn linear(&self, w: &Linear, x: &[f32], rows: usize, y: &mut [f32]) -> Result<(), Error> {
         reference::linear(w, x, rows, y);
