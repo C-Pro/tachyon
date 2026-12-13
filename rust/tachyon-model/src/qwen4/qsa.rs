@@ -165,6 +165,177 @@ impl Indexer {
         offset: usize,
         fused: bool,
     ) -> R<Option<Selection>> {
+        self.select_keys(x, b, s, cache, offset, fused, None)
+    }
+
+    /// [`Indexer::select`] of `s` verification rows at once (`x`
+    /// `[1, s, hidden]`): the multi-position selection, not each row's decode
+    /// selection, so its picks can round differently from a decode step's.
+    /// Also returns the indexer cache as of each row but the last, the
+    /// rollback marks: the last `r - 1` raw keys up to the row and a view of
+    /// the complete blocks, the rows a one-row update would have left.
+    pub(crate) fn select_marked(
+        &self,
+        x: &MlxArray,
+        s: usize,
+        cache: &mut IndexerCache,
+        offset: usize,
+    ) -> R<(Option<Selection>, Vec<IndexerCache>)> {
+        let (r, d) = (self.ratio, self.head_dim as i32);
+        let len0 = cache.len;
+        let held = cache.tail.as_ref().map_or(0, |t| t.shape()[1]);
+        let mut keys = None;
+        let sel = self.select_keys(
+            x,
+            1,
+            s,
+            cache,
+            offset,
+            fused_select_enabled(),
+            Some(&mut keys),
+        )?;
+        let keys = keys.ok_or_else(|| Error::Mlx("the indexer update kept no keys".into()))?;
+        let mut marks = Vec::with_capacity(s.saturating_sub(1));
+        for i in 0..s.saturating_sub(1) {
+            let len = len0 + i + 1;
+            let tail = if r > 1 {
+                let upto = keys.slice(&[0, 0, 0], &[1, (held + i + 1) as i32, d], &[1, 1, 1])?;
+                Some(keep_last(&upto, r - 1)?)
+            } else {
+                None
+            };
+            let blocks = match &cache.blocks {
+                Some(all) if len / r > 0 => {
+                    Some(all.slice(&[0, 0, 0], &[1, (len / r) as i32, d], &[1, 1, 1])?)
+                }
+                _ => None,
+            };
+            marks.push(IndexerCache { tail, blocks, len });
+        }
+        Ok((sel, marks))
+    }
+
+    /// [`Indexer::select`] of `s` verification rows (`b` = 1), every row with
+    /// the bits of its own one-position call in order, the decode step's
+    /// selection: `qk` `[1, s, (H + 1) D]` is the indexer projection of the
+    /// rows, each with the one-row bits. The cache update, the query prep and
+    /// the block scores run once for all rows; each row then picks from its
+    /// own complete blocks with the decode kernel. Also returns the rollback
+    /// marks of [`Indexer::select_marked`]. `None`, with the cache untouched,
+    /// when a row's one-position call would not take the decode kernels.
+    pub(crate) fn select_rows_exact(
+        &self,
+        qk: &MlxArray,
+        s: usize,
+        cache: &mut IndexerCache,
+        offset: usize,
+    ) -> R<Option<(Vec<Option<Selection>>, Vec<IndexerCache>)>> {
+        let (h, d, r) = (self.n_heads, self.head_dim, self.ratio);
+        let past = |i: usize| offset + i + 1 > self.budget;
+        if s == 0
+            || cache.len != offset
+            || h != 4
+            || d != 128
+            || dtype_of(qk)? != DType::BF16
+            || qk.shape() != [1, s, (h + 1) * d]
+            || !fused_select_enabled()
+            || !fused_scores_enabled()
+            || (0..s).filter(|&i| past(i)).any(|i| {
+                let n = (offset + i + 1) / r;
+                !decode_select_supports(n, self.block_topk.min(n))
+            })
+        {
+            return Ok(None);
+        }
+        let len0 = cache.len;
+        let held = cache.tail.as_ref().map_or(0, |t| t.shape()[1]);
+        let si = s as i32;
+        let split = (h * d) as i32;
+        let q = reshape(
+            &qk.slice(&[0, 0, 0], &[1, si, split], &[1, 1, 1])?,
+            &[1, s, h, d],
+        )?;
+        let raw_k = qk.slice(&[0, 0, split], &[1, si, split + d as i32], &[1, 1, 1])?;
+        let raw_k = reshape(&raw_k, &[1, s, d])?;
+        let keys = self.update_cache(&raw_k, 1, s, cache)?;
+
+        let di = d as i32;
+        let mut marks = Vec::with_capacity(s - 1);
+        for i in 0..s - 1 {
+            let len = len0 + i + 1;
+            let tail = if r > 1 {
+                let upto = keys.slice(&[0, 0, 0], &[1, (held + i + 1) as i32, di], &[1, 1, 1])?;
+                Some(keep_last(&upto, r - 1)?)
+            } else {
+                None
+            };
+            let blocks = match &cache.blocks {
+                Some(all) if len / r > 0 => {
+                    Some(all.slice(&[0, 0, 0], &[1, (len / r) as i32, di], &[1, 1, 1])?)
+                }
+                _ => None,
+            };
+            marks.push(IndexerCache { tail, blocks, len });
+        }
+
+        let mut sels: Vec<Option<Selection>> = (0..s).map(|_| None).collect();
+        let first = (0..s).find(|&i| past(i));
+        if let Some(first) = first {
+            let block_keys = cache
+                .blocks
+                .as_ref()
+                .ok_or_else(|| Error::Mlx("indexer cache has no block keys".into()))?;
+            let n_max = (offset + s) / r;
+            // One position's prep per row (RoPE at its own position), then
+            // the rows as the batch of the scores kernel over shared keys.
+            let q = self
+                .q_norm
+                .forward(&q)?
+                .transpose(&[0, 2, 1, 3])?
+                .rope(
+                    self.rope_dim as i32,
+                    false,
+                    Some(self.rope_theta),
+                    1.0,
+                    offset as i32,
+                )?
+                .astype(DType::F32)?
+                .transpose(&[2, 1, 0, 3])?;
+            let denom = (d as f64).sqrt() as f32;
+            let scores = fused_scores_shared(&q, block_keys, s, n_max, d, denom)?
+                .ok_or_else(|| Error::Mlx("QSA rows: the scores kernel refused".into()))?;
+            for (i, sel) in sels.iter_mut().enumerate().skip(first) {
+                let kv_len = offset + i + 1;
+                let n = kv_len / r;
+                let row = scores
+                    .slice(&[i as i32, 0, 0], &[i as i32 + 1, 1, n as i32], &[1, 1, 1])?
+                    .contiguous()?;
+                *sel = Some(decode_selection(
+                    &row,
+                    1,
+                    n,
+                    self.block_topk.min(n),
+                    r,
+                    kv_len,
+                )?);
+            }
+        }
+        Ok(Some((sels, marks)))
+    }
+
+    /// [`Indexer::select_with`], handing the raw keys the update read
+    /// (the old tail, then the `S` new ones) to `keys_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn select_keys(
+        &self,
+        x: &MlxArray,
+        b: usize,
+        s: usize,
+        cache: &mut IndexerCache,
+        offset: usize,
+        fused: bool,
+        keys_out: Option<&mut Option<MlxArray>>,
+    ) -> R<Option<Selection>> {
         if cache.len != offset {
             return Err(Error::Mlx(format!(
                 "indexer cache holds {} tokens, the attention cache {offset}",
@@ -186,7 +357,10 @@ impl Indexer {
         // One key head (`indexer_kv_heads` is 1).
         let raw_k = qk.slice(&[0, 0, split], &[bi, si, split + d as i32], &[1, 1, 1])?;
         let raw_k = reshape(&raw_k, &[b, s, d])?;
-        self.update_cache(&raw_k, b, s, cache)?;
+        let keys = self.update_cache(&raw_k, b, s, cache)?;
+        if let Some(out) = keys_out {
+            *out = Some(keys);
+        }
         let kv_len = offset + s;
 
         // Every visible token fits in the budget: the causal mask is enough.
@@ -311,14 +485,15 @@ impl Indexer {
 
     /// `QSAIndexer._update_cache` for `raw_k` `[B, S, D]`: each new row gets
     /// the RoPE'd `k_layernorm` of the mean of the `r` rows ending at it; the
-    /// rows that end a block are kept.
+    /// rows that end a block are kept. Returns the raw keys it read: the old
+    /// tail, then `raw_k`.
     fn update_cache(
         &self,
         raw_k: &MlxArray,
         b: usize,
         s: usize,
         cache: &mut IndexerCache,
-    ) -> R<()> {
+    ) -> R<MlxArray> {
         let (d, r) = (self.head_dim, self.ratio);
         let n_prev = cache.len;
         let dtype = dtype_of(raw_k)?;
@@ -369,7 +544,7 @@ impl Indexer {
             None
         };
         cache.len = n_prev + s;
-        Ok(())
+        Ok(keys)
     }
 }
 
@@ -555,10 +730,38 @@ fn fused_scores(
     d: usize,
     denom: f32,
 ) -> R<Option<MlxArray>> {
+    scores_kernel(q, block_keys, b, n, d, denom, false)
+}
+
+/// [`fused_scores`] of `b` one-position queries over the same `block_keys`
+/// `[1, n, 128]`: a column of row `i` has the bits a one-position call over
+/// any prefix of the blocks holding that column gives (columns are
+/// independent).
+fn fused_scores_shared(
+    q: &MlxArray,
+    block_keys: &MlxArray,
+    b: usize,
+    n: usize,
+    d: usize,
+    denom: f32,
+) -> R<Option<MlxArray>> {
+    scores_kernel(q, block_keys, b, n, d, denom, true)
+}
+
+fn scores_kernel(
+    q: &MlxArray,
+    block_keys: &MlxArray,
+    b: usize,
+    n: usize,
+    d: usize,
+    denom: f32,
+    shared: bool,
+) -> R<Option<MlxArray>> {
     let qs = q.shape();
+    let key_batch = if shared { 1 } else { b };
     if d != 128
         || qs != [b, 4, 1, d]
-        || block_keys.shape() != [b, n, d]
+        || block_keys.shape() != [key_batch, n, d]
         || dtype_of(block_keys)? != DType::BF16
         || dtype_of(q)? != DType::F32
         || n == 0
@@ -567,12 +770,11 @@ fn fused_scores(
     }
     let q = q.contiguous()?;
     let keys = block_keys.contiguous()?;
-    let params: Vec<u8> = n
+    let params: Vec<u8> = (n as u32)
         .to_le_bytes()
-        .iter()
-        .take(4)
-        .copied()
+        .into_iter()
         .chain(denom.to_le_bytes())
+        .chain(u32::from(shared).to_le_bytes())
         .collect();
     let groups = n.div_ceil(SCORES_SGS * 8);
     let out = SCORES_KERNEL.with(|cell| -> R<Vec<MlxArray>> {

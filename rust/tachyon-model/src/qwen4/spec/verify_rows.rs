@@ -888,7 +888,11 @@ impl Attention {
     /// after each row but the last goes to `before` as a mark.
     ///
     /// With the QSA indexer every row selects over the indexer cache as of
-    /// that row and past the key budget attends over its picked keys.
+    /// that row and past the key budget attends over its picked keys: the
+    /// update, the query prep and the scores run once for all rows, each row
+    /// picks with the decode kernel ([`crate::qwen4::qsa::Indexer::select_rows_exact`]).
+    /// With `TACHYON_VERIFY_EXACT=0` the rows select at once and attend in
+    /// one sparse kernel, as prefill does.
     fn forward_verify(
         &self,
         rk: &RowKernels,
@@ -900,12 +904,25 @@ impl Attention {
         let rows = rk.rows;
         let mut index_before: Vec<IndexerCache> = Vec::new();
         let mut sels: Vec<Option<crate::qwen4::qsa::Selection>> = Vec::new();
-        if let Some(indexer) = &self.indexer {
-            for i in 0..rows {
-                let xi = row_of(x, i)?.contiguous()?;
-                sels.push(indexer.select(&xi, 1, 1, &mut kv.indexer, offset + i)?);
-                if i + 1 < rows {
-                    index_before.push(kv.indexer.try_clone()?);
+        let mut rows_sel = None;
+        if let Some(indexer) = &self.indexer
+            && mlx_rows()
+        {
+            (rows_sel, index_before) = indexer.select_marked(x, rows, &mut kv.indexer, offset)?;
+        } else if let Some(indexer) = &self.indexer {
+            let qk = linear_rows(rk, &indexer.proj, x)?;
+            if let Some((rows_sels, marks)) =
+                indexer.select_rows_exact(&qk, rows, &mut kv.indexer, offset)?
+            {
+                sels = rows_sels;
+                index_before = marks;
+            } else {
+                for i in 0..rows {
+                    let xi = row_of(x, i)?.contiguous()?;
+                    sels.push(indexer.select(&xi, 1, 1, &mut kv.indexer, offset + i)?);
+                    if i + 1 < rows {
+                        index_before.push(kv.indexer.try_clone()?);
+                    }
                 }
             }
         }
@@ -930,8 +947,8 @@ impl Attention {
         // from growing, as `forward_cached` does, by evaluating it with this
         // attention.
         let deps = kv.indexer.arrays();
-        let keys = if self.indexer.is_some() && !deps.is_empty() && sels.iter().all(Option::is_none)
-        {
+        let unselected = rows_sel.is_none() && sels.iter().all(Option::is_none);
+        let keys = if self.indexer.is_some() && !deps.is_empty() && unselected {
             tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
         } else {
             keys
@@ -944,15 +961,15 @@ impl Attention {
         let mut outs = Vec::with_capacity(rows);
         let batched = mlx_rows() && sels.iter().all(Option::is_none);
         if batched {
-            // `TACHYON_VERIFY_EXACT=0`: one causal-mask attention for all rows.
-            let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
-            outs.push(q.scaled_dot_product_attention(
-                &keys,
-                &values,
-                self.scale,
-                Some(&mask),
-                "",
-            )?);
+            // `TACHYON_VERIFY_EXACT=0`: one attention for all rows, causal
+            // below the key budget, over the picked keys past it.
+            outs.push(match &rows_sel {
+                Some(sel) => crate::qwen4::qsa::attend(&q, &keys, &values, sel, self.scale)?,
+                None => {
+                    let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
+                    q.scaled_dot_product_attention(&keys, &values, self.scale, Some(&mask), "")?
+                }
+            });
         }
         for i in (0..rows).filter(|_| !batched) {
             let n = (offset + i + 1) as i32;

@@ -14,6 +14,7 @@ using namespace metal;
 struct QsaScoreParams {
   uint n;       // blocks
   float denom;  // sqrt(D)
+  uint shared;  // 1: every query reads the same keys [n, D] (rows of one sequence)
 };
 
 constant constexpr uint QS_SGS = 4;  // simdgroups per threadgroup
@@ -44,7 +45,7 @@ tachyon_qsa_scores(
   if (col0 >= p.n) {
     return;
   }
-  const device ushort* kr = keys + size_t(tgid.y) * p.n * QS_D;
+  const device ushort* kr = keys + (p.shared ? size_t(0) : size_t(tgid.y) * p.n * QS_D);
   threadgroup float* kt = kb[simd_gid];
   for (uint i = simd_lid; i < 8 * QS_D; i += 32) {
     const uint c = i / QS_D;
