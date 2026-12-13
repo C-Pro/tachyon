@@ -68,9 +68,17 @@ The desktop app does not carry the engine. It downloads
 
 1. Set the version in `rust/Cargo.toml` (`[workspace.package]`) and
    `rust/tachyon-desktop/Cargo.toml`; the two must match the tag.
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Wait for `release`; review the draft's notes and files.
-4. Publish. `distribute` updates the tap; installed desktop apps see the
+2. Quality gates for every model family the release notes claim (`qwen4`,
+   `zaya`): run the reference pass, the quality run and the soak for each as
+   the "Release checklist" of `docs/QUALITY.md` spells out, then
+   `python3 harness/quality/release_gate.py --claims FAMILIES --reports DIR`
+   must exit 0. A family without passing reports is not claimed. These runs
+   load real checkpoints, so CI does not run them: they run on a quiet
+   maintainer machine, and the reports go to the release review.
+3. `git tag vX.Y.Z && git push origin vX.Y.Z`.
+4. Wait for `release`; review the draft's notes and files, and the reports
+   from step 2.
+5. Publish. `distribute` updates the tap; installed desktop apps see the
    update within a day (Preferences, Updates, Check now: at once).
 
 A tag with a suffix (`v0.2.0-rc.1`) makes a prerelease: it is built and

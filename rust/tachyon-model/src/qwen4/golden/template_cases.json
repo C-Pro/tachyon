@@ -1,0 +1,106 @@
+[
+ {
+  "name": "user_only_high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi there"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "system_effort_off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "2+2?"
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "enable_thinking": false
+  },
+  "text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "effort_low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Prove it."
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "reasoning_effort": "low"
+  },
+  "text": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nProve it.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "multi_turn_reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "assistant",
+    "content": "B",
+    "reasoning_content": "thinking about A"
+   },
+   {
+    "role": "user",
+    "content": "C"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think>thinking about A</think>B<|im_end|>\n<|im_start|>user\nC<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "developer_role",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be exact."
+   },
+   {
+    "role": "user",
+    "content": "1+1?"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe exact.<|im_end|>\n<|im_start|>user\n1+1?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "preserve_thinking_false",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "assistant",
+    "content": "B",
+    "reasoning_content": "old"
+   },
+   {
+    "role": "user",
+    "content": "C"
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "preserve_thinking": false
+  },
+  "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think></think>B<|im_end|>\n<|im_start|>user\nC<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]

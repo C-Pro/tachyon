@@ -112,9 +112,27 @@ pub fn run_sampled_round<T: RoundTarget, D: RoundDraft<T::Aux>>(
     let (width, copy) = match policy.begin(next) {
         Plan::Plain => {
             let penalty = sampler.rows_penalty(&[next]);
-            let (top, aux) = target.plain_topk(next, &params, penalty.as_ref())?;
-            draft.defer(&aux)?;
-            let token = dist_from_topk(&top, &params).sample(sampler.rng().uniform());
+            // Without penalties the target draws the token itself, so a hold
+            // can start the next step before this one is read back.
+            let drawn = match penalty {
+                None => {
+                    let chain = policy.plain_next();
+                    let rng = sampler.rng();
+                    target.plain_drawn(next, &params, &mut || rng.next_u64(), chain)?
+                }
+                Some(_) => None,
+            };
+            let token = match drawn {
+                Some((token, aux)) => {
+                    draft.defer(&aux)?;
+                    token
+                }
+                None => {
+                    let (top, aux) = target.plain_topk(next, &params, penalty.as_ref())?;
+                    draft.defer(&aux)?;
+                    dist_from_topk(&top, &params).sample(sampler.rng().uniform())
+                }
+            };
             sampler.record(&[token]);
             timing.verify += t0.elapsed();
             policy.after_plain(t0.elapsed().as_secs_f64());

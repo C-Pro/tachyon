@@ -89,6 +89,29 @@ pub(crate) struct GdnProj {
     pub a: MlxArray,
 }
 
+/// The four GDN input projections of `x` `[1, positions, hidden]` as
+/// batch-invariant products ([`super::invariant`]), for a decode step and a
+/// verification alike.
+pub(crate) fn gdn_proj_invariant(g: &GatedDeltaNet, x: &MlxArray) -> R<GdnProj> {
+    let positions =
+        x.shape().iter().product::<usize>() / x.shape().last().copied().unwrap_or(1).max(1);
+    let layers = [&g.in_proj_qkv, &g.in_proj_z, &g.in_proj_b, &g.in_proj_a];
+    let quants = layers.map(|l| l.quant());
+    let ys = match super::invariant::qmm_each(&quants, x)? {
+        Some(ys) => ys,
+        None => layers.iter().map(|l| l.forward(x)).collect::<R<Vec<_>>>()?,
+    };
+    let [qkv, z, b, a]: [MlxArray; 4] = ys
+        .try_into()
+        .map_err(|_| Error::Mlx("four gdn projections expected".into()))?;
+    Ok(GdnProj {
+        qkv,
+        z: super::ops::reshape(&z, &[1, positions, g.n_v, g.dv])?,
+        b,
+        a,
+    })
+}
+
 /// What `tachyon_gdn_pre` produces from the projections.
 pub(crate) struct GdnPre {
     pub q: MlxArray,
@@ -471,6 +494,9 @@ impl Fused {
     /// [`Self::gdn_proj`] for one or two positions, `x` `[1, positions,
     /// hidden]`; two positions read the weights once and keep the one-row bits.
     pub fn gdn_proj_rows(&self, g: &GatedDeltaNet, x: &MlxArray, positions: usize) -> R<GdnProj> {
+        if super::invariant::on() {
+            return gdn_proj_invariant(g, x);
+        }
         let rows = g.conv_dim + g.value_dim + 2 * g.n_v;
         let tiles = rows.div_ceil(8) as u32;
         let (qkv, z, b, a) = (&g.in_proj_qkv, &g.in_proj_z, &g.in_proj_b, &g.in_proj_a);
@@ -1107,6 +1133,9 @@ impl Fused {
     /// bits of MLX's one-row `qmv_fast`, and the weights are read once for
     /// both rows.
     pub fn qmv_rows2(&self, l: &QuantLinear, x: &MlxArray) -> R<MlxArray> {
+        if super::invariant::on() {
+            return l.forward(x);
+        }
         let n = l.weight.shape()[0];
         let k = l.weight.shape()[1] * 8;
         let int = |v: usize| (v as i32).to_le_bytes();
@@ -1122,6 +1151,9 @@ impl Fused {
 
     /// The rest of `GatedResidual::forward` after the norm: `(mixed, inject)`.
     pub fn mix(&self, m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+        if super::invariant::on() {
+            return super::spec::mix_invariant(m, normed);
+        }
         let (low, inject) = self.mix_down(m, normed)?;
         Ok((self.mix_up(m, &low, normed)?, inject))
     }
@@ -1129,6 +1161,9 @@ impl Fused {
     /// [`Self::mix`] for two positions, `normed` `[1, 2, hc * d]`: each row
     /// has the one-position bits and the weights are read once.
     pub fn mix_pair(&self, m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+        if super::invariant::on() {
+            return super::spec::mix_invariant(m, normed);
+        }
         let rows = m.down.weight.shape()[0];
         let threads = (m.hc * m.d / 16) as u32;
         let mut down = self.mix_down2.launch(

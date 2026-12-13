@@ -21,6 +21,7 @@ use tachyon_serve::{
 mod doctor;
 #[cfg(feature = "mesh")]
 mod mesh;
+mod plan;
 mod report;
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b";
@@ -56,7 +57,7 @@ fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "probe".into());
     if matches!(
         cmd.as_str(),
-        "probe" | "serve" | "ablate" | "worker" | "report"
+        "probe" | "serve" | "plan" | "ablate" | "worker" | "report"
     ) {
         for problem in tachyon_core::knobs::problems(std::env::vars()) {
             eprintln!("tachyon: {problem}");
@@ -66,6 +67,7 @@ fn main() {
         "probe" => probe(),
         "knobs" => knobs(),
         "serve" => serve(),
+        "plan" => plan::run(),
         "report" => report::run(),
         "doctor" => doctor::run(),
         #[cfg(feature = "mlx")]
@@ -79,7 +81,7 @@ fn main() {
         "version" | "--version" | "-V" => println!("tachyon-cli {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!(
-                "usage: tachyon-cli [probe|serve|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
+                "usage: tachyon-cli [probe|serve|plan|doctor|report|worker|mesh-ping|ablate|mcp|knobs|version] (got {other})"
             );
             std::process::exit(2);
         }
@@ -187,8 +189,10 @@ fn usage() {
          \x20                       [--allow-host HOST]... [--allow-origin ORIGIN]...\n\
          \x20                       [--max-queue N] [--max-tokens-limit N] [--max-body-mb N]\n\
          \x20                       [--ablation FILE] [--ablation-default on|off] [--nice]\n\
+         \x20                       [--force-load]\n\
          \x20                       [--mesh HOST:PORT,...] [--mesh-split A..B,...] [--mesh-mem-gb N]\n\
          \x20                       [--mesh-balance 0..1]\n\
+         \x20      tachyon-cli plan [--model DIR] [--json]\n\
          \x20      tachyon-cli doctor [--json] [--model DIR]\n\
          \x20      tachyon-cli report [--quick | --full] [--backend BACKEND] [--model DIR] [--out FILE]\n\
          \x20                        [--lens N,N,..] [--depth-tokens N] [--tokens N] [--reps N]\n\
@@ -214,6 +218,14 @@ fn usage() {
          \x20    TACHYON_ABLATION (sidecar for every load without an explicit --ablation),\n\
          \x20    TACHYON_ABLATION_ANY_CHECKPOINT (apply a sidecar measured on another checkpoint),\n\
          \x20    TACHYON_MESH_TOKEN (shared secret of a mesh head and its workers)\n\
+         \n\
+         serve prints the memory plan before it loads: the weights it keeps in memory\n\
+         and the routed experts it reads on demand, the KV cache at the configured\n\
+         context, and the runtime overhead, checked against TACHYON_MEM_BUDGET or\n\
+         this machine's memory. An over-budget plan fails before a weight byte is\n\
+         read and exits 1 (2 for an invalid knob); --force-load loads anyway and says\n\
+         so. `tachyon-cli plan` prints the same plan without loading (exit 0 fits,\n\
+         1 does not fit, 2 error; --json for the desktop).\n\
          \n\
          backends in this build: {backends} (the first is the default; `tachyon-cli probe`\n\
          lists them as JSON). cpu runs the portable backend: any OS and CPU, slower than mlx.\n\
@@ -301,6 +313,7 @@ fn serve() {
     };
     let mut reasoning = ReasoningOutput::default();
     let mut nice = false;
+    let mut force_load = false;
     let mut api_token = std::env::var("TACHYON_API_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
@@ -374,6 +387,7 @@ fn serve() {
                     .saturating_mul(1024 * 1024)
             }
             "--nice" => nice = true,
+            "--force-load" => force_load = true,
             #[cfg(feature = "mesh")]
             "--mesh" => mesh_args.peers.extend(
                 next_arg(&mut args, "--mesh")
@@ -414,6 +428,8 @@ fn serve() {
              or listen on 127.0.0.1"
         ));
     }
+    #[cfg(not(feature = "mlx"))]
+    let _ = force_load;
     if !mcp.allowed_hosts.is_empty() {
         mcp.allowed_hosts
             .extend(["localhost", "127.0.0.1", "::1"].map(String::from));
@@ -455,6 +471,48 @@ fn serve() {
     let mesh_on = false;
     if mesh_on && backend_kind != "mlx" {
         fail("--mesh runs on --backend mlx");
+    }
+
+    // The plan comes from the checkpoint headers and this machine: no shard is
+    // read before an over-budget plan has stopped the process.
+    #[cfg(feature = "mlx")]
+    if backend_kind == "mlx"
+        && !mesh_on
+        // The planner reads Qwen4 headers; any other family loads unplanned.
+        && tachyon_core::config::read_checkpoint(&model_dir).is_ok_and(|config| {
+            tachyon_core::architecture::require(
+                &config,
+                &tachyon_core::architecture::serving(tachyon_core::architecture::Backend::Mlx),
+            )
+            .is_ok_and(|family| family.memory_plan())
+        })
+        && model_dir.join("model.safetensors.index.json").is_file()
+    {
+        let described = plan::resolve(&model_dir);
+        if let Ok(plan) = &described {
+            eprintln!("tachyon serve: {}", plan.summary());
+            for warning in &plan.warnings {
+                eprintln!("tachyon serve: memory plan warning: {warning}");
+            }
+            if let Some(advice) = &plan.advice {
+                eprintln!("tachyon serve: memory plan: {advice}");
+            }
+        }
+        match plan::decide(&described, force_load) {
+            plan::Decision::Load => {}
+            plan::Decision::Override(why) => {
+                eprintln!("tachyon serve: --force-load: ignoring the memory plan: {why}");
+            }
+            // The planner could not read this checkpoint: that is its gap, so
+            // serve loads and lets the loader judge the files.
+            plan::Decision::Unplanned(why) => {
+                eprintln!("tachyon serve: memory plan unavailable ({why}); loading without it");
+            }
+            plan::Decision::Refuse { why, code } => {
+                eprintln!("tachyon serve: {why}");
+                std::process::exit(code);
+            }
+        }
     }
     let state = match backend_kind.as_str() {
         #[cfg(feature = "mesh")]
@@ -555,6 +613,9 @@ struct Load {
     max_queue: usize,
 }
 
+#[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
+use tachyon_core::architecture::Architecture;
+
 /// Start the backend `load.kind` names and wait for its weights; any problem
 /// ends the process with a message, as `serve` always did.
 #[cfg_attr(not(feature = "mlx"), allow(unused_variables))]
@@ -569,14 +630,14 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
         max_queue,
     } = load;
     #[cfg(any(feature = "mlx", feature = "torch", feature = "portable"))]
-    let architecture = |supported: &[tachyon_core::architecture::Architecture]| {
+    let architecture = |backend: tachyon_core::architecture::Backend| {
         let config = tachyon_core::config::read_checkpoint(model_dir).unwrap_or_else(|e| {
             fail(format!(
                 "checkpoint {} (pass --model): {e}",
                 model_dir.display()
             ))
         });
-        tachyon_core::architecture::require(&config, supported)
+        tachyon_core::architecture::require(&config, &tachyon_core::architecture::serving(backend))
             .unwrap_or_else(|e| fail(format!("checkpoint {}: {e}", model_dir.display())))
     };
     let (model_dir, model_id) = (model_dir.clone(), model_id.clone());
@@ -605,7 +666,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            let family = architecture(tachyon_core::architecture::TORCH);
+            let family = architecture(tachyon_core::architecture::Backend::Torch);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
@@ -619,25 +680,29 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                 model_dir.display()
             );
             let dir = model_dir;
-            let backend = if family == tachyon_core::architecture::Architecture::Zaya {
-                eprintln!(
-                    "tachyon serve: ZAYA checkpoint (bf16, TACHYON_TORCH_GRAPH=1 captures the decode step)"
-                );
-                EngineBackend::spawn_zaya_graph(
-                    move || {
-                        let graph = tachyon_torch::zaya::TorchZayaGraph::load(&dir, device)?;
-                        let eos = graph.eos_token_ids().to_vec();
-                        Ok((graph, eos))
-                    },
-                    tokenizer,
-                    model_id,
-                )
-            } else {
-                EngineBackend::spawn_graph(
+            // One arm per family: a family added to `SPECS` is a compile
+            // error here until it has a torch loader or says it has none.
+            let backend = match family {
+                Architecture::Zaya => {
+                    eprintln!(
+                        "tachyon serve: ZAYA checkpoint (bf16, TACHYON_TORCH_GRAPH=1 captures the decode step)"
+                    );
+                    EngineBackend::spawn_zaya_graph(
+                        move || {
+                            let graph = tachyon_torch::zaya::TorchZayaGraph::load(&dir, device)?;
+                            let eos = graph.eos_token_ids().to_vec();
+                            Ok((graph, eos))
+                        },
+                        tokenizer,
+                        model_id,
+                    )
+                }
+                Architecture::Qwen4 => EngineBackend::spawn_graph(
                     move || tachyon_torch::TorchGraph::load(&dir, device),
                     tokenizer,
                     vec![model_id],
-                )
+                ),
+                Architecture::Qwen35 => fail("Qwen3.5 checkpoints need --backend cpu"),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -650,7 +715,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            let family = architecture(tachyon_core::architecture::MLX);
+            let family = architecture(tachyon_core::architecture::Backend::Mlx);
             if !model_dir.join("model.safetensors.index.json").is_file() {
                 fail(format!(
                     "checkpoint absent at {} (pass --model)",
@@ -667,22 +732,23 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
                 "tachyon serve: loading {} as {model_id} ...",
                 model_dir.display()
             );
+            // One arm per family, as in the torch arm.
             let backend = match family {
-                tachyon_core::architecture::Architecture::Zaya => {
+                Architecture::Zaya => {
                     if ablation.is_some() {
                         fail("--ablation is Qwen4-only; this checkpoint is ZAYA");
                     }
                     eprintln!("tachyon serve: ZAYA checkpoint (TACHYON_ZAYA_BITS, default 8)");
                     EngineBackend::spawn_zaya(model_dir, tokenizer, model_id)
                 }
-                tachyon_core::architecture::Architecture::Qwen4 => EngineBackend::spawn_qwen4(
+                Architecture::Qwen4 => EngineBackend::spawn_qwen4(
                     model_dir,
                     tokenizer,
                     model_id,
                     ablation.clone(),
                     *ablation_default,
                 ),
-                other => fail(format!("{other:?} checkpoints need --backend cpu")),
+                Architecture::Qwen35 => fail("Qwen3.5 checkpoints need --backend cpu"),
             };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
@@ -698,7 +764,7 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             let tokenizer = tokenizer
                 .clone()
                 .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-            architecture(tachyon_core::architecture::PORTABLE);
+            let family = architecture(tachyon_core::architecture::Backend::Portable);
             if !tokenizer.is_file() {
                 fail(format!(
                     "tokenizer absent at {} (pass --tokenizer)",
@@ -711,11 +777,14 @@ fn load_backend(load: &Load) -> std::sync::Arc<dyn tachyon_serve::Backend> {
             );
             let name = name.to_string();
             let dir = model_dir;
-            let backend = EngineBackend::spawn_graph(
-                move || tachyon_portable::PortableGraph::load(&dir, &name),
-                tokenizer,
-                vec![model_id],
-            );
+            let backend = match family {
+                Architecture::Qwen4 | Architecture::Qwen35 => EngineBackend::spawn_graph(
+                    move || tachyon_portable::PortableGraph::load(&dir, &name),
+                    tokenizer,
+                    vec![model_id],
+                ),
+                Architecture::Zaya => fail("ZAYA has no portable loader"),
+            };
             if !backend.wait_ready(LOAD_TIMEOUT) {
                 eprintln!("tachyon serve: model load failed or timed out");
                 std::process::exit(1);

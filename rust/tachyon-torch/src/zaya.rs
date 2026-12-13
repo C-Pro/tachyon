@@ -53,8 +53,9 @@ pub struct ZayaOptions {
     /// any device (a test knob: the device-side expert gather and the masked
     /// attention on the CPU).
     pub graph_body: bool,
-    /// `TACHYON_TORCH_FUSED_NORM=1`: fused RMSNorm ops. Opt-in: the weight is
-    /// applied before the bf16 rounding, so values differ in the last bit.
+    /// `TACHYON_TORCH_FUSED_NORM=1`: fused RMSNorm ops. Opt-in: the weight
+    /// follows the rounding as in the reference, but the fused reduction can
+    /// order its sum differently on a GPU, so values can differ in the last bit.
     pub fused_norm: bool,
 }
 

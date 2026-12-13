@@ -475,6 +475,12 @@ pub trait Backend: Send + Sync + 'static {
     /// Engine readiness, used by `GET /ready`.
     fn health(&self) -> Health;
 
+    /// Why the engine is not ready (a reload in progress, the crash that kept
+    /// it down), shown in `GET /ready`. `None` while it serves.
+    fn health_detail(&self) -> Option<String> {
+        None
+    }
+
     /// Serving metrics for `GET /metrics`. Defaults to zeroes.
     fn metrics(&self) -> Metrics {
         Metrics::default()

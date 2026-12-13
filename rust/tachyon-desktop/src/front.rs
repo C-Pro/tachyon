@@ -143,7 +143,7 @@ pub async fn ensure(app: &AppHandle, wake: bool) -> Result<String, String> {
             Phase::Stopped | Phase::Failed if !wake => {
                 return Err("The tachyon server is not running.".into());
             }
-            Phase::Stopped | Phase::Failed => match app::start_server(&state, false) {
+            Phase::Stopped | Phase::Failed => match app::start_server_quiet(&state, false) {
                 Ok(o) if o.started => {
                     woke = true;
                     state

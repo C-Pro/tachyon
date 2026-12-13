@@ -113,7 +113,8 @@ fn store_residency(warm: bool) {
 }
 
 fn main() {
-    let step = std::env::args().nth(1).unwrap_or_default();
+    let _guard = tachyon_bench::guard::start();
+    let step = tachyon_bench::guard::args().next().unwrap_or_default();
     let dir = tachyon_model::default_checkpoint_dir();
     let n: usize = std::env::var("TACHYON_PROMPT_TOKENS")
         .ok()

@@ -21,6 +21,10 @@ cargo build --workspace --all-targets
 
 `build.rs` finds MLX in `.venv` at the repo root; `MLX_ROOT` overrides it.
 
+MLX is pinned in the workflows and in these docs. A change to the pin has to
+update every place and commit the version report of
+`bench/mlx-versions/run.sh` (`docs/BENCH.md`, "Bumping MLX"); CI checks both.
+
 On any other platform, or to check that a change keeps the build portable,
 build without MLX: no Python, Metal or native library is involved.
 
@@ -86,6 +90,39 @@ A speed number in a commit or a doc needs:
 
 `rust/tachyon-bench` has the harness (`BenchConfig`, `RunResult`,
 `token_hash`); `qwen4_speed` is the canonical decode/prefill probe.
+
+Every bench entry point runs `tools/bench-guard.sh` first: the Rust probes
+in `rust/tachyon-bench`, the kernel probes in `rust/tachyon-mlx/examples`
+(`probe_*`, which load no model and so have no memory plan, but still refuse a
+host where another process holds the GPU), and the Python harnesses. It
+refuses to start when another model process holds the lock or free memory is
+below the run's plan (or cannot be read), unless `--force` is given. During
+the run it samples swap-outs and GPU utilization, and more than 256 MiB of
+swap-outs marks the run invalid.
+
+Every run leaves a JSON with the same `guard` block (the preflight record, the
+overridden refusals, the samples, the swap delta and an `invalid` flag): the
+harnesses write it into their report, and a Rust probe writes
+`runs/<probe>.json` (`--result-json PATH` chooses another file; schema
+`tachyon-bench-result/1`, with `valid`, `invalid`, `invalid_reason` and
+`completed` at the top). A probe that panics, or that swapped past the limit,
+is invalid in that file, and a swapped probe exits 4. A probe with its own
+argument parser reads its arguments through `tachyon_bench::guard::args()`,
+which drops `--force` and `--result-json`. `--force` is the only override
+of a refusal (`qwen4_dflash`'s former memory-only switch remains as a
+deprecated alias that only sets the memory plan to 0, see `docs/CONFIG.md`);
+a new bench entry point calls `tachyon_bench::guard::start()` (or
+`start_with_plan(0)` without a model) and adds no override of its own.
+
+Start a bench that loads a model with `tools/bench-guard.sh run -- COMMAND`.
+`run` holds the model lock for the whole command, so a second guarded start is
+refused while the first loads; the bench's own preflight (`check`, which takes
+no lock) recognises the wrapper as the lock owner and passes. Without `run`,
+two benches started within the same model-load window can both pass. A
+`--force` run never takes over or removes a lock held by another live process.
+A client-side harness (quality, soak, http_bench) names the server it measures
+(`--server-port`, or the port in its `--base-url`) so the preflight does not
+refuse that server.
 
 ## Style
 

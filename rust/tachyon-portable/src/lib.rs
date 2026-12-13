@@ -170,8 +170,11 @@ impl PortableGraph {
     ) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let root = tachyon_core::config::read_checkpoint(dir)?;
-        let family =
-            architecture::require(&root, architecture::PORTABLE).map_err(Error::InvalidConfig)?;
+        let family = architecture::require(
+            &root,
+            &architecture::serving(architecture::Backend::Portable),
+        )
+        .map_err(Error::InvalidConfig)?;
         let checkpoint = Checkpoint::open(dir)?;
         let run: Box<dyn Run> = match family {
             Architecture::Qwen35 => {

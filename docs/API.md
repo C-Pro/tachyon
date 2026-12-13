@@ -18,6 +18,23 @@ one listener (default `http://127.0.0.1:9000`).
 | `GET /nice` | nice mode state: level, reasons, signals, time per level, pauses, sheds; `{"enabled": false}` without nice mode |
 | `/mcp` | MCP over streamable HTTP, only with `--mcp` |
 
+A panic on the engine thread, or an engine error that ends it, makes the
+server drop the engine (the panic left its caches in an unknown state), write
+a crash bundle and reload it with an exponential backoff (1 s doubling, capped
+at 30 s). The third crash within five minutes is the last: with the defaults
+the engine reloads twice, after 1 s and after 2 s, then stays down. `/ready`
+returns 503 with `reason` and a `detail` that says how many crashes, when the
+next retry is and the bundle's file name; the panic text and the folder stay
+in the server log and the bundle, because `/ready` needs no API key. A model
+that fails to load before it ever served (a wrong checkpoint path, a corrupt
+shard) is not retried and writes no bundle. `tachyon-cli serve` exits with
+status 70 once the engine stays down.
+
+The supervisor does not see a C++ abort (a Metal error raised in a completion
+handler, for example) or a kill by the system: the process ends with no
+bundle and no reload. Run the server under an outer supervisor (the desktop
+app, or launchd with `KeepAlive`) to restart it.
+
 `POST /v1/embeddings` exists for API completeness; the local chat model has no
 embedding head and answers with an error.
 
@@ -219,8 +236,9 @@ ignored. A pasted token works as well; the token is also shown next to the
 code.
 
 **Agents.** `tachyon-desktop agents --json` prints the ACP agents that run on
-this server, for an ACP host (an editor, Tern, a gateway that serves a phone)
-to start. The app must be running.
+this server, for an ACP host to start: an editor, [Tern](https://stencil.so/tern)
+(Stencil's native terminal with agent chats over ACP, in closed beta) or a
+gateway that serves a phone. The app must be running.
 
 ```json
 {
@@ -270,6 +288,8 @@ to start. The app must be running.
 - For a server the app did not start, the command refuses unless given
   `--trust-foreign`, as opening an agent asks first.
 - Without `--json` the command prints each agent as a shell command line.
+- Per-agent setup and snippets for Claude Code, Codex, OpenCode, omp, Aider
+  and editors: [Coding agents](CODING-AGENTS.md).
 
 **Coding agents over the share.** With Coding agents on under Share on the
 network, the share listener also answers `/agent/...`: the window's Agent

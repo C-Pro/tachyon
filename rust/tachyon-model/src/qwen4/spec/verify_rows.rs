@@ -86,6 +86,13 @@ fn chunk_of(rows: usize) -> usize {
     rows.div_ceil(rows.div_ceil(max))
 }
 
+/// [`Fused::mix`] in batch-invariant mode (`TACHYON_ROWS_PAD`), for a decode
+/// step or a verification of `normed` `[1, positions, hc * d]`: every
+/// position gets the bits it gets at any other position count.
+pub(crate) fn mix_invariant(m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+    with_rows(MIN_ROWS, |_, rk| rk.mix_positions(m, normed))
+}
+
 /// The kernels for `rows` positions, compiled on first use, with the shared
 /// one-position kernels.
 pub(crate) fn with_rows<T>(rows: usize, f: impl FnOnce(&Fused, &RowKernels) -> R<T>) -> R<T> {
@@ -157,6 +164,19 @@ impl RowKernels {
         if mlx_rows() {
             return mlx_qmm(x, weight, scales, biases);
         }
+        if crate::qwen4::invariant::on() {
+            let q = crate::qwen4::invariant::Quant {
+                weight,
+                scales,
+                biases: Some(biases),
+                group_size: 64,
+                bits: 4,
+                mode: "affine",
+            };
+            if let Some(y) = crate::qwen4::invariant::qmm(&q, x)? {
+                return Ok(y);
+            }
+        }
         self.qmv_chunked(&self.qmv, self.chunk, weight, scales, biases, x)
     }
 
@@ -197,6 +217,9 @@ impl RowKernels {
                 b: f(&g.in_proj_b)?,
                 a: f(&g.in_proj_a)?,
             });
+        }
+        if crate::qwen4::invariant::on() {
+            return crate::qwen4::fused::gdn_proj_invariant(g, x);
         }
         let rows = g.conv_dim + g.value_dim + 2 * g.n_v;
         let tiles = rows.div_ceil(8) as u32;
@@ -248,6 +271,10 @@ impl RowKernels {
     }
 
     fn mix_params(&self, m: &GatedResidual) -> [u8; 24] {
+        self.mix_params_at(m, self.rows)
+    }
+
+    fn mix_params_at(&self, m: &GatedResidual, positions: usize) -> [u8; 24] {
         let int = |v: usize| (v as i32).to_le_bytes();
         let mut out = [0u8; 24];
         out[0..4].copy_from_slice(&int(m.d));
@@ -255,7 +282,7 @@ impl RowKernels {
         out[8..12].copy_from_slice(&int(m.lowrank));
         out[12..16].copy_from_slice(&int(m.down.weight.shape()[0]));
         out[16..20].copy_from_slice(&m.norm.eps.to_le_bytes());
-        out[20..24].copy_from_slice(&int(self.rows));
+        out[20..24].copy_from_slice(&int(positions));
         out
     }
 
@@ -269,11 +296,14 @@ impl RowKernels {
             let inj = out.remove(1);
             return Ok((out.remove(0), inj));
         }
+        if crate::qwen4::invariant::on() {
+            return self.mix_positions(m, normed);
+        }
         let rows = m.down.weight.shape()[0];
         let threads = (m.hc * m.d / 16) as u32;
         let params = self.mix_params(m);
         if mlx_rows() && m.hc == 4 && self.rows <= 8 {
-            return self.mix_mma(m, normed, &params);
+            return self.mix_mma(m, normed, self.rows);
         }
         let mut down = self.mix_down.launch(
             &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
@@ -311,14 +341,16 @@ impl RowKernels {
         &self,
         m: &GatedResidual,
         normed: &MlxArray,
-        params: &[u8],
+        positions: usize,
     ) -> R<(MlxArray, MlxArray)> {
         let rows = m.down.weight.shape()[0];
+        let params = self.mix_params_at(m, positions);
+        let params = &params[..];
         let mut down = self.mix_down_mma.launch(
             &[&m.down.weight, &m.down.scales, biases(&m.down)?, normed],
             &[
-                bf16(vec![1, self.rows, m.lowrank]),
-                bf16(vec![1, self.rows, m.hc]),
+                bf16(vec![1, positions, m.lowrank]),
+                bf16(vec![1, positions, m.hc]),
             ],
             params,
             [32 * 16 * rows.div_ceil(8) as u32, 1, 1],
@@ -330,13 +362,47 @@ impl RowKernels {
             .mix_up_mma
             .launch(
                 &[&m.up.weight, &m.up.scales, biases(&m.up)?, &low, normed],
-                &[bf16(vec![1, self.rows, m.d])],
+                &[bf16(vec![1, positions, m.d])],
                 params,
                 [32 * 4 * m.d.div_ceil(8) as u32, 1, 1],
                 [32 * 4, 1, 1],
             )?
             .remove(0);
         Ok((mixed, inject))
+    }
+
+    /// The mix in batch-invariant mode, `normed` `[1, positions, hc * d]`:
+    /// the simdgroup-matrix kernels make every position its own column, so
+    /// a position's bits do not depend on how many share a launch (at most
+    /// 8; more run 8 at a time). Other stream counts take MLX's products.
+    fn mix_positions(&self, m: &GatedResidual, normed: &MlxArray) -> R<(MlxArray, MlxArray)> {
+        if m.hc != 4 {
+            return crate::qwen4::fused::with_shared(|f| f.mix_rows(m, normed));
+        }
+        let width = m.hc * m.d;
+        let positions = normed.shape().iter().product::<usize>() / width;
+        if positions <= 8 {
+            return self.mix_mma(m, &normed.contiguous()?, positions);
+        }
+        let (mut mixed, mut inject) = (Vec::new(), Vec::new());
+        for start in (0..positions).step_by(8) {
+            let n = (positions - start).min(8);
+            let part = reshape(normed, &[1, positions, width])?
+                .slice(
+                    &[0, start as i32, 0],
+                    &[1, (start + n) as i32, width as i32],
+                    &[1, 1, 1],
+                )?
+                .contiguous()?;
+            let (x, i) = self.mix_mma(m, &part, n)?;
+            mixed.push(x);
+            inject.push(i);
+        }
+        let cat = |parts: &[MlxArray]| {
+            let refs: Vec<&MlxArray> = parts.iter().collect();
+            tachyon_mlx::concatenate(&refs, 1)
+        };
+        Ok((cat(&mixed)?, cat(&inject)?))
     }
 
     fn moe_params(&self, m: &Moe) -> Vec<u8> {
@@ -482,6 +548,29 @@ impl RowKernels {
     }
 }
 
+/// `TACHYON_VERIFY_EVAL_LAYERS` (default 1): the rows verify submits the
+/// graph built so far to the GPU after every this many layers, so the GPU runs
+/// the first layers while the host builds the rest; 0 builds the whole graph
+/// first. Evaluation boundaries change no kernel, so the bits are the same.
+fn verify_eval_layers() -> usize {
+    static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("TACHYON_VERIFY_EVAL_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Starts the GPU on the layer state built so far.
+fn submit(state: &HyperState) -> R<()> {
+    match &state.pending {
+        Some((y, inject)) => tachyon_mlx::async_eval(&[&state.hyper, y, inject])?,
+        None => tachyon_mlx::async_eval(&[&state.hyper])?,
+    }
+    Ok(())
+}
+
 /// Whether [`RowKernels::qmv`] reproduces `l.forward` row by row: MLX takes
 /// `qmv_fast` for one row when the input is a multiple of 512 and the output
 /// of 8.
@@ -491,6 +580,9 @@ pub(crate) fn rows_qmv_supported(l: &QuantLinear) -> bool {
 
 /// `l.forward(x)` for `x` `[1, rows, in]`, each row with the one-row bits.
 fn linear_rows(rk: &RowKernels, l: &QuantLinear, x: &MlxArray) -> R<MlxArray> {
+    if crate::qwen4::invariant::on() {
+        return l.forward(x);
+    }
     if rows_qmv_supported(l) {
         return rk.qmv(l, x);
     }
@@ -536,6 +628,7 @@ impl Model {
         let mut partial: Vec<Vec<LayerCache>> = (1..rows)
             .map(|_| Vec::with_capacity(self.layers.len()))
             .collect();
+        let every = verify_eval_layers();
         let (logits, hidden) = with_rows(rows, |fused, rk| {
             for (index, layer) in self.layers.iter().enumerate() {
                 let (next, before) = layer.forward_verify(
@@ -549,6 +642,9 @@ impl Model {
                 state = next;
                 for (i, b) in before.into_iter().enumerate() {
                     partial[i].push(b);
+                }
+                if every > 0 && (index + 1) % every == 0 && index + 1 < self.layers.len() {
+                    submit(&state)?;
                 }
             }
             let (hidden, normed) = match state.pending.take() {
@@ -792,7 +888,11 @@ impl Attention {
     /// after each row but the last goes to `before` as a mark.
     ///
     /// With the QSA indexer every row selects over the indexer cache as of
-    /// that row and past the key budget attends over its picked keys.
+    /// that row and past the key budget attends over its picked keys: the
+    /// update, the query prep and the scores run once for all rows, each row
+    /// picks with the decode kernel ([`crate::qwen4::qsa::Indexer::select_rows_exact`]).
+    /// With `TACHYON_VERIFY_EXACT=0` the rows select at once and attend in
+    /// one sparse kernel, as prefill does.
     fn forward_verify(
         &self,
         rk: &RowKernels,
@@ -804,12 +904,25 @@ impl Attention {
         let rows = rk.rows;
         let mut index_before: Vec<IndexerCache> = Vec::new();
         let mut sels: Vec<Option<crate::qwen4::qsa::Selection>> = Vec::new();
-        if let Some(indexer) = &self.indexer {
-            for i in 0..rows {
-                let xi = row_of(x, i)?.contiguous()?;
-                sels.push(indexer.select(&xi, 1, 1, &mut kv.indexer, offset + i)?);
-                if i + 1 < rows {
-                    index_before.push(kv.indexer.try_clone()?);
+        let mut rows_sel = None;
+        if let Some(indexer) = &self.indexer
+            && mlx_rows()
+        {
+            (rows_sel, index_before) = indexer.select_marked(x, rows, &mut kv.indexer, offset)?;
+        } else if let Some(indexer) = &self.indexer {
+            let qk = linear_rows(rk, &indexer.proj, x)?;
+            if let Some((rows_sels, marks)) =
+                indexer.select_rows_exact(&qk, rows, &mut kv.indexer, offset)?
+            {
+                sels = rows_sels;
+                index_before = marks;
+            } else {
+                for i in 0..rows {
+                    let xi = row_of(x, i)?.contiguous()?;
+                    sels.push(indexer.select(&xi, 1, 1, &mut kv.indexer, offset + i)?);
+                    if i + 1 < rows {
+                        index_before.push(kv.indexer.try_clone()?);
+                    }
                 }
             }
         }
@@ -834,8 +947,8 @@ impl Attention {
         // from growing, as `forward_cached` does, by evaluating it with this
         // attention.
         let deps = kv.indexer.arrays();
-        let keys = if self.indexer.is_some() && !deps.is_empty() && sels.iter().all(Option::is_none)
-        {
+        let unselected = rows_sel.is_none() && sels.iter().all(Option::is_none);
+        let keys = if self.indexer.is_some() && !deps.is_empty() && unselected {
             tachyon_mlx::depends(&[&keys], &deps)?.remove(0)
         } else {
             keys
@@ -848,15 +961,15 @@ impl Attention {
         let mut outs = Vec::with_capacity(rows);
         let batched = mlx_rows() && sels.iter().all(Option::is_none);
         if batched {
-            // `TACHYON_VERIFY_EXACT=0`: one causal-mask attention for all rows.
-            let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
-            outs.push(q.scaled_dot_product_attention(
-                &keys,
-                &values,
-                self.scale,
-                Some(&mask),
-                "",
-            )?);
+            // `TACHYON_VERIFY_EXACT=0`: one attention for all rows, causal
+            // below the key budget, over the picked keys past it.
+            outs.push(match &rows_sel {
+                Some(sel) => crate::qwen4::qsa::attend(&q, &keys, &values, sel, self.scale)?,
+                None => {
+                    let mask = crate::qwen4::layers::causal_mask(offset, rows)?;
+                    q.scaled_dot_product_attention(&keys, &values, self.scale, Some(&mask), "")?
+                }
+            });
         }
         for i in (0..rows).filter(|_| !batched) {
             let n = (offset + i + 1) as i32;
@@ -970,6 +1083,45 @@ mod tests {
                     assert_eq!(mismatches(&row(&got.z, r), &one.z), 0, "z {rows}/{r}");
                     assert_eq!(mismatches(&row(&got.b, r), &one.b), 0, "b {rows}/{r}");
                     assert_eq!(mismatches(&row(&got.a, r), &one.a), 0, "a {rows}/{r}");
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    /// The batch-invariant mix gives a position the same bits at every
+    /// position count, one through sixteen (two launches above eight).
+    #[test]
+    fn invariant_mix_keeps_position_bits() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        let mut rng = Rng(23);
+        for combine in [true, false] {
+            let m = mixer(&mut rng, combine);
+            let normed = rand_bf16(&[1, MAX_ROWS, 4 * 2048], &mut rng, -1.0, 1.0);
+            with_rows(MIN_ROWS, |_, rk| {
+                let (full, full_inject) = rk.mix_positions(&m, &normed)?;
+                for positions in 1..MAX_ROWS {
+                    let head = normed
+                        .slice(&[0, 0, 0], &[1, positions as i32, 4 * 2048], &[1, 1, 1])?
+                        .contiguous()?;
+                    let (mixed, inject) = rk.mix_positions(&m, &head)?;
+                    for r in 0..positions {
+                        assert_eq!(
+                            mismatches(&row(&mixed, r), &row(&full, r)),
+                            0,
+                            "mixed combine {combine} {positions}/{r}"
+                        );
+                        if combine {
+                            assert_eq!(
+                                mismatches(&row(&inject, r), &row(&full_inject, r)),
+                                0,
+                                "inject {positions}/{r}"
+                            );
+                        }
+                    }
                 }
                 Ok(())
             })

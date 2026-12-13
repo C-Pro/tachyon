@@ -398,6 +398,21 @@ function workerCard(s) {
     <div class="row"><h3>Mesh worker</h3>${chip}<span class="spacer"></span>${button}</div>
     ${body}${errLine}${log}</div>`;
 }
+/* The engine's crash bundle: what panicked, and the file to hand to a bug
+   report. It holds no prompt or reply text. */
+function crashCard(c) {
+  if (!c) return "";
+  const when = c.at ? new Date(c.at * 1000).toLocaleString() : "";
+  return `<div class="card stack">
+    <div class="row"><h3>The engine crashed</h3><span class="spacer"></span>
+      <button class="btn" data-act="crash-reveal" data-path="${esc(c.path || "")}" ${c.path ? "" : "disabled"}>Show the crash bundle</button></div>
+    <div class="small selectable" style="color:var(--signal-err)">${esc(c.panic)}</div>
+    <div class="small muted selectable">${esc(c.version)} · ${esc(c.backend)} · ${esc(c.model_id)}${when ? ` · ${esc(when)}` : ""}</div>
+    ${c.log && c.log.length ? `<pre class="cmd tail selectable">${esc(c.log.join("\n"))}</pre>` : ""}
+    <div class="small muted">The bundle has no prompt or reply text.</div>
+  </div>`;
+}
+
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -443,7 +458,7 @@ const serverPage = {
         }
         title = "The server is stopped";
         sub = S.profileView
-          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
+          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>${S.profileView.plan ? `<br><span class="small muted">${esc(S.profileView.plan.summary)}</span>` : ""}`
           : "";
     }
     const workerOn = s.worker && ["starting", "ready", "stopping"].includes(s.worker.phase);
@@ -489,6 +504,7 @@ const serverPage = {
           ${url ? `<button class="btn icon big" data-act="copy-url" title="Copy API address">${ICON.copy}</button>` : ""}
         </div>
       </div>
+      ${crashCard(v.crash)}
       ${workerOn ? workerCard(s) : ""}
       <div class="metrics">
         ${metric("Decode", live && itl > 0 ? (1000 / itl).toFixed(1) : "-", "tok/s", !live)}
@@ -581,6 +597,7 @@ serverPage.el.addEventListener("click", async (e) => {
     case "stop": return run(() => invoke("server_stop"));
     case "restart": return run(() => invoke("server_restart"));
     case "copy-url": return copy(url_of(S.snap));
+    case "crash-reveal": return run(() => invoke("reveal", { path: b.dataset.path }));
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
@@ -1742,13 +1759,17 @@ const logsPage = {
   show() {
     if (!this.pre) {
       this.el.innerHTML = `<div class="row"><span class="muted small">Output of the server this app started. The last 4000 lines are kept.</span><span class="spacer"></span>
-        <button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
+        <button class="btn ghost" data-act="diagnostics" title="App and engine versions, OS and chip, backend, the active profile without tokens, and the last 200 log lines. Read it before pasting a bug report.">${ICON.copy} Copy diagnostics</button><button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
         <pre class="log selectable mono" id="log"></pre>`;
       this.pre = $("#log", this.el);
-      this.el.addEventListener("click", (e) => {
+      this.el.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-act]");
-        if (b?.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
-        if (b?.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
+        if (!b) return;
+        if (b.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
+        if (b.dataset.act === "diagnostics") {
+          try { await copy(await invoke("diagnostics")); } catch (e) { toast("error", errText(e), 9000); }
+        }
+        if (b.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
       });
     }
     this.tick();

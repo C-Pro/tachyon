@@ -359,36 +359,26 @@ impl QuantLinear {
         )
     }
 
-    /// With `TACHYON_ROWS_PAD=P`, a product of `m < P` rows runs as `P` rows
-    /// (zeros below), so the kernel MLX dispatches, and with it every row's
-    /// reduction order, does not depend on how many rows there are: a decode
-    /// step and a K-row verification give each row the same bits.
+    /// With `TACHYON_ROWS_PAD=P`, a product of at most 16 rows is batch
+    /// invariant: fewer than `P` rows run as `P` (the row repeated, or zeros
+    /// below), so a decode step and a K-row verification give each row the
+    /// same bits ([`super::invariant`]).
     fn forward_padded(&self, x: &MlxArray) -> R<Option<MlxArray>> {
-        let pad = super::rows::rows_pad();
-        if pad == 0 {
+        if !super::invariant::on() {
             return Ok(None);
         }
-        let shape = x.shape();
-        let Some(&k) = shape.last() else {
-            return Ok(None);
-        };
-        let m = shape.iter().product::<usize>() / k.max(1);
-        if k == 0 || m == 0 || m > pad {
-            return Ok(None);
+        super::invariant::qmm(&self.quant(), x)
+    }
+
+    pub(crate) fn quant(&self) -> super::invariant::Quant<'_> {
+        super::invariant::Quant {
+            weight: &self.weight,
+            scales: &self.scales,
+            biases: self.biases.as_ref(),
+            group_size: self.group_size,
+            bits: self.bits,
+            mode: &self.mode,
         }
-        let rows = super::ops::reshape(x, &[m, k])?;
-        let rows = if m < pad {
-            let zeros = MlxArray::zeros(&[pad - m, k], dtype_of_name(&x.dtype())?)?;
-            tachyon_mlx::concatenate(&[&rows, &zeros], 0)?
-        } else {
-            rows
-        };
-        let y = self.forward_plain(&rows)?;
-        let n = y.shape()[1];
-        let y = y.slice(&[0, 0], &[m as i32, n as i32], &[1, 1])?;
-        let mut out = shape[..shape.len() - 1].to_vec();
-        out.push(n);
-        Ok(Some(super::ops::reshape(&y, &out)?))
     }
 
     pub fn forward_t(&self, x: &MlxArray) -> R<MlxArray> {
@@ -510,6 +500,19 @@ impl QuantEmbedding {
 
     /// `nn.QuantizedEmbedding.as_linear`, for a tied lm_head.
     pub fn as_linear(&self, x: &MlxArray) -> R<MlxArray> {
+        if super::invariant::on() {
+            let q = super::invariant::Quant {
+                weight: &self.weight,
+                scales: &self.scales,
+                biases: self.biases.as_ref(),
+                group_size: self.group_size,
+                bits: self.bits,
+                mode: &self.mode,
+            };
+            if let Some(y) = super::invariant::qmm(&q, x)? {
+                return Ok(y);
+            }
+        }
         tachyon_mlx::qmm(
             x,
             &self.weight,
@@ -550,7 +553,7 @@ pub fn reshape(a: &MlxArray, shape: &[usize]) -> R<MlxArray> {
     a.reshape(&shape_i64(shape))
 }
 
-fn dtype_of_name(name: &str) -> R<DType> {
+pub(crate) fn dtype_of_name(name: &str) -> R<DType> {
     match name {
         "float16" => Ok(DType::F16),
         "bfloat16" => Ok(DType::BF16),

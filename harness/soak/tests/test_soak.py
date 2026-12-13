@@ -16,6 +16,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# A test never looks at the host's real model lock or at what else runs on it:
+# every subprocess below inherits a lock of its own and no process matches.
+os.environ["GUARD_LOCK_DIR"] = os.path.join(
+    tempfile.mkdtemp(prefix="guardtest-"), "lock")
+os.environ["GUARD_PROC_NAMES"] = ""
+os.environ["GUARD_PY_MODULE"] = "guardtest_none"
+
+from test_guard import _isolated_env, fake_server
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN_PATH = ROOT / "run.py"
 SCHEMA_PATH = ROOT / "schema.json"
@@ -126,6 +135,18 @@ def _fixture_with(tmp: Path | str, **changes) -> Path:
 
 
 class SoakDryRun(unittest.TestCase):
+    def test_runner_family_is_recorded_and_checked(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER}"
+        quick = ("--duration-s", "20", "--bucket-s", "10", "--interval-s", "1",
+                 "--warmup-s", "0", "--no-require-energy")
+        good = _cli("--runner-cmd", cmd, "--family", "zaya", *quick,
+                    env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(json.loads(good.stdout)["env"]["family"], "zaya", good.stderr)
+        bad = _cli("--runner-cmd", cmd, "--family", "qwen4", *quick,
+                   env={"FAKE_RUNNER_FAMILY": "zaya"})
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("family", bad.stderr)
+
     def test_dry_run_exits_zero_schema_valid(self):
         proc = _cli("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -138,6 +159,9 @@ class SoakDryRun(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertEqual(len(report["samples"]), 60)
         self.assertEqual(len(report["thermal"]["samples"]), 600)
+        self.assertFalse(report["guard"]["checked"])
+        self.assertFalse(report["guard"]["forced"])
+        self.assertEqual(report["guard"]["samples"], [])
         self.assertEqual(report["metrics"]["wall_s"], 600.0)
         self.assertEqual(report["metrics"]["itl_p99_decay_ratio"], 1.0)
         self.assertEqual(report["metrics"]["wired_growth_pct"], 0.0)
@@ -158,8 +182,50 @@ class SoakDryRun(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertTrue(payload["assertions_ok"])
 
+    def test_markdown_is_marked_simulated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "soak.json"
+            proc = _cli("--dry-run", "--out", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            derived = out.with_suffix(".md")
+            self.assertTrue(derived.exists())
+            text = derived.read_text()
+            self.assertIn("SIMULATED", text)
+            self.assertIn("not a model result", text)
+            self.assertIn("gate: **False**", text)
+            self.assertIn("## Throughput", text)
+            self.assertIn("## Stability", text)
+            self.assertIn("## Assertions", text)
+            report = json.loads(out.read_text())
+            self.assertEqual(soak.render_markdown(report), text)
+            self.assertEqual(soak.render_markdown(report),
+                             soak.render_markdown(report))
+
+    def test_runner_passes_the_guard_without_force_when_the_server_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server, port = fake_server(tmp)
+            try:
+                env = _isolated_env(tmp)
+                cmd = f"{sys.executable} {FAKE_RUNNER} --base-url http://127.0.0.1:{port}"
+                named = _cli("--runner-cmd", cmd, env=env)
+                unnamed = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", env=env)
+            finally:
+                server.kill()
+                server.wait()
+                server.stdout.close()
+        # The host may swap under an unrelated process (exit 1); the guard
+        # itself must not refuse (exit 3) and must not be forced.
+        self.assertIn(named.returncode, (0, 1), named.stderr)
+        report = json.loads(named.stdout)
+        self.assertTrue(report["guard"]["checked"])
+        self.assertFalse(report["guard"]["forced"])
+        self.assertEqual(report["guard"]["plan_mb"], 0)
+        self.assertEqual(unnamed.returncode, 3, unnamed.stderr)
+
     def test_runner_protocol_with_fake_child(self):
-        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}")
+        # The fake child owns no model; --force keeps the test independent of
+        # whatever else runs on the host and records the override.
+        proc = _cli("--runner-cmd", f"{sys.executable} {FAKE_RUNNER}", "--force")
         # The host may swap under an unrelated model process; zero_swap is
         # environmental, so accept exit 1 but never a protocol/schema failure.
         self.assertIn(proc.returncode, (0, 1), proc.stderr)
@@ -168,6 +234,9 @@ class SoakDryRun(unittest.TestCase):
         self.assertEqual(schema_errors(report, json.loads(SCHEMA_PATH.read_text())), [])
         self.assertEqual(report["mode"], "runner")
         self.assertFalse(report["simulated"])
+        self.assertFalse(report["gate"])
+        self.assertTrue(report["guard"]["checked"])
+        self.assertTrue(report["guard"]["forced"])
         self.assertEqual(len(report["samples"]), 60)
         self.assertTrue(report["metrics"]["token_hash_stable"])
         by_name = {item["name"]: item for item in report["assertions"]}
@@ -199,6 +268,9 @@ class SoakDryRun(unittest.TestCase):
         bad_thermal = copy.deepcopy(report)
         bad_thermal["thermal"]["valid"] = False
         cases.append(bad_thermal)
+        no_guard = copy.deepcopy(report)
+        no_guard.pop("guard")
+        cases.append(no_guard)
         unsorted = copy.deepcopy(report)
         unsorted["samples"][0]["itl_ms_p99"] = 0.1
         cases.append(unsorted)
@@ -344,6 +416,17 @@ class SoakSafety(unittest.TestCase):
         proc = _cli("--runner-cmd", "echo qwen4")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("refusing", proc.stderr)
+
+    def test_large_model_opt_in(self):
+        cmd = f"{sys.executable} {FAKE_RUNNER} qwen4"
+        refused = _cli("--runner-cmd", cmd)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--allow-large-model", refused.stderr)
+        opted = _cli("--runner-cmd", cmd, "--allow-large-model", "--force",
+                     env={"TACHYON_RUN_QWEN4": "1"})
+        self.assertIn(opted.returncode, (0, 1), opted.stderr)
+        report = json.loads(opted.stdout)
+        self.assertFalse(report["gate"])
 
     def test_no_mode_is_an_error(self):
         proc = _cli()

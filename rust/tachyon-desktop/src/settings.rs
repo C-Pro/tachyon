@@ -1799,6 +1799,10 @@ mod tests {
         }
         let inert = [
             (
+                "TACHYON_MEM_BUDGET",
+                "`plan` and `doctor` read it; the cpu backend takes no budget",
+            ),
+            (
                 "TACHYON_DEVICE_SAMPLING",
                 "the portable graph has no device sampling",
             ),
@@ -1825,6 +1829,10 @@ mod tests {
             (
                 "TACHYON_PREFIX_DISK_RESERVE_GB",
                 "only `doctor` reads it here; the cpu backend has no prefix snapshots",
+            ),
+            (
+                "TACHYON_MAX_CONTEXT",
+                "the crash bundle allow-list names it; portable serve never reads it",
             ),
             (
                 "--ablation",

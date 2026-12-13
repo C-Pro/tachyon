@@ -12,21 +12,19 @@ use crate::report::device;
 const SCHEMA: u32 = 1;
 /// Free memory below this is a warning; it is advisory, because a running
 /// `serve` holds its weights and lowers the figure itself.
-const MEMORY_WARN: u64 = 8 << 30;
+const MEMORY_WARN: u64 = 8_000_000_000;
 /// Resident bytes of the Qwen4-35B-A3B 4-bit checkpoint, the figure `plan`
-/// computes for it (28.48 GB). A stand-in until doctor reads the checkpoint's
-/// own plan; it must not exceed what `plan` reports, or doctor warns on a
-/// machine where `serve` fits.
-const CHECKPOINT_RESIDENT: u64 = 28_500_000_000;
-/// Memory kept for the system, as in the plan's budget (`total - 2e9`).
-const SYSTEM_RESERVE: u64 = 2_000_000_000;
+/// computes for it (28.48 GB). Used only when the checkpoint cannot be planned
+/// (not downloaded, or a build without MLX); it must not exceed what `plan`
+/// reports, or doctor warns on a machine where `serve` fits.
+const FALLBACK_RESIDENT: u64 = 28_500_000_000;
 /// Default of `TACHYON_PREFIX_DISK_RESERVE_GB`: snapshots stop while less than
 /// this many GB would remain free on their volume.
 const PREFIX_RESERVE_GB: f64 = 8.0;
 /// A volume with less than this cannot hold a snapshot or a report.
-const DISK_FAIL: u64 = 1 << 30;
+const DISK_FAIL: u64 = 1_000_000_000;
 /// Swap use above this is a warning: decode reads pages back from disk.
-const SWAP_WARN: u64 = 1 << 30;
+const SWAP_WARN: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
@@ -198,6 +196,7 @@ fn checks(model_dir: &Path) -> Vec<Check> {
         memory_check(
             facts["memory"]["total_bytes"].as_u64(),
             facts["memory"]["available_bytes"].as_u64(),
+            checkpoint_resident(model_dir),
         ),
         swap_check(
             facts["memory"]["swap_total_bytes"].as_u64(),
@@ -258,7 +257,16 @@ const MEMORY_PROBE: bool = cfg!(any(
     target_os = "android"
 ));
 
-fn memory_check(total: Option<u64>, free: Option<u64>) -> Check {
+/// What `serve` would keep resident for the checkpoint in `dir`, from the same
+/// plan `tachyon-cli plan` prints; the named fallback when it cannot be made.
+fn checkpoint_resident(dir: &Path) -> (u64, bool) {
+    match crate::plan::resolve(dir) {
+        Ok(plan) => (plan.total as u64, true),
+        Err(_) => (FALLBACK_RESIDENT, false),
+    }
+}
+
+fn memory_check(total: Option<u64>, free: Option<u64>, resident: (u64, bool)) -> Check {
     let (Some(total), Some(free)) = (total, free) else {
         return unreported(
             MEMORY_PROBE,
@@ -268,13 +276,15 @@ fn memory_check(total: Option<u64>, free: Option<u64>) -> Check {
         );
     };
     let detail = format!("{} free of {}", gb(free), gb(total));
-    if total < CHECKPOINT_RESIDENT + SYSTEM_RESERVE {
+    let (resident, planned) = resident;
+    if total < resident + crate::plan::SYSTEM_RESERVE as u64 {
+        let source = if planned { "plan" } else { "35B checkpoint" };
         Check::new(
             "memory",
             Level::Warn,
-            detail,
+            format!("{detail}; the {source} needs {} resident", gb(resident)),
             Some(
-                "the 35B checkpoint needs about 28.5 GB resident; `plan` computes it for your checkpoint, and portable runs read it from disk",
+                "set TACHYON_MEM_BUDGET to keep cold experts on disk (`tachyon-cli plan` shows the numbers); portable runs read the checkpoint from disk",
             ),
         )
     } else if free < MEMORY_WARN {
@@ -554,8 +564,9 @@ fn mlx_checks() -> [Check; 2] {
     }
 }
 
+/// Decimal GB, the unit `plan` and the memory knobs use.
 fn gb(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+    format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
 #[cfg(test)]
@@ -564,31 +575,38 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// The fallback figure, as `memory_check` receives it without a plan.
+    const FALLBACK: (u64, bool) = (FALLBACK_RESIDENT, false);
+
     #[test]
     fn memory_is_advisory_and_a_32_gb_mac_fits_the_planned_checkpoint() {
-        assert_eq!(
-            memory_check(Some(48 * GIB), Some(20 * GIB)).level,
-            Level::Ok
-        );
+        let check = |total, free| memory_check(total, free, FALLBACK);
+        assert_eq!(check(Some(48 * GIB), Some(20 * GIB)).level, Level::Ok);
         // 32 GiB total, as `plan` accepts (28.48 GB resident): no warning.
-        assert_eq!(
-            memory_check(Some(32 * GIB), Some(20 * GIB)).level,
-            Level::Ok
-        );
+        assert_eq!(check(Some(32 * GIB), Some(20 * GIB)).level, Level::Ok);
         // Low free memory never fails: a running serve causes it.
-        let low = memory_check(Some(48 * GIB), Some(GIB / 2));
+        let low = check(Some(48 * GIB), Some(GIB / 2));
         assert_eq!(low.level, Level::Warn);
         assert!(low.detail.contains("advisory"));
-        assert_eq!(
-            memory_check(Some(48 * GIB), Some(4 * GIB)).level,
-            Level::Warn
-        );
+        assert_eq!(check(Some(48 * GIB), Some(4 * GIB)).level, Level::Warn);
         // 12 GiB free on a 16 GiB machine: enough now, but the checkpoint reads from disk.
-        assert_eq!(
-            memory_check(Some(16 * GIB), Some(12 * GIB)).level,
-            Level::Warn
+        assert_eq!(check(Some(16 * GIB), Some(12 * GIB)).level, Level::Warn);
+        assert_eq!(check(None, None).level, Level::Warn);
+    }
+
+    #[test]
+    fn the_planned_figure_replaces_the_fallback() {
+        // A 20 GB plan fits a 24 GiB Mac that the 28.5 GB fallback would warn on.
+        let planned = (20_000_000_000, true);
+        let fits = memory_check(Some(24 * GIB), Some(20 * GIB), planned);
+        assert_eq!(fits.level, Level::Ok);
+        let over = memory_check(Some(16 * GIB), Some(12 * GIB), planned);
+        assert_eq!(over.level, Level::Warn);
+        assert!(
+            over.detail.contains("plan needs 20.0 GB"),
+            "{}",
+            over.detail
         );
-        assert_eq!(memory_check(None, None).level, Level::Warn);
     }
 
     #[test]

@@ -238,7 +238,7 @@ pub async fn ensure_server(
                 return Err("The server stopped while loading; see the log.".into());
             }
             Phase::Stopped | Phase::Failed => {
-                let out = app::start_server(&state, false)?;
+                let out = app::start_server_quiet(&state, false)?;
                 if !out.started {
                     return Err(format!(
                         "{} Start the server from the Server page.",

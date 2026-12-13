@@ -18,8 +18,8 @@ or `Qwen4MoeForCausalLM`. Single-machine MLX and torch also serve
 `ZayaForCausalLM` from bf16 weights; portable and mesh serve Qwen4 only. A
 missing or unrecognized architecture is an error, not a fallback to Qwen4.
 
-It needs ~32 GB resident, so a 48 GB Mac is the practical minimum without a
-memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
+It needs ~28.5 GB resident (`tachyon-cli plan` prints the figure for your
+settings), so a 48 GB Mac is the practical minimum without a memory budget. On a smaller machine set `TACHYON_MEM_BUDGET` (GB): the loader
 keeps hot experts in RAM and reads the rest from disk, slower but without
 swapping (`docs/CONFIG.md`). When the budget holds every expert, the load
 reads them all before the server reports ready, so the first request runs at
@@ -86,6 +86,15 @@ cd rust
 Wait for `tachyon serve: ready on http://127.0.0.1:9000/v1`. Load takes about
 10 s. Run one model process at a time: two copies of the weights do not fit.
 
+Before it reads a weight byte, `serve` prints a `memory plan:` line and checks
+it against this machine's memory (less 2 GB kept for the system) or
+`TACHYON_MEM_BUDGET`. A plan that does not fit is refused: `serve` exits 1
+with the number that does not fit and the knobs that change it, instead of
+loading into swap. Earlier versions loaded anyway. `serve --force-load` loads
+despite the plan and logs that it did (`docs/CONFIG.md`, "Memory plan before
+load"); a script or service that starts `serve` on a machine the plan rejects
+needs the flag or a budget. `tachyon-cli plan` prints the plan without loading.
+
 To serve other machines, listen on their network with a token; clients send
 it as their API key:
 
@@ -114,6 +123,8 @@ is paid for once. Snapshots also persist on disk across restarts
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:9000/v1`,
 any API key, and model `qwen4-35b`. Anthropic Messages clients use base URL
 `http://127.0.0.1:9000`. Endpoints and request fields: `docs/API.md`.
+Agent-by-agent setup for Claude Code, Codex, OpenCode, omp, Aider and
+editors, with snippets and checks: [Coding agents](CODING-AGENTS.md).
 
 ```bash
 curl -s http://127.0.0.1:9000/v1/models
@@ -130,9 +141,10 @@ TACHYON_SAMPLING_DEFAULTS='{"temperature":1.0,"top_p":0.95,"top_k":20}' \
   ./target/release/tachyon-cli serve
 ```
 
-`harness/omp/` holds a profile for the omp coding agent. It points at the
-on-demand proxy (`127.0.0.1:9010`, below); for a server started by hand,
-change `baseUrl` in `harness/omp/models.yml` to port 9000.
+`harness/omp/` holds a profile for [omp](https://omp.sh)
+(a terminal coding agent from Stencil Labs). It points at the on-demand
+proxy (`127.0.0.1:9010`, below); for a server started by hand, change
+`baseUrl` in `harness/omp/models.yml` to port 9000.
 
 ```bash
 PI_CODING_AGENT_DIR="$PWD/harness/omp" omp --model tachyon/qwen4-35b

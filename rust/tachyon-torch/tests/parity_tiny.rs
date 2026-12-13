@@ -20,6 +20,7 @@
 //! * a loose absolute sanity bound against mlx_lm (MAX_ABS_VS_MLX) that a
 //!   wrong formula (sign, missing norm, swapped nibble) exceeds by far.
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 mod common;
 
@@ -27,6 +28,19 @@ use tachyon_torch::{Device, TorchGraph};
 
 const TRUTH_FACTOR: f32 = 1.5;
 const MAX_ABS_VS_MLX: f32 = 0.25;
+
+/// libtorch's MPS backend is not safe to drive from two threads at once: its
+/// shader library fills a function table lazily without a lock, and its
+/// shared command stream asserts when two encoders open on it. The test
+/// harness runs tests in parallel, so a test holds this lock while it works
+/// on MPS. serve drives a model from its one inference thread.
+static MPS: Mutex<()> = Mutex::new(());
+
+/// Holds [`MPS`] when `device` is MPS; a test that failed while holding it
+/// does not block the others.
+fn mps_turn(device: Device) -> Option<MutexGuard<'static, ()>> {
+    (device == Device::Mps).then(|| MPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 struct Reference {
     prompt: Vec<u32>,
@@ -186,6 +200,7 @@ fn gdn_chunked_prefill_matches_recurrent() {
     // A longer prompt than the fixture's, so several chunks carry state.
     let prompt: Vec<u32> = (0..70u32).map(|i| (i * 37 + 11) % 512).collect();
     for device in devices {
+        let _mps = mps_turn(device);
         let mut graph = TorchGraph::load(fixture(), device).unwrap();
         let mut rows = Vec::new();
         for chunk in [0u32, 4, 16, 64] {
@@ -218,6 +233,7 @@ fn tiny_mps_matches_mlx_lm() {
         eprintln!("SKIP: no MPS");
         return;
     }
+    let _mps = mps_turn(Device::Mps);
     run(Device::Mps, None);
     run(Device::Mps, Some(4));
 }
@@ -246,6 +262,7 @@ fn int4_pack_matches_dequantize() {
         devices.push(Device::Cuda(0));
     }
     for device in devices {
+        let _mps = mps_turn(device);
         let report = tachyon_torch::selftest_int4(device).unwrap();
         eprintln!("{device}: {report}");
     }

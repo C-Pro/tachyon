@@ -670,7 +670,8 @@ fn cpu() -> Value {
     v
 }
 
-fn memory() -> Value {
+/// This machine's memory, from the platform's own report.
+pub(crate) fn memory() -> Value {
     platform::memory()
 }
 

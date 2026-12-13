@@ -61,8 +61,10 @@ directory against `TACHYON_PREFIX_DISK_RESERVE_GB` (skipped with
 `TACHYON_PREFIX_DISK=0`), the CPU features the portable kernels use, and MLX
 and Metal. One `ok`, `warn` or `fail` line per check with a fix; a check the
 OS has no probe for is `skip` (not checked), not `warn`. It exits 1 when any
-check fails. Low free memory is only a warning: a running `serve` holds its
-weights, so the figure is low while it is up. `--json` prints the checks for
+check fails. The memory line compares total memory with the checkpoint's
+`plan` (a fixed 28.5 GB when the checkpoint is absent or the build has no
+MLX); low free memory is only a warning, because a running `serve` holds its
+weights and the figure is low while it is up. Sizes are decimal GB. `--json` prints the checks for
 tools (`{"schema": 1, "status": ..., "checks": [...]}`).
 
 ## `report` flags
@@ -109,6 +111,7 @@ without loading anything (`docs/MESH.md`).
 | `TACHYON_QWEN4_DIR` | `~/.cache/qwen4-35b` | checkpoint directory (also used by tests and benches) |
 | `TACHYON_ABLATION_ANY_CHECKPOINT` | `0` | `1` applies an ablation sidecar that names a different checkpoint, with a warning; by default the load refuses it before reading any weight (`docs/ABLATION.md`, "Checkpoint binding") |
 | `TACHYON_TOKENIZER` | `<dir>/tokenizer.json` | tokenizer used by tests |
+| `TACHYON_CRASH_DIR` | `$XDG_STATE_HOME/tachyon/crashes` (else `~/.local/state/tachyon/crashes`) on Linux, `tachyon-crashes` in the temp directory elsewhere | where an engine crash bundle goes: version, backend, model id, settings, the panic and the last engine log lines (up to 64 lines or 16 KB, each cut at 512 bytes), never prompt or reply text; written by temp file and rename, the newest 20 stay; the desktop app sets `crashes/` in its data folder. A panic or engine error is caught; a C++ abort or a kill ends the process with no bundle (see `docs/API.md`) |
 | `TACHYON_DEVICE` | GPU | `cpu` forces the MLX CPU device |
 | `TACHYON_TORCH_DEVICE` | `cuda` when present, else `cpu` | device of the `torch` backend: `cpu`, `cuda`, `cuda:N` or `mps` |
 | `TACHYON_TORCH_INT4` | `1` | `0` keeps the `torch` backend's linears as dequantized bf16 (4x the memory; debugging) |
@@ -197,6 +200,52 @@ Read when `--model` points at a ZAYA checkpoint (`docs/ZAYA.md`).
 | `MLX_MAX_MB_PER_BUFFER` | `2048` | MLX command-buffer size cap, set by `tachyon-cli` unless already in the environment |
 | `MLX_MAX_OPS_PER_BUFFER` | `60` | MLX command-buffer op cap, same rule |
 
+### Memory plan before load
+
+`serve` prints one `memory plan:` line before it loads anything: the weights
+that stay in memory and the routed experts read on demand, the KV cache at the
+configured context, the state and runtime overhead, and the budget the plan was
+checked against: the `TACHYON_MEM_BUDGET` value, or this machine's memory less
+2 GB kept for the system when the variable is unset. Sizes are decimal GB
+(1e9 bytes), as in `TACHYON_MEM_BUDGET` and `tachyon-cli doctor`. A plan above
+this machine's memory (less the same 2 GB) is refused too, even when the
+budget itself is larger. The numbers come from the checkpoint headers and the
+same planner the loader applies after the load, so no weight byte is read to
+make the plan. The plan counts device memory, not the file: the vision tower
+is not loaded, and the PLE n-gram tables stay out of it while `TACHYON_PLE_HOST`
+reads them from the checkpoint file; `TACHYON_PLE_HOST=0` puts them on the
+device and into the plan. A draft model (`TACHYON_DFLASH`, else `TACHYON_MTP`)
+adds its `.safetensors` size, an upper bound when `TACHYON_DFLASH_BITS`
+quantizes it at load. With `TACHYON_WEIGHTS_MMAP=1` (macOS) the weights the
+loader maps from the checkpoint files (large single-segment tensors at an
+aligned address or in the aligned sidecar) are file-backed and paged by the
+system, so the unbudgeted plan lists them as read on demand and does not count
+them as resident.
+
+Refusing an over-budget plan is the default: earlier versions loaded and
+swapped. When the plan does not fit, `serve` stops before reading a weight byte
+and names the number that does not fit and the knobs that change it:
+`TACHYON_MEM_BUDGET`, `TACHYON_PREFIX_SLOTS` and `TACHYON_PREFILL_CHUNK`
+without a budget; with one, `TACHYON_MEM_BUDGET`, `TACHYON_MAX_CONTEXT` and
+`TACHYON_PREFIX_SLOTS`. `serve --force-load` overrides a refused plan or an
+invalid `TACHYON_MEM_BUDGET`: the process logs that it ignored the plan and
+loads anyway, and the loader's own budget check still runs after the load. A
+plan above this machine's memory is a swap risk; a budget is the supported way
+to serve a checkpoint larger than RAM. If the plan itself cannot be made (the
+checkpoint's headers do not fit the planner), `serve` prints
+`memory plan unavailable` and loads without the check; the loader reports any
+real problem with the files.
+
+Exit codes, for `plan` and for `serve`'s refusal: `0` the plan fits (`serve`
+loads), `1` the plan does not fit, `2` an error: a bad argument, an invalid
+`TACHYON_MEM_BUDGET` or other knob value, or (`plan` only) a checkpoint it
+cannot plan. `serve` exits 2 for every other startup error as well.
+
+`tachyon-cli plan [--model DIR] [--json]` prints the same plan without loading
+and uses the exit codes above. The desktop app runs it for the selected
+profile, so the start warning and the stopped-server status line show the
+server's plan rather than a separate estimate.
+
 ## Expert cache
 
 With `TACHYON_MEM_BUDGET`, the routed experts that do not fit the budget stay
@@ -276,10 +325,13 @@ The on-demand launcher (`harness/ondemand`) has matching flags: `--nice`,
 | `TACHYON_DFLASH_SAMPLE_DRAFT` | `walk` | proposals of sampled rounds: `walk` draws them from the draft's transition scores, `point` takes the greedy walk |
 | `TACHYON_DFLASH_DRAFT_T` | the request's temperature | temperature of the `walk` draws |
 | `TACHYON_DFLASH_VERIFY` | `block` | acceptance rule of sampled rounds: `block` (block verification) or `token` (token-wise rejection) |
-| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
+| `TACHYON_VERIFY_EVAL_LAYERS` | `1` | layers the K-row verify builds before it submits them to the GPU, so the GPU runs the first layers while the host builds the rest of the graph; `0` builds the whole graph first. Evaluation boundaries change no kernel, so the output bits are the same |
+| `TACHYON_VERIFY_EXACT` | `1` | `0` verifies drafted rows with batched kernels: on the fused path the dense projections (GDN and attention projections, the LM head) run as MLX's multi-row quantized matmul, which reads each weight tile once for every row but rounds a few outputs per thousand differently from the one-row kernel, and past the QSA indexer's key budget all rows pick their keys in one multi-position selection and attend in one sparse kernel, as prefill does, so greedy output can depart from plain decoding; `1` gives every verified row the bits of a decode step |
+| `TACHYON_ROWS_PAD` | `0` | batch-invariant rows (experimental): `P > 0` makes a decode step round like the K-row verification instead of the verification replaying the one-row kernels. Quantized products of up to 16 rows run padded to at least `P` rows through MLX's multi-row matmul, whose rows never mix (a weight shape whose rows round differently somewhere in `P..16` pads to 16, reported once on stderr), and the hyper-connection mix runs on per-position matrix tiles. Verification then costs about what `TACHYON_VERIFY_EXACT=0` costs and greedy output stays identical to plain decoding in this mode, but plain decoding's own bits change and a decode step costs more; `4` is the smallest pad from which MLX 0.32.5 on Apple M4 Pro dispatches one kernel. There, at `4`: an 8-row verification 30.6 ms (39.5 with the exact rows kernels, 29.0 with `TACHYON_VERIFY_EXACT=0`), a decode step 16.3 ms (13.7); DFlash width 8 over 37 prompts of 256 tokens 98.3 tokens/s against 92.2 exact (one pass), and plain decoding without a draft about a fifth slower |
 
 Both keep greedy output identical to plain decoding (unless
-`TACHYON_VERIFY_EXACT=0`). Sampled DFlash rounds
+`TACHYON_VERIFY_EXACT=0`; with `TACHYON_ROWS_PAD`, to plain decoding in that
+mode). Sampled DFlash rounds
 keep the output distribution of plain sampling; for a given seed the text
 differs from a plain sampled run. Their speed on the model is not measured yet.
 
@@ -345,3 +397,22 @@ Both files hold the conversation in clear text.
 | `TACHYON_RUN_ZAYA` | unset | `1` runs the tests that load the ZAYA checkpoint |
 | `TACHYON_MESH_CUT`, `TACHYON_MESH_STEPS` | `20`, `48` | layer where the mesh split test cuts the model, and decode steps it compares |
 | `MLX_ROOT` | `.venv/.../site-packages/mlx` | MLX install the build links against (builds with the `mlx` feature) |
+
+## Benchmark programs
+
+The benchmark programs (`rust/tachyon-bench` bins, the `probe_*` examples of
+`tachyon-mlx`, `tools/bench-guard.sh`, the Python harnesses) are not product
+code and read no knobs of the registry above. They share two flags and one
+override:
+
+| flag | meaning |
+|---|---|
+| `--force` | run past a refusal of the host guard (another model process, free memory below the plan or unreadable). The only override: the refusals it passed are recorded in the result's `guard` block, and a forced quality or soak run cannot pass its gate |
+| `--result-json PATH` | where a Rust probe writes its result JSON (`runs/<probe>.json` by default): the guard block, `valid`/`invalid` and the probe's own `results` |
+
+The environment equivalents a Rust probe also reads (the `--force` switch,
+a memory plan of your own, and `qwen4_dflash`'s former memory-only switch,
+kept as a deprecated alias that sets the plan to 0) are listed in the
+`tachyon_bench::guard` module documentation.
+
+`CONTRIBUTING.md`, "Performance claims", has the rules.

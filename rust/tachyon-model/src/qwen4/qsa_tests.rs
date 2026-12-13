@@ -582,6 +582,157 @@ fn decode_indexer(seed: u64, b: usize, kv_len: usize) -> (Indexer, IndexerCache,
     (ix, cache, x)
 }
 
+/// `select_rows_exact` against one-position `select` calls in order, row
+/// by row: the same selections, caches and marks, bit for bit, including
+/// rows before and after the key budget.
+#[test]
+fn qsa_rows_exact_matches_row_by_row_selects() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    let g = golden();
+    let hidden = usize_of(&g["indexer"], "hidden");
+    for (seed, kv_len, s) in [
+        (41u64, 2046usize, 9usize),
+        (42, 3000, 8),
+        (43, 4101, 16),
+        (44, 3001, 3),
+    ] {
+        let (ix, cache0, _) = decode_indexer(seed, 1, kv_len);
+        let len0 = cache0.len;
+        let x = bf16(seed * 10 + 9, &[1, s, hidden], 4.0);
+        let row = |i: usize| {
+            x.slice(
+                &[0, i as i32, 0],
+                &[1, i as i32 + 1, hidden as i32],
+                &[1, 1, 1],
+            )
+            .unwrap()
+            .contiguous()
+            .unwrap()
+        };
+        // Each row's projection with the one-row bits.
+        let parts: Vec<MlxArray> = (0..s).map(|i| ix.proj.forward(&row(i)).unwrap()).collect();
+        let refs: Vec<&MlxArray> = parts.iter().collect();
+        let qk = tachyon_mlx::concatenate(&refs, 1).unwrap();
+
+        let mut rows_cache = cache0.try_clone().unwrap();
+        let (sels, marks) = ix
+            .select_rows_exact(&qk, s, &mut rows_cache, len0)
+            .unwrap()
+            .expect("these rows take the decode kernels");
+        assert_eq!(sels.len(), s);
+        assert_eq!(marks.len(), s - 1);
+
+        let mut seq = cache0.try_clone().unwrap();
+        for i in 0..s {
+            let want = ix.select(&row(i), 1, 1, &mut seq, len0 + i).unwrap();
+            assert_eq!(
+                sels[i].as_ref().map(sel_bits),
+                want.as_ref().map(sel_bits),
+                "selection {seed}/{i}"
+            );
+            let got = if i + 1 < s { &marks[i] } else { &rows_cache };
+            assert_eq!(got.len, seq.len, "len {seed}/{i}");
+            for (name, a, b) in [
+                ("tail", got.tail.as_ref(), seq.tail.as_ref()),
+                ("blocks", got.blocks.as_ref(), seq.blocks.as_ref()),
+            ] {
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert_eq!(a.shape(), b.shape(), "{name} {seed}/{i}");
+                assert_eq!(raw(a), raw(b), "{name} {seed}/{i}");
+            }
+        }
+    }
+}
+
+/// `select_marked` of several rows: the selection and the cache a
+/// multi-row `select` leaves, and per row a mark with the cache a one-row
+/// update leaves. Lengths and shapes match exactly; the tail is bit for bit
+/// the raw keys of the multi-row projection; the blocks match the one-row
+/// updates within bf16 rounding (one-row and multi-row products round
+/// differently).
+#[test]
+fn qsa_marked_rows_match_row_updates() {
+    if crate::qwen4::skip_without_metal() {
+        return;
+    }
+    let g = golden();
+    let hidden = usize_of(&g["indexer"], "hidden");
+    for (seed, kv_len, s) in [(31u64, 3000usize, 9usize), (32, 2049, 4), (33, 4097, 16)] {
+        let (ix, cache0, _) = decode_indexer(seed, 1, kv_len);
+        let (r, d, len0) = (ix.ratio, ix.head_dim, cache0.len);
+        let x = bf16(seed * 10 + 7, &[1, s, hidden], 4.0);
+
+        let mut marked = cache0.try_clone().unwrap();
+        let (sel, marks) = ix.select_marked(&x, s, &mut marked, len0).unwrap();
+        let mut plain = cache0.try_clone().unwrap();
+        let want = ix.select(&x, 1, s, &mut plain, len0).unwrap();
+        assert_eq!(
+            sel.as_ref().map(sel_bits),
+            want.as_ref().map(sel_bits),
+            "selection {seed}"
+        );
+        assert_eq!(marked.len, plain.len);
+        for (a, b) in marked.arrays().into_iter().zip(plain.arrays()) {
+            assert_eq!(a.shape(), b.shape());
+            assert_eq!(raw(a), raw(b), "cache {seed}");
+        }
+        assert_eq!(marks.len(), s - 1);
+
+        let split = (ix.n_heads * d) as i32;
+        let raw_k = ix
+            .proj
+            .forward(&x)
+            .unwrap()
+            .slice(&[0, 0, split], &[1, s as i32, split + d as i32], &[1, 1, 1])
+            .unwrap();
+        let tail0 = cache0.tail.as_ref().unwrap();
+        let held = tail0.shape()[1];
+        let all = tachyon_mlx::concatenate(&[tail0, &raw_k], 1).unwrap();
+
+        let mut row_cache = cache0.try_clone().unwrap();
+        for (i, mark) in marks.iter().enumerate() {
+            let xi = x
+                .slice(
+                    &[0, i as i32, 0],
+                    &[1, i as i32 + 1, hidden as i32],
+                    &[1, 1, 1],
+                )
+                .unwrap()
+                .contiguous()
+                .unwrap();
+            ix.select(&xi, 1, 1, &mut row_cache, len0 + i).unwrap();
+            assert_eq!(mark.len, row_cache.len, "len {seed}/{i}");
+
+            let upto = all
+                .slice(
+                    &[0, 0, 0],
+                    &[1, (held + i + 1) as i32, d as i32],
+                    &[1, 1, 1],
+                )
+                .unwrap();
+            let tail = crate::qwen4::cache::keep_last(&upto, r - 1).unwrap();
+            let got = mark.tail.as_ref().unwrap();
+            assert_eq!(got.shape(), row_cache.tail.as_ref().unwrap().shape());
+            assert_eq!(raw(got), raw(&tail), "tail {seed}/{i}");
+
+            let (got, row) = (
+                mark.blocks.as_ref().unwrap(),
+                row_cache.blocks.as_ref().unwrap(),
+            );
+            assert_eq!(got.shape(), row.shape(), "blocks {seed}/{i}");
+            let (a, b) = (got.to_vec_f32().unwrap(), row.to_vec_f32().unwrap());
+            let worst = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (p - q).abs() / q.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(worst < 0.02, "blocks {seed}/{i}: relative diff {worst}");
+        }
+    }
+}
+
 /// `Indexer::select` on one position, kernel against chain: the same
 /// selection, the same caches, and the same sparse attention over it.
 #[test]

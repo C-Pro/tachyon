@@ -546,11 +546,10 @@ impl ModelGraph {
     /// Draft with the DFlash 2 block draft in `dir` (`TACHYON_DFLASH=dir` at
     /// [`Self::load`]). The draft's context comes from captures of the target's
     /// mixer inputs, recorded by the fused kernels as well as the op-by-op
-    /// layers, so a fused model stays fused; `TACHYON_ROWS_PAD > 0` switches it
-    /// to the op path (`set_fused(false)`): the pad changes a decode step's
-    /// single-row products, which the fused K-row verification does not
-    /// reproduce. Replaces MTP and lookahead;
-    /// takes effect at the next prefill.
+    /// layers, so a fused model stays fused (with `TACHYON_ROWS_PAD > 0` the
+    /// fused decode step and verification both take the batch-invariant
+    /// products). Replaces MTP and lookahead; takes effect at the next
+    /// prefill.
     pub fn enable_dflash(&mut self, dir: impl AsRef<Path>) -> Result<(), Error> {
         let rounds = DflashRounds::load(dir, &self.model)?;
         self.set_dflash(rounds);
@@ -567,9 +566,6 @@ impl ModelGraph {
     pub fn set_dflash(&mut self, rounds: DflashRounds) {
         self.settle();
         self.spec = None;
-        if tachyon_model::qwen4::rows::rows_pad() > 0 {
-            self.model.set_fused(false);
-        }
         self.drop_prefixes(Cause::Cleared);
         self.rounds = Some(Rounds {
             inner: Drafter::Dflash(Box::new(rounds)),
@@ -582,8 +578,7 @@ impl ModelGraph {
     }
 
     /// Stop DFlash drafting and hand the draft back. The model keeps the path
-    /// it has (after `TACHYON_ROWS_PAD`, `model_mut().set_fused(true)`
-    /// restores the fused kernels).
+    /// it has.
     pub fn take_dflash(&mut self) -> Option<tachyon_model::qwen4::Dflash> {
         self.settle();
         match self.rounds.take() {

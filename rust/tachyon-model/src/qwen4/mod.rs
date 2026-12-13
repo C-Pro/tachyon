@@ -18,10 +18,13 @@ pub mod config;
 #[cfg(feature = "mlx")]
 pub mod dflash;
 pub mod dflash_plan;
+pub mod family;
 #[cfg(feature = "mlx")]
 mod fused;
 #[cfg(feature = "mlx")]
 mod gdn;
+#[cfg(feature = "mlx")]
+mod invariant;
 #[cfg(feature = "mlx")]
 pub mod layers;
 #[cfg(feature = "mlx")]

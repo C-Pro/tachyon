@@ -11,5 +11,9 @@ build = "build.rs"
 cxx = "1"
 tachyon-core.workspace = true
 
+[dev-dependencies]
+# The kernel probes in `examples/` start the shared bench guard.
+tachyon-bench.workspace = true
+
 [build-dependencies]
 cxx-build = "1"
