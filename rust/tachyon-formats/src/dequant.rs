@@ -453,7 +453,7 @@ pub fn dequantize_q6_k(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
 pub fn dequantize_q8_0(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
     check_block_length(bytes.len(), Q8_0_BLOCK_BYTES)?;
     let mut out = Vec::with_capacity((bytes.len() / Q8_0_BLOCK_BYTES) * QK_32);
-    for block in bytes.chunks_exact(Q8_0_BLOCK_BYTES) {
+    for block in bytes.as_chunks::<Q8_0_BLOCK_BYTES>().0 {
         out.extend_from_slice(&decode_q8_0_block(block));
     }
     Ok(out)
@@ -463,7 +463,7 @@ pub fn dequantize_q8_0(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
 pub fn dequantize_q5_k(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
     check_block_length(bytes.len(), Q5_K_BLOCK_BYTES)?;
     let mut out = Vec::with_capacity((bytes.len() / Q5_K_BLOCK_BYTES) * QK_K);
-    for block in bytes.chunks_exact(Q5_K_BLOCK_BYTES) {
+    for block in bytes.as_chunks::<Q5_K_BLOCK_BYTES>().0 {
         out.extend_from_slice(&decode_q5_k_block(block));
     }
     Ok(out)
@@ -473,7 +473,7 @@ pub fn dequantize_q5_k(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
 pub fn dequantize_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
     check_block_length(bytes.len(), IQ4_NL_BLOCK_BYTES)?;
     let mut out = Vec::with_capacity((bytes.len() / IQ4_NL_BLOCK_BYTES) * QK_32);
-    for block in bytes.chunks_exact(IQ4_NL_BLOCK_BYTES) {
+    for block in bytes.as_chunks::<IQ4_NL_BLOCK_BYTES>().0 {
         out.extend_from_slice(&decode_iq4_nl_block(block));
     }
     Ok(out)
@@ -483,7 +483,7 @@ pub fn dequantize_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
 pub fn dequantize_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
     check_block_length(bytes.len(), IQ4_XS_BLOCK_BYTES)?;
     let mut out = Vec::with_capacity((bytes.len() / IQ4_XS_BLOCK_BYTES) * QK_K);
-    for block in bytes.chunks_exact(IQ4_XS_BLOCK_BYTES) {
+    for block in bytes.as_chunks::<IQ4_XS_BLOCK_BYTES>().0 {
         out.extend_from_slice(&decode_iq4_xs_block(block));
     }
     Ok(out)
@@ -511,64 +511,76 @@ pub fn dequantize_row_into(
     }
     match ty {
         GgmlType::F32 => {
-            for (dst, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
                 *dst = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
         GgmlType::F16 => {
-            for (dst, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *dst = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
             }
         }
         GgmlType::Bf16 => {
-            for (dst, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            for (dst, c) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *dst = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
             }
         }
         GgmlType::Q8_0 => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_32)
-                .zip(bytes.chunks_exact(Q8_0_BLOCK_BYTES))
+                .as_chunks_mut::<QK_32>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q8_0_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_q8_0_block(blk));
             }
         }
         GgmlType::Iq4Nl => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_32)
-                .zip(bytes.chunks_exact(IQ4_NL_BLOCK_BYTES))
+                .as_chunks_mut::<QK_32>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<IQ4_NL_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_iq4_nl_block(blk));
             }
         }
         GgmlType::Q4K => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_K)
-                .zip(bytes.chunks_exact(Q4_K_BLOCK_BYTES))
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q4_K_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_q4_k_block(blk));
             }
         }
         GgmlType::Q5K => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_K)
-                .zip(bytes.chunks_exact(Q5_K_BLOCK_BYTES))
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q5_K_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_q5_k_block(blk));
             }
         }
         GgmlType::Q6K => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_K)
-                .zip(bytes.chunks_exact(Q6_K_BLOCK_BYTES))
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q6_K_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_q6_k_block(blk));
             }
         }
         GgmlType::Iq4Xs => {
             for (dst, blk) in out
-                .chunks_exact_mut(QK_K)
-                .zip(bytes.chunks_exact(IQ4_XS_BLOCK_BYTES))
+                .as_chunks_mut::<QK_K>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<IQ4_XS_BLOCK_BYTES>().0)
             {
                 dst.copy_from_slice(&decode_iq4_xs_block(blk));
             }
