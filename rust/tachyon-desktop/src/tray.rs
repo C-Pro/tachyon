@@ -142,6 +142,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, Handles)> {
     let open = MenuItem::with_id(app, "open", "Open Tachyon", true, None::<&str>)?;
     let chat = MenuItem::with_id(app, "chat", "Chat", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Quick prompt", true, None::<&str>)?;
+    let tachy = MenuItem::with_id(app, "tachy", "Show or hide Tachy", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Start server", true, None::<&str>)?;
     let restart = MenuItem::with_id(app, "restart", "Restart server", false, None::<&str>)?;
     let copy = MenuItem::with_id(app, "copy-url", "Copy API address", true, None::<&str>)?;
@@ -185,6 +186,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, Handles)> {
     menu.append(&open)?;
     menu.append(&chat)?;
     menu.append(&quick)?;
+    menu.append(&tachy)?;
     menu.append(&sep()?)?;
     menu.append(&toggle)?;
     menu.append(&restart)?;
@@ -334,6 +336,7 @@ fn on_menu(app: &AppHandle, id: &str) {
             let _ = app.emit_to("main", "go", "chat");
         }
         "quick" => crate::quick::toggle(app),
+        "tachy" => crate::tachy::toggle(app),
         "toggle" => {
             if state.server.owns_process() {
                 state.server.stop();

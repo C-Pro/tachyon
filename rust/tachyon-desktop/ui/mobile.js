@@ -235,7 +235,7 @@
     if (S.mode !== "local" && (view === "chat" || view === "agent")) { S.prefs.view = view; savePrefs(); }
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
     if (view === "chat") { scrollEnd(true); }
-    if (view === "models") { paintModels(); localRefresh(); }
+    if (view === "models") { paintModels(); localRefresh(); voicesRefresh(); }
     if (view === "agent") { agentShow(); tachyState(); }
     if (view === "setup") setupRefresh();
     schedule(0);
@@ -1284,6 +1284,76 @@
       await localRefresh();
       paintHub();
     }
+  });
+
+  /* Tachy's voices (src/voice.rs): a list like the models', by kind. */
+  const V = { state: null, dl: null, armed: "", error: "" };
+  async function voicesRefresh() {
+    try { V.state = await core.invoke("voice_state"); } catch { V.state = null; }
+    paintVoices();
+  }
+  function voiceRow(v) {
+    const mb = (b) => `${Math.round(b / 1e6)} MB`;
+    const dl = V.dl && V.dl.id === v.id ? V.dl : null;
+    const partial = v.have > 0 && !v.present;
+    const act = (label, what, primary, disabled) => `<button type="button" class="btn small${primary ? " primary" : ""}" data-act="${what}"${disabled ? " disabled" : ""}>${label}</button>`;
+    let main;
+    if (dl || v.downloading) main = act("Pause", "pause");
+    else if (v.present) main = v.chosen ? act("In use", "", false, true) : act("Use", "use", true);
+    else main = act(partial ? "Resume" : "Download", "download", true, !!V.dl);
+    const del = !dl && (v.present || partial) ? act(V.armed === v.id ? "Tap again" : "Delete", "delete", false) : "";
+    const have = dl ? dl.have : v.have;
+    const bar = dl || partial ? `<div class="progress"><span style="width:${Math.min(100, (have / v.bytes) * 100).toFixed(1)}%"></span></div>` : "";
+    const part = `${Math.floor((have / v.bytes) * 100)}% of ${mb(v.bytes)}`;
+    const note = v.present ? "On the phone" : dl ? part : partial ? `Paused at ${part}` : "";
+    return `<div class="model${v.chosen ? " on" : ""}" data-id="${esc(v.id)}" data-kind="${esc(v.kind)}">
+      <div class="row"><b>${esc(v.name)}</b><span class="spacer"></span><span class="tags">${tag(v.kind === "listen" ? "Listens" : "Speaks", "accent")}${tag(mb(v.bytes))}${v.chosen ? tag("In use", "ok") : ""}</span></div>
+      <small>${esc(v.langs)} - ${esc(v.about)} - license: ${esc(v.license)}</small>${bar}
+      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${del}${main}</div>
+    </div>`;
+  }
+  function paintVoices() {
+    const box = $("#voices-list");
+    if (!box) return;
+    const err = $("#voices-error");
+    err.textContent = V.error;
+    err.hidden = !V.error;
+    if (!V.state) { box.innerHTML = ""; return; }
+    const speaks = V.state.voices.some((v) => v.kind === "speak" && v.chosen);
+    box.innerHTML = V.state.voices.map(voiceRow).join("")
+      + (speaks ? `<div class="row"><span class="faint small">Reading answers with a downloaded voice.</span><span class="spacer"></span><button type="button" class="btn small" data-act="system">Use the phone's voice</button></div>` : "");
+  }
+  $("#voices-list").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (!b || b.disabled) return;
+    const row = e.target.closest(".model");
+    const id = row && row.dataset.id;
+    const act = b.dataset.act;
+    V.error = "";
+    if (act !== "delete") V.armed = "";
+    try {
+      if (act === "download") {
+        const ch = new core.Channel();
+        V.dl = { id, have: 0 };
+        let last = 0;
+        ch.onmessage = (p) => {
+          V.dl = { id, have: p.have };
+          if (Date.now() - last > 300) { last = Date.now(); paintVoices(); }
+        };
+        paintVoices();
+        try { await core.invoke("voice_download", { id, onEvent: ch }); }
+        catch (err) { const t = errText(err); if (!/paused/i.test(t)) V.error = t; }
+        V.dl = null;
+      } else if (act === "pause") await core.invoke("voice_cancel");
+      else if (act === "use") await core.invoke("voice_use", { kind: row.dataset.kind, id });
+      else if (act === "system") await core.invoke("voice_use", { kind: "speak", id: null });
+      else if (act === "delete") {
+        if (V.armed !== id) { V.armed = id; paintVoices(); return; }
+        V.armed = "";
+        await core.invoke("voice_delete", { id });
+      }
+    } catch (err) { V.error = errText(err); }
+    await voicesRefresh();
   });
 
   function fileRow(r, f) {

@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# sherpa-onnx's native code finds its Kotlin classes and fields by name.
+-keep class com.k2fsa.sherpa.onnx.** { *; }

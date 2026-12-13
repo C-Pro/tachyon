@@ -25,7 +25,8 @@ tachyon = ["ondevice", "dep:tachyon-portable", "dep:tachyon-model", "dep:tachyon
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# macos-private-api: Tachy's window is transparent around the creature.
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
@@ -58,6 +59,11 @@ tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
+# Tachy's ears and voice on the computer (`src/voice_engine.rs`). sherpa-onnx
+# stays at 1.13: 2.0 dropped espeak-ng, which the Piper and Kokoro voices need.
+# Its build downloads the prebuilt static library of that release from GitHub.
+sherpa-onnx = "=1.13.8"
+cpal = "0.18"
 
 # rquickjs ships no prebuilt bindings for Android: bindgen makes them at build
 # time from the NDK's headers (README, "Build the Android app").

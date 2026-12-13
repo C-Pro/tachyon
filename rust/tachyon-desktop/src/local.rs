@@ -883,7 +883,7 @@ fn complete(p: &Path, bytes: u64) -> bool {
 }
 
 /// `path` with `suffix` added to its file name.
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
@@ -935,7 +935,7 @@ fn devices() -> Vec<DeviceView> {
 #[cfg(unix)]
 // The `statvfs` fields are u32 on some targets and u64 on others.
 #[allow(clippy::useless_conversion)]
-fn free_space(path: &Path) -> Option<u64> {
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let mut probe = path.to_path_buf();
     while !probe.exists() {
@@ -950,7 +950,7 @@ fn free_space(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_space(_: &Path) -> Option<u64> {
+pub(crate) fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
@@ -1298,7 +1298,7 @@ async fn fetch_whole(
             let url = gguf_hub::file_url(&m.repo, &m.revision, &x.path);
             let report = counted.then_some((m.id.as_str(), done, size));
             fetch_file(
-                local,
+                &local.http,
                 &url,
                 &local.extra_path(m, x),
                 x.bytes,
@@ -1344,7 +1344,7 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
     let url = gguf_hub::file_url(&m.repo, &m.revision, &m.path);
     let target = local.target(m);
     fetch_file(
-        local,
+        &local.http,
         &url,
         &target,
         m.bytes,
@@ -1360,8 +1360,8 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
 /// keeps it only if it has `bytes` bytes and SHA-256 `sha256`. `report`
 /// (id, bytes before this file, total) sends progress.
 #[allow(clippy::too_many_arguments)]
-async fn fetch_file(
-    local: &Local,
+pub(crate) async fn fetch_file(
+    http: &reqwest::Client,
     url: &str,
     dst: &Path,
     bytes: u64,
@@ -1378,7 +1378,7 @@ async fn fetch_file(
     if have > bytes {
         have = 0;
     }
-    let mut req = local.http.get(url);
+    let mut req = http.get(url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }

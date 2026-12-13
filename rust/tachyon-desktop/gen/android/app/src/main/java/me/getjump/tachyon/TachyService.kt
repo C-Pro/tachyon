@@ -87,6 +87,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   private lateinit var input: EditText
   private lateinit var action: ImageView
   private lateinit var mute: ImageView
+  private lateinit var ears: ImageView
   private lateinit var chip: TextView
   private lateinit var choiceBox: LinearLayout
   private var shown = false
@@ -116,6 +117,8 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     wm = getSystemService(WINDOW_SERVICE) as WindowManager
     voice = TachyVoice(this, main, this)
     voice.muted = prefs.getBoolean("muted", false)
+    // The voices chosen in the app, as `voiceSet` last gave them.
+    prefs.getString("voice", null)?.let { runCatching { voice.configure(JSONObject(it)) } }
     thinking = prefs.getString("thinking", "off") ?: "off"
     build()
     wake()
@@ -249,11 +252,13 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       addView(status)
     }
     mute = icon(R.drawable.tachy_sound, "Mute Tachy") { setMuted(!voice.muted) }
+    ears = icon(R.drawable.tachy_mic_off, "Listen all the time") { setAlways(!voice.always) }
     val head = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
       addView(name, LinearLayout.LayoutParams(0, -2, 1f))
-      addView(mute, LinearLayout.LayoutParams(dp(44), dp(44)))
+      addView(ears, LinearLayout.LayoutParams(dp(44), dp(44)))
+      addView(mute, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
       addView(icon(R.drawable.tachy_new, "New conversation") { fresh() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
       addView(icon(R.drawable.tachy_hide, "Hide Tachy") { hide() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
     }
@@ -363,6 +368,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
     }
     setMuted(voice.muted)
+    setAlways(prefs.getBoolean("listening", false))
     paintAction()
     paintChoices()
   }
@@ -464,6 +470,35 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     mute.background = rounded("#1d232d", 22, if (on) "#f2a93b" else "#2a313c")
   }
 
+  /** Listening all the time, or only when asked: the panel's microphone button. */
+  private fun setAlways(on: Boolean) {
+    if (on && !voice.mayListen()) {
+      failed(TachyVoice.NO_MIC)
+      openTachyon()
+    } else if (on && !voice.hasEars) {
+      failed(TachyVoice.NO_EARS)
+    } else {
+      voice.setAlways(on)
+    }
+    paintEars()
+  }
+
+  private fun paintEars() {
+    val on = voice.always
+    prefs.edit().putBoolean("listening", on).apply()
+    ears.setImageResource(if (on) R.drawable.tachy_mic else R.drawable.tachy_mic_off)
+    ears.contentDescription = if (on) "Stop listening all the time" else "Listen all the time"
+    ears.imageTintList = ColorStateList.valueOf(Color.parseColor(if (on) "#2fc4f2" else "#e4e7ec"))
+    ears.background = rounded("#1d232d", 22, if (on) "#2fc4f2" else "#2a313c")
+    restate()
+  }
+
+  /** The voices downloaded and chosen in the app (`src/voice.rs`), from `voiceSet`. */
+  fun voiceSet(engine: JSONObject) {
+    voice.configure(engine)
+    if (::ears.isInitialized) paintEars()
+  }
+
   // --- listening and speaking (TachyVoice.Ear) ---
 
   private fun listen() {
@@ -508,6 +543,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     restate()
   }
 
+  override fun alwaysOff() {
+    paintEars()
+  }
+
   /** The app itself, for what only it can ask, such as the microphone. */
   private fun openTachyon() {
     val i = packageManager.getLaunchIntentForPackage(packageName) ?: return
@@ -540,7 +579,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       busy && working -> TachyView.State.WORKING
       busy -> TachyView.State.THINKING
       now < doneUntil -> TachyView.State.DONE
-      !open && now - lastActive > SLEEP_MS -> TachyView.State.SLEEPING
+      !open && !voice.always && now - lastActive > SLEEP_MS -> TachyView.State.SLEEPING
       else -> TachyView.State.IDLE
     }
     main.removeCallbacks(undone)
@@ -550,6 +589,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       note.isNotEmpty() -> note
       agentStatus.isNotEmpty() -> agentStatus
       speaking -> "Speaking"
+      voice.always -> "Listening for you"
       else -> ""
     }
   }

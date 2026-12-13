@@ -27,6 +27,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.util.concurrent.Executors
+import org.json.JSONObject
 
 /** What the phone's agent can ask of the phone (`src/device.rs`). */
 @TauriPlugin(
@@ -153,6 +154,15 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun petChoices(invoke: Invoke) {
     Pet.choices(invoke.getArgs())
+    invoke.resolve()
+  }
+
+  /** The voices chosen in the app (`src/voice.rs`): kept for the bubble, which may start later. */
+  @Command
+  fun voiceSet(invoke: Invoke) {
+    val engine = JSONObject(invoke.getArgs().toString())
+    activity.getSharedPreferences("tachy", Context.MODE_PRIVATE).edit().putString("voice", engine.toString()).apply()
+    Handler(Looper.getMainLooper()).post { TachyService.instance?.voiceSet(engine) }
     invoke.resolve()
   }
 

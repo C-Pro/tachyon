@@ -42,6 +42,10 @@ mod gguf_hub;
 mod hf;
 mod journal;
 mod local;
+#[cfg(desktop)]
+mod mac_mcp;
+#[cfg(desktop)]
+mod mac_screen;
 #[cfg_attr(desktop, allow(dead_code))]
 mod mcp_client;
 #[cfg(desktop)]
@@ -66,6 +70,8 @@ mod storage;
 #[cfg(desktop)]
 mod sys;
 #[cfg(desktop)]
+mod tachy;
+#[cfg(desktop)]
 mod terminal;
 #[cfg(desktop)]
 mod tern;
@@ -74,6 +80,9 @@ mod text_only;
 mod tray;
 #[cfg(desktop)]
 mod update;
+mod voice;
+#[cfg(desktop)]
+mod voice_engine;
 #[cfg(desktop)]
 mod watch;
 #[cfg_attr(mobile, allow(dead_code))]
@@ -154,6 +163,12 @@ pub fn run() {
     // `tachyon-desktop status` and the other control commands talk to the
     // running app and exit; they never open a window.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // The MCP server a coding agent spawns for screen control; it speaks on
+    // stdio and never opens a window.
+    if argv.first().is_some_and(|c| c == "mac-mcp") {
+        mac_mcp::serve();
+        std::process::exit(0);
+    }
     if argv
         .first()
         .is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help")
@@ -263,11 +278,28 @@ pub fn run() {
             app::reveal,
             app::open_url,
             app::quit,
+            voice::voice_state,
+            voice::voice_download,
+            voice::voice_cancel,
+            voice::voice_delete,
+            voice::voice_use,
+            tachy::tachy_ready,
+            tachy::tachy_say,
+            tachy::tachy_answer,
+            tachy::tachy_stop,
+            tachy::tachy_new,
+            tachy::tachy_option,
+            tachy::tachy_mic,
+            tachy::tachy_sound,
+            tachy::tachy_listen,
+            tachy::tachy_layout,
         ])
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            let voices = voice::Voices::new(data_dir.join("voice"), &config_dir);
+            app.manage(voices.clone());
             let state = App::new(config_dir, data_dir);
             app.manage(state);
             app.manage(tray::TrayState::new());
@@ -288,6 +320,7 @@ pub fn run() {
             });
             tray::create(app.handle())?;
             quick::apply_saved(app.handle());
+            tachy::start(app.handle(), &voices)?;
             app::reconcile_share(app.handle());
             front::reconcile(app.handle());
             control::serve(app.handle().clone());
@@ -310,6 +343,8 @@ pub fn run() {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main(window.app_handle());
+                    } else if window.label() == tachy::LABEL {
+                        tachy::toggle(window.app_handle());
                     } else {
                         quick::hide(window.app_handle());
                     }

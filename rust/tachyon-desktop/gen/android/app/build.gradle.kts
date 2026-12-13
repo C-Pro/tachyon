@@ -1,3 +1,5 @@
+import java.net.URI
+import java.security.MessageDigest
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -95,7 +97,57 @@ rust {
     rootDirRel = "../../../"
 }
 
+// sherpa-onnx's Android library runs Tachy's downloaded voices (src/voice.rs). 1.13 keeps
+// espeak-ng, which the Piper voices read with; 2.0 dropped it. Its 38 MB stay out of git: the
+// build fetches the release's file once and checks it against this hash.
+val sherpaAar = file("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar")
+val sherpaUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+val sherpaSha256 = "b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
+
+/** Downloads [url] to [target] unless it is there with [sha256] already, and checks it. */
+abstract class FetchChecked : DefaultTask() {
+    @get:Input abstract val url: Property<String>
+    @get:Input abstract val sha256: Property<String>
+    @get:OutputFile abstract val target: RegularFileProperty
+
+    private fun digest(f: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { input ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { b -> "%02x".format(b) }
+    }
+
+    @TaskAction
+    fun fetch() {
+        val f = target.get().asFile
+        if (f.exists() && digest(f) == sha256.get()) return
+        f.parentFile.mkdirs()
+        val part = File(f.path + ".part")
+        URI(url.get()).toURL().openStream().use { input -> part.outputStream().use { out -> input.copyTo(out) } }
+        val got = digest(part)
+        if (got != sha256.get()) {
+            part.delete()
+            throw GradleException("${f.name}: got sha256 $got, want ${sha256.get()}")
+        }
+        if (!part.renameTo(f)) throw GradleException("${f.name}: could not move the download into place")
+    }
+}
+
+val fetchSherpa by tasks.registering(FetchChecked::class) {
+    url.set(sherpaUrl)
+    sha256.set(sherpaSha256)
+    target.set(sherpaAar)
+}
+tasks.named("preBuild") { dependsOn(fetchSherpa) }
+
 dependencies {
+    implementation(files(sherpaAar))
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")

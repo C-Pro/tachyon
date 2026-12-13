@@ -139,6 +139,12 @@
         <div id="models-list" class="list"></div>
       </div>
       <div class="card stack">
+        <h2>Tachy's voice</h2>
+        <p class="muted small">Tachy hears you with a listening voice and answers with a speaking one, both on this phone, without a network. A listening voice also lets Tachy listen all the time (the microphone button on its panel). Without them it uses the phone's own speech services.</p>
+        <div class="error" id="voices-error" role="alert" hidden></div>
+        <div id="voices-list" class="list"></div>
+      </div>
+      <div class="card stack">
         <h2>Find on Hugging Face</h2>
         <p class="muted small">Any public repo with GGUF files. Q4_0 files run fastest here: the phone's CPU, GPU and NPU kernels are made for them; other formats run, mostly on the CPU.</p>
         <form id="hub-form" class="row" autocomplete="off">

@@ -1634,7 +1634,7 @@ fn acp_found(path: &str) -> acp::Found {
 
 /// The ACP agents the Agent page can run, and why others cannot. Writes
 /// nothing; opening one writes its profile.
-fn acp_kinds(state: &App) -> serde_json::Value {
+pub(crate) fn acp_kinds(state: &App) -> serde_json::Value {
     let cfg = state.store.get();
     let t = agent_target(state, &cfg);
     let found = acp_found(&state.path_env());
@@ -1659,9 +1659,9 @@ pub async fn acp_agents(state: State<'_, App>) -> Res<serde_json::Value> {
 #[derive(Serialize)]
 pub struct AcpOpened {
     /// The session, once its agent runs.
-    key: Option<u32>,
+    pub(crate) key: Option<u32>,
     /// As for [`LaunchOutcome::confirm`]: nothing started.
-    confirm: Option<String>,
+    pub(crate) confirm: Option<String>,
     /// The agent's `agentInfo` and the session it opened.
     info: serde_json::Value,
     cwd: String,
@@ -1675,6 +1675,17 @@ async fn acp_start(
     agent: &str,
     cwd: Option<String>,
     trust_foreign: bool,
+) -> Res<AcpOpened> {
+    acp_start_with(app, agent, cwd, trust_foreign, Vec::new()).await
+}
+
+/// As [`acp_start`], with MCP servers `more` beside the agent's own.
+pub(crate) async fn acp_start_with(
+    app: &AppHandle,
+    agent: &str,
+    cwd: Option<String>,
+    trust_foreign: bool,
+    more: Vec<serde_json::Value>,
 ) -> Res<AcpOpened> {
     let state = app.state::<App>();
     let cfg = state.store.get();
@@ -1720,7 +1731,13 @@ async fn acp_start(
             .collect(),
         cwd: cwd.clone(),
         path: state.path_env(),
-        mcp: entry["mcpServers"].as_array().cloned().unwrap_or_default(),
+        mcp: entry["mcpServers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .chain(more)
+            .collect(),
     };
     let meta = serde_json::json!({
         "agent": agent,

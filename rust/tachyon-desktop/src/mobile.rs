@@ -395,6 +395,18 @@ pub fn run() {
             ));
             app.manage(agents);
             app.manage(local);
+            let voices =
+                crate::voice::Voices::new(app.path().app_data_dir()?.join("voice"), &config);
+            // Tachy's bubble runs the voices in Kotlin (`TachyVoice.kt`): it gets their files.
+            #[cfg(target_os = "android")]
+            voices.on_change(|engine| {
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::device::call("voiceSet", engine) {
+                        eprintln!("tachy voice: {e}");
+                    }
+                });
+            });
+            app.manage(voices);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -419,7 +431,12 @@ pub fn run() {
             crate::local::phone_local_chat,
             crate::phone_agent::phone_local_agent,
             crate::pet::phone_pet,
-            crate::device::phone_setup
+            crate::device::phone_setup,
+            crate::voice::voice_state,
+            crate::voice::voice_download,
+            crate::voice::voice_cancel,
+            crate::voice::voice_delete,
+            crate::voice::voice_use
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

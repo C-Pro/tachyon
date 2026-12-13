@@ -1775,12 +1775,51 @@ const prefsPage = {
         <button type="button" class="btn ghost danger" data-act="quit">Quit Tachyon</button>
         <button class="btn primary">Save</button></div>
     </form>
+    <div class="card stack" id="voice-card"></div>
     <div class="card stack" id="share-card"></div>
     <div class="card stack" id="engine-card"></div>
     <div class="card stack" id="update-card"></div>`;
+    this.voices();
     this.share();
     this.engine();
     this.updates();
+  },
+  // Tachy's ears and voice: models that run on this computer, downloaded here.
+  async voices() {
+    let v;
+    try { v = await invoke("voice_state"); } catch { return; }
+    const mb = (b) => `${Math.round(b / 1e6)} MB`;
+    const row = (x) => {
+      const dl = this.voiceDl?.id === x.id ? this.voiceDl : null;
+      const state = dl ? `${Math.floor((100 * dl.have) / Math.max(dl.total, 1))}% of ${mb(x.bytes)}`
+        : x.present ? (x.chosen ? "In use" : "Downloaded") : x.have ? `Paused, ${mb(x.have)} of ${mb(x.bytes)}` : mb(x.bytes);
+      const acts = dl ? `<button type="button" class="btn ghost" data-act="voice-cancel">Pause</button>`
+        : x.present ? `${x.chosen ? "" : `<button type="button" class="btn" data-act="voice-use" data-id="${x.id}" data-kind="${x.kind}">Use</button>`}
+            <button type="button" class="btn ghost danger" data-act="voice-delete" data-id="${x.id}">Delete</button>`
+        : `<button type="button" class="btn" data-act="voice-get" data-id="${x.id}" ${this.voiceDl || x.downloading ? "disabled" : ""}>Download</button>`;
+      return `<div class="row small"><div style="min-width:0"><b>${esc(x.name)}</b> <span class="faint">${esc(x.langs)} · ${esc(x.license)}</span>
+          <div class="muted">${esc(x.about)}</div></div><span class="spacer"></span><span class="muted mono">${state}</span>${acts}</div>`;
+    };
+    const kind = (k) => v.voices.filter((x) => x.kind === k).map(row).join("");
+    const speakNone = !v.voices.some((x) => x.kind === "speak" && x.chosen);
+    morph($("#voice-card"), `<div class="row"><h3>Voice</h3><span class="spacer"></span>${v.free != null ? `<span class="small muted">${mb(v.free)} free</span>` : ""}</div>
+      <div class="small muted">Tachy hears you with a listening model and answers with a speaking one; both run on this computer. Show Tachy from the menu bar icon.</div>
+      <div class="small muted">Listening</div>${kind("listen")}
+      <div class="small muted">Speaking${speakNone ? ": the system voice now" : ""}</div>${kind("speak")}
+      ${speakNone ? "" : `<div class="row small"><span class="spacer"></span><button type="button" class="btn ghost" data-act="voice-system">Use the system voice</button></div>`}`);
+  },
+  async voiceGet(id) {
+    const ch = new window.__TAURI__.core.Channel();
+    this.voiceDl = { id, have: 0, total: 1 };
+    let last = 0;
+    ch.onmessage = (p) => {
+      this.voiceDl = { id, have: p.have, total: p.total };
+      if (Date.now() - last > 400) { last = Date.now(); this.voices(); }
+    };
+    try { await invoke("voice_download", { id, onEvent: ch }); toast("info", "Downloaded."); }
+    catch (err) { toast("error", errText(err)); }
+    this.voiceDl = null;
+    this.voices();
   },
   async engine() {
     let e;
@@ -1866,6 +1905,13 @@ prefsPage.el.addEventListener("click", async (e) => {
   const sh = S.share;
   switch (b.dataset.act) {
     case "quit": return invoke("quit");
+    case "voice-get": return prefsPage.voiceGet(b.dataset.id);
+    case "voice-cancel": await run(() => invoke("voice_cancel")); return;
+    case "voice-use": await run(() => invoke("voice_use", { kind: b.dataset.kind, id: b.dataset.id })); return prefsPage.voices();
+    case "voice-system": await run(() => invoke("voice_use", { kind: "speak", id: null })); return prefsPage.voices();
+    case "voice-delete":
+      if (!(await ask({ title: "Delete this voice?", body: "Its files are removed; download it again to use it.", ok: "Delete", danger: true }))) return;
+      await run(() => invoke("voice_delete", { id: b.dataset.id })); return prefsPage.voices();
     case "token-clear": await run(() => invoke("prefs_set", { prefs: { remote_token: "" } }), "Cleared."); return prefsPage.show();
     case "find": {
       const box = $("#found");
