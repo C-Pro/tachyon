@@ -190,8 +190,75 @@ impl GroupedConv {
     }
 
     /// `out[t] = sum_tap (base[side, tap] + delta[t, side, tap]) * h[t - tap]`,
-    /// rows before the block's first reading zero.
+    /// rows before the block's first reading zero. One kernel
+    /// ([`CONV_SOURCE`]) for bf16 rows, with the ops' roundings; the ops
+    /// otherwise.
     fn apply(&self, h: &MlxArray, deltas: &MlxArray, side: usize, s: usize) -> R<MlxArray> {
+        if let Some(out) = self.apply_kernel(h, deltas, side, s)? {
+            return Ok(out);
+        }
+        self.apply_ops(h, deltas, side, s)
+    }
+
+    fn apply_kernel(
+        &self,
+        h: &MlxArray,
+        deltas: &MlxArray,
+        side: usize,
+        s: usize,
+    ) -> R<Option<MlxArray>> {
+        use tachyon_mlx::{MathMode, MetalOutput};
+        let d = self.groups * self.group;
+        let bf16 = |a: &MlxArray| a.dtype() == "bfloat16";
+        if !tachyon_mlx::metal_available()
+            || !(bf16(h) && bf16(deltas) && bf16(&self.base))
+            || h.shape() != [1, s, d]
+            || deltas.shape() != [1, s, 2, self.taps, self.groups]
+            || self.base.shape() != [2, self.taps, d]
+            || side > 1
+            || s == 0
+        {
+            return Ok(None);
+        }
+        let params: Vec<u8> = [s, d, self.taps, self.groups, self.group, side]
+            .iter()
+            .flat_map(|&v| (v as i32).to_le_bytes())
+            .collect();
+        CONV.with(|cell| -> R<Option<MlxArray>> {
+            if cell.get().is_none() {
+                let source = format!("{}\n{CONV_SOURCE}", tachyon_mlx::METAL_PREAMBLE);
+                let kernel = tachyon_mlx::fused_kernel(
+                    CONV_LIBRARY,
+                    &source,
+                    "tq_draft_conv",
+                    MathMode::Safe,
+                )?;
+                let _ = cell.set(kernel);
+            }
+            let kernel = cell.get().expect("set above");
+            // The kernel reads row-contiguous arrays (no-ops for these).
+            let (h, deltas, base) = (
+                h.contiguous()?,
+                deltas.contiguous()?,
+                self.base.contiguous()?,
+            );
+            let out = kernel
+                .launch(
+                    &[&h, &deltas, &base],
+                    &[MetalOutput {
+                        shape: vec![1, s, d],
+                        dtype: DType::BF16,
+                    }],
+                    &params,
+                    [d as u32, s as u32, 1],
+                    [d.min(256) as u32, 1, 1],
+                )?
+                .remove(0);
+            Ok(Some(out))
+        })
+    }
+
+    fn apply_ops(&self, h: &MlxArray, deltas: &MlxArray, side: usize, s: usize) -> R<MlxArray> {
         let d = self.groups * self.group;
         let (taps, groups) = (self.taps as i32, self.groups as i32);
         let delta = deltas.slice(
@@ -737,6 +804,11 @@ impl Dflash {
         let scores = a
             .matmul(&b.transpose(&[0, 2, 1])?)?
             .add(&reshape(&unary, &[slots, 1, k])?)?;
+        // One graph pass for both readbacks: reading `cand_i32` first would
+        // wait for the head and top k, then again for the selector.
+        let both = [cand_i32, scores];
+        tachyon_mlx::eval(&both)?;
+        let [cand_i32, scores] = both;
         let ids = cand_i32.to_vec_i32()?;
         let scores = scores.to_vec_f32()?;
         let candidates: Vec<Vec<u32>> = (0..slots)
@@ -918,7 +990,51 @@ inline void tq_round(
 thread_local! {
     static TOP_K: std::cell::OnceCell<(tachyon_mlx::FusedKernel, tachyon_mlx::FusedKernel)> =
         const { std::cell::OnceCell::new() };
+    static CONV: std::cell::OnceCell<tachyon_mlx::FusedKernel> = const { std::cell::OnceCell::new() };
 }
+
+const CONV_LIBRARY: &str = "tachyon_dflash_conv";
+
+/// [`GroupedConv::apply`] in one dispatch, one thread per output element
+/// (grid `[d, rows]`): each product and sum rounds to bf16 as the separate
+/// ops do (MLX computes a bf16 op in f32 and rounds the result), and taps
+/// at or past the row count are skipped as the op loop skips them.
+const CONV_SOURCE: &str = r#"
+struct TqConv {
+  int s;
+  int d;
+  int taps;
+  int groups;
+  int group;
+  int side;
+};
+
+[[kernel]] void tq_draft_conv(
+    const device bfloat16_t* h [[buffer(0)]],
+    const device bfloat16_t* deltas [[buffer(1)]],
+    const device bfloat16_t* base [[buffer(2)]],
+    device bfloat16_t* out [[buffer(3)]],
+    constant TqConv& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  const int c = int(gid.x);
+  const int t = int(gid.y);
+  if (c >= p.d || t >= p.s) {
+    return;
+  }
+  const int g = c / p.group;
+  const int taps = min(p.taps, p.s);
+  bfloat16_t acc = static_cast<bfloat16_t>(0.0f);
+  for (int tap = 0; tap < taps; tap++) {
+    const bfloat16_t coef = static_cast<bfloat16_t>(
+        float(base[(p.side * p.taps + tap) * p.d + c]) +
+        float(deltas[((t * 2 + p.side) * p.taps + tap) * p.groups + g]));
+    const bfloat16_t hv = t >= tap ? h[(t - tap) * p.d + c] : static_cast<bfloat16_t>(0.0f);
+    const bfloat16_t prod = static_cast<bfloat16_t>(float(coef) * float(hv));
+    acc = tap == 0 ? prod : static_cast<bfloat16_t>(float(acc) + float(prod));
+  }
+  out[t * p.d + c] = acc;
+}
+"#;
 
 /// The ids of the `k` largest of each of `rows` rows of f32 `logits`
 /// `[1, rows, vocab]`, best first (ties to the lower id), as u32
@@ -1002,6 +1118,65 @@ fn read_mask_row(path: &Path, hidden: usize) -> R<MlxArray> {
 mod tests {
     use super::super::dflash_plan::tests::{DIMS, DIR, draft_dir, rng};
     use super::*;
+
+    /// The conv kernel gives the op chain's bits, both sides, every row
+    /// count up to a block and past the tap count.
+    #[test]
+    fn conv_kernel_matches_ops() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        let (taps, group, d) = (2usize, 16usize, 2048usize);
+        let groups = d / group;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut bf16 = |shape: &[usize], scale: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+                })
+                .collect();
+            MlxArray::from_f32(shape, &v)
+                .unwrap()
+                .astype(DType::BF16)
+                .unwrap()
+        };
+        let base = bf16(&[2, taps, d], 1.5);
+        let conv = GroupedConv {
+            base: base.try_clone().unwrap(),
+            proj: Lin::Dense(bf16(&[2 * taps * groups, d], 0.05)),
+            taps,
+            groups,
+            group,
+        };
+        for s in [1usize, 2, 3, 8, 16] {
+            let h = bf16(&[1, s, d], 3.0);
+            let deltas = bf16(&[1, s, 2, taps, groups], 0.7);
+            for side in 0..2 {
+                let got = conv
+                    .apply_kernel(&h, &deltas, side, s)
+                    .unwrap()
+                    .expect("bf16 rows take the kernel");
+                let want = conv.apply_ops(&h, &deltas, side, s).unwrap();
+                assert_eq!(got.shape(), want.shape());
+                let bits = |a: &MlxArray| -> Vec<u32> {
+                    a.astype(DType::F32)
+                        .unwrap()
+                        .to_vec_f32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                let (g, w) = (bits(&got), bits(&want));
+                let bad = g.iter().zip(&w).filter(|(a, b)| a != b).count();
+                assert_eq!(bad, 0, "rows {s} side {side}: {bad} of {} differ", g.len());
+            }
+        }
+    }
 
     /// The two-pass top-k gives the sorted top `k` (ties to the lower id) of
     /// rows with ties, a vocabulary that does not fill its last chunk and
