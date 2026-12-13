@@ -1167,7 +1167,7 @@
   /* ---- models on this phone ---- */
 
   const M = { armed: "", errors: {}, results: null, open: "", files: {} };
-  const FIT = { fits: ["ok", "Fits"], tight: ["warn", "Tight fit"], too_big: ["err", "Too big for this phone"] };
+  const FIT = { fits: ["ok", "Fits"], tight: ["warn", "Tight fit"], too_big: ["err", "Too big for this phone"], streams: ["warn", "Larger than memory: runs slowly from storage"] };
   const tag = (text, kind) => `<span class="tag ${kind || ""}">${esc(text)}</span>`;
   const baseName = (p) => p.split("/").pop();
 

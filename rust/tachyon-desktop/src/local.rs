@@ -61,9 +61,13 @@ pub struct Model {
     /// Small files a checkpoint needs besides its weights.
     #[serde(default)]
     pub extra: Vec<Extra>,
+    /// The weights of a checkpoint published in several files, each kept
+    /// whole; `path` is then their index. Empty for one weights file.
+    #[serde(default)]
+    pub shards: Vec<Extra>,
 }
 
-/// A small file downloaded whole next to a checkpoint's weights.
+/// A file of a checkpoint downloaded whole into its folder.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Extra {
     pub path: String,
@@ -80,6 +84,11 @@ impl Model {
     pub fn tachyon(&self) -> bool {
         self.runtime == TACHYON
     }
+
+    /// The bytes the weights take: the one file, or the index and shards.
+    pub fn size(&self) -> u64 {
+        self.bytes + self.shards.iter().map(|s| s.bytes).sum::<u64>()
+    }
 }
 
 struct Known {
@@ -95,13 +104,16 @@ struct Known {
     runtime: &'static str,
     /// Path, size and SHA-256 of each [`Extra`].
     extra: &'static [(&'static str, u64, &'static str)],
+    /// Path, size and SHA-256 of each shard ([`Model::shards`]).
+    shards: &'static [(&'static str, u64, &'static str)],
 }
 
 /// Models known to run on phones. The GGUF files are all Q4_0: the format
 /// the CPU (KleidiAI), GPU (Adreno OpenCL) and NPU (Hexagon) kernels of
 /// llama.cpp are made for. The MLX checkpoints are 4-bit, for tachyon's
 /// runtime. Sizes, hashes and commits are Hugging Face's, except a
-/// checkpoint's weights, pinned as the app's text-only copy.
+/// checkpoint's weights in one file, pinned as the app's text-only copy; a
+/// checkpoint in several files keeps them whole.
 const KNOWN: &[Known] = &[
     Known {
         name: "Qwen3.5 2B",
@@ -114,6 +126,7 @@ const KNOWN: &[Known] = &[
         params: 1_881_825_088,
         architecture: "qwen35",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -127,6 +140,7 @@ const KNOWN: &[Known] = &[
         params: 752_393_024,
         architecture: "qwen35",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -140,6 +154,7 @@ const KNOWN: &[Known] = &[
         params: 4_205_751_296,
         architecture: "qwen35",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -153,6 +168,7 @@ const KNOWN: &[Known] = &[
         params: 999_885_952,
         architecture: "gemma3",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -166,6 +182,7 @@ const KNOWN: &[Known] = &[
         params: 1_170_340_608,
         architecture: "lfm2",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -179,6 +196,7 @@ const KNOWN: &[Known] = &[
         params: 3_212_749_888,
         architecture: "llama",
         runtime: "",
+        shards: &[],
         extra: &[],
     },
     Known {
@@ -192,6 +210,7 @@ const KNOWN: &[Known] = &[
         params: 752_393_024,
         architecture: "qwen3_5",
         runtime: TACHYON,
+        shards: &[],
         extra: &[
             (
                 "config.json",
@@ -216,6 +235,7 @@ const KNOWN: &[Known] = &[
         params: 1_881_825_088,
         architecture: "qwen3_5",
         runtime: TACHYON,
+        shards: &[],
         extra: &[
             (
                 "config.json",
@@ -229,12 +249,87 @@ const KNOWN: &[Known] = &[
             ),
         ],
     },
+    // Larger than a phone's memory. tachyon maps the weights and reads the
+    // routed experts a step picks from storage as it needs them
+    // (`docs/BACKENDS.md`), so it runs, slowly. The vision tower (0.9 GB)
+    // stays in the shards: cutting it out would rewrite every shard.
+    Known {
+        name: "Qwen4 35B-A3B",
+        repo: "mlx-community/Qwen4-35B-A3B-4bit",
+        revision: "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+        path: "model.safetensors.index.json",
+        bytes: 251_324,
+        sha256: "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d",
+        license: "apache-2.0",
+        // The name's count; the index's metadata counts packed words.
+        params: 35_000_000_000,
+        architecture: "qwen4_moe",
+        runtime: TACHYON,
+        extra: &[
+            (
+                "config.json",
+                4765,
+                "437067504388d4462cf21df0ca2f9efea7109512146956791e0e3feeab4f50db",
+            ),
+            (
+                "tokenizer.json",
+                13_305_274,
+                "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+            ),
+        ],
+        shards: &[
+            (
+                "model-00001-of-00007.safetensors",
+                4_840_536_296,
+                "5e92b2bce2d6d16b1109e88368a5a9719742e28a30ff00ebe3d8fa8715ffaa46",
+            ),
+            (
+                "model-00002-of-00007.safetensors",
+                5_040_107_375,
+                "6394247eb54b945dd0d29cd29fc77a26573575d419c73c8b8075d63b89e89cbd",
+            ),
+            (
+                "model-00003-of-00007.safetensors",
+                5_309_039_490,
+                "677267e5808516df50aacf7ea9b388156901aac6b70c77a781708c6fe4c421bd",
+            ),
+            (
+                "model-00004-of-00007.safetensors",
+                5_269_865_294,
+                "cab1e494c925968c31be7502034576f4046c26e71fc23ee6f59a40063317c229",
+            ),
+            (
+                "model-00005-of-00007.safetensors",
+                5_266_925_558,
+                "cce33105d02b5ce64e8d4d45ddda0e90c760be25c1c683255510d903691ba8c2",
+            ),
+            (
+                "model-00006-of-00007.safetensors",
+                5_360_164_735,
+                "27fecdee1a97dc43e943c2541e0989b3e23c1c977df691f3a7332986e0ce62bc",
+            ),
+            (
+                "model-00007-of-00007.safetensors",
+                1_068_319_037,
+                "dc74cdf43a2e5f072801154001fe05b290117a73d8d6def012bfe8b3ade488a3",
+            ),
+        ],
+    },
 ];
 
 /// The model a phone uses until another is chosen.
 pub const DEFAULT: &str = "unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_0.gguf";
 
 fn known() -> Vec<Model> {
+    let files = |list: &[(&str, u64, &str)]| -> Vec<Extra> {
+        list.iter()
+            .map(|&(path, bytes, sha256)| Extra {
+                path: path.into(),
+                bytes,
+                sha256: sha256.into(),
+            })
+            .collect()
+    };
     KNOWN
         .iter()
         .map(|k| {
@@ -261,15 +356,8 @@ fn known() -> Vec<Model> {
                 params: k.params,
                 architecture: k.architecture.into(),
                 runtime: k.runtime.into(),
-                extra: k
-                    .extra
-                    .iter()
-                    .map(|&(path, bytes, sha256)| Extra {
-                        path: path.into(),
-                        bytes,
-                        sha256: sha256.into(),
-                    })
-                    .collect(),
+                extra: files(k.extra),
+                shards: files(k.shards),
             }
         })
         .collect()
@@ -584,8 +672,10 @@ impl Inner {
 
     /// The model file, or a checkpoint's weights.
     fn target(&self, m: &Model) -> PathBuf {
-        if m.tachyon() {
+        if m.tachyon() && m.shards.is_empty() {
             self.folder(m).join(text_only::WEIGHTS)
+        } else if m.tachyon() {
+            self.folder(m).join(gguf_hub::base_name(&m.path))
         } else {
             self.store.join(&m.file)
         }
@@ -614,11 +704,50 @@ impl Inner {
         self.folder(m).join(gguf_hub::base_name(&x.path))
     }
 
+    /// Where a checkpoint in several files pushed over adb is picked up: a
+    /// folder named like its repo (`Qwen4-35B-A3B-4bit/`), as `hf download
+    /// --local-dir` leaves it.
+    fn pushed_folder(&self, m: &Model) -> Option<PathBuf> {
+        if m.shards.is_empty() {
+            return None;
+        }
+        let name = m.repo.rsplit('/').next()?;
+        self.pushed.as_ref().map(|p| p.join(name))
+    }
+
+    /// Every file of a checkpoint in several files, each kept whole: the
+    /// index, the small files and the shards.
+    fn whole_files(&self, m: &Model) -> Vec<Extra> {
+        let index = Extra {
+            path: m.path.clone(),
+            bytes: m.bytes,
+            sha256: m.sha256.clone(),
+        };
+        std::iter::once(index)
+            .chain(m.extra.iter().cloned())
+            .chain(m.shards.iter().cloned())
+            .collect()
+    }
+
+    /// A complete copy of file `x` of `m`: the app's, else a pushed one.
+    fn located(&self, m: &Model, x: &Extra) -> Option<PathBuf> {
+        let name = gguf_hub::base_name(&x.path);
+        std::iter::once(self.extra_path(m, x))
+            .chain(self.pushed_folder(m).map(|p| p.join(name)))
+            .find(|p| complete(p, x.bytes))
+    }
+
     /// The complete model file, downloaded or pushed. A pushed file is only
     /// a candidate: [`Inner::adopt`] checks it before anything reads it. A
     /// checkpoint also needs its extra files.
     pub fn present(&self, m: &Model) -> Option<PathBuf> {
-        let complete = |p: &Path, bytes| std::fs::metadata(p).is_ok_and(|f| f.len() == bytes);
+        if !m.shards.is_empty() {
+            let files = self.whole_files(m);
+            return files
+                .iter()
+                .all(|x| self.located(m, x).is_some())
+                .then(|| self.folder(m));
+        }
         if m.tachyon()
             && !m
                 .extra
@@ -634,7 +763,19 @@ impl Inner {
 
     fn have(&self, m: &Model) -> u64 {
         if self.present(m).is_some() {
-            m.bytes
+            m.size()
+        } else if !m.shards.is_empty() {
+            // The index and shards here; ready only once present.
+            let index = self.whole_files(m).swap_remove(0);
+            let here: u64 = std::iter::once(&index)
+                .chain(&m.shards)
+                .map(|x| match self.located(m, x) {
+                    Some(_) => x.bytes,
+                    None => std::fs::metadata(with_suffix(&self.extra_path(m, x), ".part"))
+                        .map_or(0, |f| f.len().min(x.bytes)),
+                })
+                .sum();
+            here.min(m.size() - 1)
         } else {
             std::fs::metadata(self.partial(m)).map_or(0, |f| f.len())
         }
@@ -660,6 +801,45 @@ impl Inner {
             .map_err(|e| format!("cannot create {}: {e}", self.store.display()))?;
         import(&src, &self.importing(m), &target, &m.sha256)?;
         Ok(target)
+    }
+
+    /// Moves the pushed files of a checkpoint in several files into the
+    /// app's storage, each checked against its SHA-256 on the way, as
+    /// [`Inner::adopt`] does for one file.
+    #[cfg(any(feature = "tachyon", test))]
+    fn adopt_checkpoint(&self, m: &Model, send: &dyn Fn(Event)) -> Res<()> {
+        let Some(pushed) = self.pushed_folder(m) else {
+            return Ok(());
+        };
+        let files = self.whole_files(m);
+        let waiting: Vec<&Extra> = files
+            .iter()
+            .filter(|x| !complete(&self.extra_path(m, x), x.bytes))
+            .collect();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let folder = self.folder(m);
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+        for (i, x) in waiting.iter().enumerate() {
+            let src = pushed.join(gguf_hub::base_name(&x.path));
+            if !complete(&src, x.bytes) {
+                return Err(format!("Download {} first.", m.name));
+            }
+            send(Event::Status {
+                text: format!(
+                    "Checking the copied model, file {} of {}...",
+                    i + 1,
+                    waiting.len()
+                ),
+            });
+            let dst = self.extra_path(m, x);
+            import(&src, &with_suffix(&dst, ".import"), &dst, &x.sha256)?;
+        }
+        // Empty now; anything else pushed there stays.
+        let _ = std::fs::remove_dir(&pushed);
+        Ok(())
     }
 
     /// Where the library that runs on the NPU is written for the NPU to load.
@@ -695,6 +875,11 @@ impl Inner {
             cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether `p` is a file of `bytes` bytes.
+fn complete(p: &Path, bytes: u64) -> bool {
+    std::fs::metadata(p).is_ok_and(|f| f.len() == bytes)
 }
 
 /// `path` with `suffix` added to its file name.
@@ -769,12 +954,14 @@ fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// Whether a model of `bytes` fits a phone with `memory` bytes of RAM at a
-/// context of `context` tokens. An estimate: the weights, the context's cache
-/// and the runtime's buffers (about 15% and 300 MB at 8192 tokens, the cache
-/// part growing with the context), against the share of the RAM Android
-/// leaves an app in the foreground before it starts to close others.
-fn fit(bytes: u64, memory: Option<u64>, context: usize) -> &'static str {
+/// How a model of `bytes` sits in a phone with `memory` bytes of RAM at a
+/// context of `context` tokens: `fits`, `tight` or `too_big`. An estimate:
+/// the weights, the context's cache and the runtime's buffers (about 15% and
+/// 300 MB at 8192 tokens, the cache part growing with the context), against
+/// the share of the RAM Android leaves an app in the foreground before it
+/// starts to close others. tachyon maps a checkpoint (`mapped`), so one too
+/// big for that still runs, reading from storage: `streams`.
+fn fit(bytes: u64, memory: Option<u64>, context: usize, mapped: bool) -> &'static str {
     let Some(memory) = memory else { return "" };
     let need = bytes as f64 * 1.15 + 300e6 * context as f64 / CONTEXT as f64;
     let memory = memory as f64;
@@ -782,6 +969,8 @@ fn fit(bytes: u64, memory: Option<u64>, context: usize) -> &'static str {
         "fits"
     } else if need <= memory * 0.60 {
         "tight"
+    } else if mapped {
+        "streams"
     } else {
         "too_big"
     }
@@ -799,10 +988,11 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
         .into_iter()
         .map(|m| {
             let have = local.have(&m);
+            let size = m.size();
             ModelView {
                 builtin: KNOWN.iter().any(|k| m.repo == k.repo && m.path == k.path),
-                ready: have == m.bytes,
-                fit: fit(m.bytes, memory, local.context()),
+                ready: have == size,
+                fit: fit(size, memory, local.context(), m.tachyon()),
                 have,
                 id: m.id,
                 name: m.name,
@@ -811,8 +1001,8 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
                 license: m.license,
                 params: m.params,
                 architecture: m.architecture,
+                bytes: size,
                 runtime: m.runtime,
-                bytes: m.bytes,
             }
         })
         .collect();
@@ -842,9 +1032,9 @@ pub async fn phone_local_state(local: State<'_, Local>) -> Res<View> {
         tachyon: cfg!(feature = "tachyon"),
         runtime: active.runtime.clone(),
         problem: problem(),
-        ready: have == active.bytes,
+        ready: have == active.size(),
         have,
-        bytes: active.bytes,
+        bytes: active.size(),
         model: active.name,
         active: active.id,
         download: local
@@ -984,6 +1174,9 @@ async fn fetch_checkpoint(
     cancel: &AtomicBool,
     on: &Channel<Progress>,
 ) -> Res<()> {
+    if !m.shards.is_empty() {
+        return fetch_whole(local, m, cancel, on).await;
+    }
     let folder = local.folder(m);
     tokio::fs::create_dir_all(&folder)
         .await
@@ -1065,6 +1258,64 @@ async fn fetch_checkpoint(
         .map_err(|e| format!("cannot finish the download: {e}"))
 }
 
+/// Downloads a checkpoint in several files: each file whole, resuming a
+/// partial one, checked against its SHA-256. Files pushed over adb count.
+async fn fetch_whole(
+    local: &Local,
+    m: &Model,
+    cancel: &AtomicBool,
+    on: &Channel<Progress>,
+) -> Res<()> {
+    let folder = local.folder(m);
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    let files = local.whole_files(m);
+    let need: u64 = files
+        .iter()
+        .filter(|x| local.located(m, x).is_none())
+        .map(|x| {
+            let part = with_suffix(&local.extra_path(m, x), ".part");
+            x.bytes - std::fs::metadata(part).map_or(0, |f| f.len().min(x.bytes))
+        })
+        .sum::<u64>()
+        + FREE_SPACE_MARGIN;
+    if let Some(free) = free_space(&local.store)
+        && free < need
+    {
+        return Err(format!(
+            "The phone has {:.1} GB free; the download needs {:.1} GB.",
+            free as f64 / 1e9,
+            need as f64 / 1e9
+        ));
+    }
+    let size = m.size();
+    let mut done = 0;
+    for x in &files {
+        // The small files are not in the model's size.
+        let counted = !m.extra.contains(x);
+        if local.located(m, x).is_none() {
+            let url = gguf_hub::file_url(&m.repo, &m.revision, &x.path);
+            let report = counted.then_some((m.id.as_str(), done, size));
+            fetch_file(
+                local,
+                &url,
+                &local.extra_path(m, x),
+                x.bytes,
+                &x.sha256,
+                report,
+                cancel,
+                on,
+            )
+            .await?;
+        }
+        if counted {
+            done += x.bytes;
+        }
+    }
+    Ok(())
+}
+
 async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progress>) -> Res<()> {
     if m.tachyon() {
         return fetch_checkpoint(local, m, cancel, on).await;
@@ -1091,6 +1342,42 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
         ));
     }
     let url = gguf_hub::file_url(&m.repo, &m.revision, &m.path);
+    let target = local.target(m);
+    fetch_file(
+        local,
+        &url,
+        &target,
+        m.bytes,
+        &m.sha256,
+        Some((&m.id, 0, m.bytes)),
+        cancel,
+        on,
+    )
+    .await
+}
+
+/// Downloads `url` to `dst` through `dst.part`, resuming a partial file, and
+/// keeps it only if it has `bytes` bytes and SHA-256 `sha256`. `report`
+/// (id, bytes before this file, total) sends progress.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_file(
+    local: &Local,
+    url: &str,
+    dst: &Path,
+    bytes: u64,
+    sha256: &str,
+    report: Option<(&str, u64, u64)>,
+    cancel: &AtomicBool,
+    on: &Channel<Progress>,
+) -> Res<()> {
+    let part = with_suffix(dst, ".part");
+    let mut have = tokio::fs::metadata(&part)
+        .await
+        .map(|f| f.len())
+        .unwrap_or(0);
+    if have > bytes {
+        have = 0;
+    }
     let mut req = local.http.get(url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -1119,12 +1406,14 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
     if !resumed {
         have = 0;
     }
-    let tell = |have| {
-        let _ = on.send(Progress {
-            id: m.id.clone(),
-            have,
-            total: m.bytes,
-        });
+    let tell = |have: u64| {
+        if let Some((id, before, total)) = report {
+            let _ = on.send(Progress {
+                id: id.to_string(),
+                have: before + have,
+                total,
+            });
+        }
     };
     let mut stream = resp.bytes_stream();
     let mut told = Instant::now();
@@ -1134,7 +1423,7 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
             return Err("Download paused.".into());
         }
         let chunk = chunk.map_err(|e| format!("The download broke off: {}", e.without_url()))?;
-        if have + chunk.len() as u64 > m.bytes {
+        if have + chunk.len() as u64 > bytes {
             drop(file);
             let _ = tokio::fs::remove_file(&part).await;
             return Err("Hugging Face sent more than the file's size; download it again.".into());
@@ -1150,21 +1439,20 @@ async fn fetch(local: &Local, m: &Model, cancel: &AtomicBool, on: &Channel<Progr
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
-    if have != m.bytes {
+    if have != bytes {
         return Err(format!(
-            "The download ended at {have} of {} bytes; try again to resume.",
-            m.bytes
+            "The download ended at {have} of {bytes} bytes; try again to resume."
         ));
     }
     tell(have);
     let sum = sha256_of(part.clone()).await?;
-    if sum != m.sha256 {
+    if sum != sha256 {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(
             "The downloaded file is damaged (checksum mismatch); download it again.".into(),
         );
     }
-    tokio::fs::rename(&part, local.target(m))
+    tokio::fs::rename(&part, dst)
         .await
         .map_err(|e| format!("cannot finish the download: {e}"))
 }
@@ -1230,6 +1518,9 @@ pub async fn phone_local_delete(local: State<'_, Local>, id: String) -> Res<()> 
     }
     if m.tachyon() {
         let _ = std::fs::remove_dir_all(local.folder(&m));
+        if let Some(p) = local.pushed_folder(&m) {
+            let _ = std::fs::remove_dir_all(p);
+        }
     } else {
         let mut files = vec![local.target(&m), local.partial(&m), local.importing(&m)];
         files.extend(local.pushed_file(&m));
@@ -1258,7 +1549,7 @@ pub async fn phone_hub_files(local: State<'_, Local>, repo: String) -> Res<gguf_
     let mut r = gguf_hub::repo(&local.http, repo.trim()).await?;
     let memory = crate::work::phone_memory().map(|(_, total)| total);
     for f in &mut r.files {
-        f.fit = fit(f.bytes, memory, local.context());
+        f.fit = fit(f.bytes, memory, local.context(), false);
     }
     Ok(r)
 }
@@ -1296,6 +1587,7 @@ pub async fn phone_local_add(local: State<'_, Local>, repo: String, path: String
         params: info.params,
         architecture: info.architecture,
         runtime: String::new(),
+        shards: Vec::new(),
         extra: Vec::new(),
     };
     let mut added = local.added.lock().unwrap().clone();
@@ -1677,7 +1969,9 @@ where
             };
             if model.tachyon() {
                 #[cfg(feature = "tachyon")]
-                return answer_tachyon(&local, &model, req, stop, cancel, &send, &progress);
+                return local.adopt_checkpoint(&model, &send).and_then(|()| {
+                    answer_tachyon(&local, &model, req, stop, cancel, &send, &progress)
+                });
                 #[cfg(not(feature = "tachyon"))]
                 return Err("This build of the app has no tachyon runtime.".into());
             }
@@ -1792,6 +2086,7 @@ mod tests {
             architecture: "llama".into(),
             runtime: String::new(),
             extra: Vec::new(),
+            shards: Vec::new(),
         };
         local.save_added(vec![added.clone()]).unwrap();
         local
@@ -1846,8 +2141,12 @@ mod tests {
             assert_eq!(all.iter().filter(|o| o.file == m.file).count(), 1);
             assert_eq!(all.iter().filter(|o| o.id == m.id).count(), 1);
             if m.tachyon() {
-                assert_eq!(m.path, text_only::WEIGHTS, "{}", m.id);
-                for x in &m.extra {
+                if m.shards.is_empty() {
+                    assert_eq!(m.path, text_only::WEIGHTS, "{}", m.id);
+                } else {
+                    assert_eq!(m.path, "model.safetensors.index.json", "{}", m.id);
+                }
+                for x in m.extra.iter().chain(&m.shards) {
                     assert_eq!(x.sha256.len(), 64, "{} {}", m.id, x.path);
                     assert!(x.bytes > 0, "{} {}", m.id, x.path);
                 }
@@ -1857,8 +2156,93 @@ mod tests {
                 assert_eq!(m.quant, "Q4_0", "{}", m.id);
                 assert!(gguf_hub::runnable(&m.path), "{}", m.id);
                 assert!(m.extra.is_empty(), "{}", m.id);
+                assert!(m.shards.is_empty(), "{}", m.id);
             }
         }
+    }
+
+    /// A checkpoint in several files, its files `abc` each.
+    fn sharded() -> Model {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let file = |path: &str| Extra {
+            path: path.into(),
+            bytes: 3,
+            sha256: abc.into(),
+        };
+        Model {
+            id: "o/R-4bit/model.safetensors.index.json".into(),
+            name: "R".into(),
+            repo: "o/R-4bit".into(),
+            revision: "abc".into(),
+            path: "model.safetensors.index.json".into(),
+            file: "o--R-4bit".into(),
+            bytes: 3,
+            sha256: abc.into(),
+            quant: "4-bit".into(),
+            license: String::new(),
+            params: 0,
+            architecture: "qwen4_moe".into(),
+            runtime: TACHYON.into(),
+            extra: vec![file("config.json"), file("tokenizer.json")],
+            shards: vec![
+                file("model-00001-of-00002.safetensors"),
+                file("model-00002-of-00002.safetensors"),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_in_several_files_is_pushed_then_checked_into_the_app() {
+        let dir = scratch("sharded");
+        let local = Local::new(dir.join("store"), Some(dir.join("pushed")), &dir);
+        let m = sharded();
+        assert_eq!(m.size(), 9);
+        assert_eq!(
+            local.target(&m),
+            local.folder(&m).join("model.safetensors.index.json")
+        );
+        let pushed = local.pushed_folder(&m).unwrap();
+        assert_eq!(pushed, dir.join("pushed").join("R-4bit"));
+        std::fs::create_dir_all(&pushed).unwrap();
+        let files = local.whole_files(&m);
+        assert_eq!(files.len(), 5);
+        // All but the last shard: not ready, and not counted as complete.
+        for x in &files[..4] {
+            std::fs::write(pushed.join(&x.path), b"abc").unwrap();
+        }
+        assert!(local.present(&m).is_none());
+        assert_eq!(local.have(&m), 6);
+        std::fs::write(pushed.join(&files[4].path), b"abc").unwrap();
+        assert_eq!(local.present(&m), Some(local.folder(&m)));
+        assert_eq!(local.have(&m), 9);
+        let said = std::sync::Mutex::new(Vec::new());
+        local
+            .adopt_checkpoint(&m, &|e| said.lock().unwrap().push(e))
+            .unwrap();
+        assert_eq!(said.lock().unwrap().len(), 5);
+        for x in &files {
+            assert_eq!(std::fs::read(local.extra_path(&m, x)).unwrap(), b"abc");
+        }
+        assert!(!pushed.exists(), "the emptied push folder goes");
+        assert_eq!(local.present(&m), Some(local.folder(&m)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pushed_shard_that_does_not_match_is_dropped() {
+        let dir = scratch("sharded-bad");
+        let local = Local::new(dir.join("store"), Some(dir.join("pushed")), &dir);
+        let m = sharded();
+        let pushed = local.pushed_folder(&m).unwrap();
+        std::fs::create_dir_all(&pushed).unwrap();
+        for x in local.whole_files(&m) {
+            std::fs::write(pushed.join(&x.path), b"abc").unwrap();
+        }
+        std::fs::write(pushed.join(&m.shards[1].path), b"abd").unwrap();
+        assert!(local.adopt_checkpoint(&m, &|_| {}).is_err());
+        assert!(!pushed.join(&m.shards[1].path).exists());
+        assert!(local.present(&m).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1912,12 +2296,15 @@ mod tests {
         assert_eq!(name_of("model.q8_0.gguf", "Q8_0"), "model");
         assert_eq!(name_of("plain.gguf", ""), "plain");
         let gb = 1_000_000_000;
-        assert_eq!(fit(gb, None, CONTEXT), "");
-        assert_eq!(fit(gb, Some(12 * gb), CONTEXT), "fits");
-        assert_eq!(fit(2 * gb + gb / 2, Some(6 * gb), CONTEXT), "tight");
-        assert_eq!(fit(4 * gb, Some(6 * gb), CONTEXT), "too_big");
+        assert_eq!(fit(gb, None, CONTEXT, false), "");
+        assert_eq!(fit(gb, Some(12 * gb), CONTEXT, false), "fits");
+        assert_eq!(fit(2 * gb + gb / 2, Some(6 * gb), CONTEXT, false), "tight");
+        assert_eq!(fit(4 * gb, Some(6 * gb), CONTEXT, false), "too_big");
         // A long context's cache can tip a model over.
-        assert_eq!(fit(2 * gb, Some(6 * gb), 65536), "too_big");
+        assert_eq!(fit(2 * gb, Some(6 * gb), 65536, false), "too_big");
+        // tachyon maps its checkpoints: too big only means slow.
+        assert_eq!(fit(32 * gb, Some(16 * gb), CONTEXT, true), "streams");
+        assert_eq!(fit(gb, Some(16 * gb), CONTEXT, true), "fits");
     }
 
     #[test]

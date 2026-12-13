@@ -1,4 +1,4 @@
-//! Chats on tachyon's portable runtime: the Qwen3.5 checkpoints on the
+//! Chats on tachyon's portable runtime: the MLX checkpoints on the
 //! phone's CPU, with the same prompt format, sampling defaults and thinking
 //! split as the llama.cpp path.
 
