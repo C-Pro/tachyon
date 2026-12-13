@@ -34,8 +34,12 @@ const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PENDING: usize = 128;
 /// The same, from one address, so that one machine cannot take every slot.
 const MAX_PENDING_PER_PEER: usize = 16;
-/// Request bodies kept per client for pinning, at most.
-pub const MAX_KEPT: usize = 8 * 1024 * 1024;
+/// The largest body of an `/agent/...` request: a prompt, typed on a phone.
+const MAX_AGENT_BODY: usize = 256 * 1024;
+/// Request bodies kept per client for pinning, at most: a pin refuses a
+/// larger one, so nothing more is held for it; only its size is reported
+/// through [`Upstream::oversized`].
+pub const MAX_KEPT: usize = 1024 * 1024;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -54,6 +58,25 @@ pub trait Upstream: Send + Sync + 'static {
     /// the whole JSON body of a generation request when it was small enough
     /// to keep.
     fn used(&self, client: &str, path: &str, body: Option<Vec<u8>>);
+    /// A generation request of `client` declared a body of `len` bytes, more
+    /// than is kept: it is now the client's latest request, which a pin
+    /// must refuse rather than fall back to an older one.
+    fn oversized(&self, _client: &str, _path: &str, _len: usize) {}
+    /// A request for `/agent/...` from the token in [`Access::agents`]:
+    /// the status and JSON body to answer.
+    fn agent(
+        &self,
+        _method: &str,
+        _path: &str,
+        _body: Vec<u8>,
+    ) -> BoxFuture<(u16, serde_json::Value)> {
+        Box::pin(async {
+            (
+                404,
+                serde_json::json!({ "error": { "message": "No agents here." } }),
+            )
+        })
+    }
 }
 
 /// Who may come in.
@@ -66,6 +89,9 @@ pub struct Access {
     /// The phone page's fixed files ([`crate::web`]) are answered without a
     /// token.
     pub page: bool,
+    /// The one token that may use `/agent/...`, which runs coding agents
+    /// on this computer; `None`: nobody may.
+    pub agents: Option<String>,
 }
 
 type Peers = Arc<Mutex<HashMap<IpAddr, usize>>>;
@@ -408,6 +434,9 @@ pub async fn handle(
         parts.next().unwrap_or(""),
         parts.next().unwrap_or("/").to_string(),
     );
+    if path == "/agent" || path.starts_with("/agent/") {
+        return agent(&mut conn, &head, &access, up.as_ref(), method, &path, rest).await;
+    }
     let looking = looks_only(method, &path);
     let addr = match up.backend(!looking).await {
         Ok(a) => a,
@@ -426,9 +455,11 @@ pub async fn handle(
     // can replay it. A client that waits for `100 Continue` is left alone.
     let mut kept = None;
     let waits = header(&head, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+    let declared = content_length(&head);
+    let too_big = declared.filter(|n| generation_path(&path) && *n > MAX_KEPT);
     if generation_path(&path)
         && !waits
-        && let Some(len) = content_length(&head).filter(|n| *n <= MAX_KEPT)
+        && let Some(len) = declared.filter(|n| *n <= MAX_KEPT)
     {
         let read = async {
             while rest.len() < len {
@@ -469,10 +500,73 @@ pub async fn handle(
     server.write_all(&first).await?;
     if !looking {
         up.used(&name, &path, kept);
+        if let Some(len) = too_big {
+            up.oversized(&name, &path, len);
+        }
     }
     tokio::io::copy_bidirectional(&mut conn, &mut server)
         .await
         .map(|_| ())
+}
+
+/// An `/agent/...` request, answered here: it never reaches the server.
+async fn agent(
+    conn: &mut TcpStream,
+    head: &str,
+    access: &Access,
+    up: &dyn Upstream,
+    method: &str,
+    path: &str,
+    mut rest: Vec<u8>,
+) -> std::io::Result<()> {
+    let allowed = access
+        .agents
+        .as_deref()
+        .zip(token(head))
+        .is_some_and(|(a, t)| same(t, a));
+    if !allowed {
+        return answer(
+            conn,
+            &error(
+                "403 Forbidden",
+                "permission_error",
+                "Coding agents are not shared here. In Tachyon on the computer, turn on Coding agents under Preferences, Share on the network, and connect with its share token.",
+            ),
+        )
+        .await;
+    }
+    let len = content_length(head).unwrap_or(0);
+    if len > MAX_AGENT_BODY {
+        return answer(
+            conn,
+            &error(
+                "413 Payload Too Large",
+                "invalid_request_error",
+                "request body too large",
+            ),
+        )
+        .await;
+    }
+    let read = async {
+        while rest.len() < len {
+            if conn.read_buf(&mut rest).await? == 0 {
+                break;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), read)
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    rest.truncate(len);
+    let (status, body) = up.agent(method, path, rest).await;
+    let line = match status {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        _ => "500 Internal Server Error",
+    };
+    answer(conn, &reply(line, &body)).await
 }
 
 /// A listener that serves every connection with [`handle`].
@@ -527,6 +621,7 @@ mod tests {
             clients: vec![("laptop".into(), "s3cret".into())],
             open: false,
             page: false,
+            agents: None,
         };
         assert_eq!(
             client(&head("Authorization: Bearer s3cret"), &shared).as_deref(),
@@ -586,6 +681,7 @@ mod tests {
             clients: vec![],
             open: true,
             page: false,
+            agents: None,
         };
         let long = "a".repeat(5000);
         assert_eq!(
@@ -670,6 +766,65 @@ mod tests {
         }
     }
 
+    /// Answers `/agent/...` with what it was asked.
+    struct Agents;
+
+    impl Upstream for Agents {
+        fn backend(&self, _wake: bool) -> BoxFuture<Result<String, String>> {
+            Box::pin(async { Err("no server".to_string()) })
+        }
+        fn model(&self) -> String {
+            "m".into()
+        }
+        fn used(&self, _: &str, _: &str, _: Option<Vec<u8>>) {}
+        fn agent(
+            &self,
+            method: &str,
+            path: &str,
+            body: Vec<u8>,
+        ) -> BoxFuture<(u16, serde_json::Value)> {
+            let v = serde_json::json!({ "method": method, "path": path, "body": String::from_utf8_lossy(&body) });
+            Box::pin(async move { (200, v) })
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_agent_token_reaches_the_agents() {
+        let port = free();
+        let access = Access {
+            clients: vec![
+                ("shared".into(), "tok".into()),
+                ("editor".into(), "ed".into()),
+            ],
+            open: true,
+            page: true,
+            agents: Some("tok".into()),
+        };
+        let l = Listener::bind(&format!("127.0.0.1:{port}"), access, Arc::new(Agents)).unwrap();
+        let post = |auth: &str| {
+            format!(
+                "POST /agent/prompt HTTP/1.1\r\nhost: x\r\n{auth}content-length: 13\r\n\r\n{{\"text\":\"hi\"}}"
+            )
+        };
+        let ok = ask_port(port, &post("authorization: Bearer tok\r\n")).await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(
+            ok.contains(r#""body":"{\"text\":\"hi\"}""#)
+                && ok.contains(r#""path":"/agent/prompt""#),
+            "{ok}"
+        );
+        // Another client's token, and loopback without one, may use the model but not the agents.
+        assert!(
+            ask_port(port, &post("authorization: Bearer ed\r\n"))
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        assert!(ask_port(port, &post("")).await.starts_with("HTTP/1.1 403"));
+        let big = "POST /agent/prompt HTTP/1.1\r\nhost: x\r\nauthorization: Bearer tok\r\ncontent-length: 999999\r\n\r\n";
+        assert!(ask_port(port, big).await.starts_with("HTTP/1.1 413"));
+        l.stop();
+    }
+
     #[tokio::test]
     async fn forwards_with_the_client_name_and_keeps_the_body() {
         let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -705,6 +860,7 @@ mod tests {
             clients: vec![("laptop".into(), "tok".into())],
             open: false,
             page: false,
+            agents: None,
         };
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
@@ -773,6 +929,7 @@ mod tests {
             clients: vec![("shared".into(), "tok".into())],
             open: false,
             page: true,
+            agents: None,
         };
         let l = Listener::bind(&format!("127.0.0.1:{port}"), access, up.clone()).unwrap();
         let page = ask_port(port, "GET / HTTP/1.1\r\nhost: x\r\n\r\n").await;
@@ -807,6 +964,7 @@ mod tests {
                 clients: vec![],
                 open: false,
                 page: false,
+                agents: None,
             },
             up,
         )

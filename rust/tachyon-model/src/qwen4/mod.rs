@@ -17,10 +17,14 @@ pub mod cache;
 pub mod config;
 #[cfg(feature = "mlx")]
 pub mod dflash;
+pub mod dflash_plan;
+pub mod family;
 #[cfg(feature = "mlx")]
 mod fused;
 #[cfg(feature = "mlx")]
 mod gdn;
+#[cfg(feature = "mlx")]
+mod invariant;
 #[cfg(feature = "mlx")]
 pub mod layers;
 #[cfg(feature = "mlx")]
@@ -70,8 +74,8 @@ pub(crate) fn skip_without_metal() -> bool {
 
 #[cfg(feature = "mlx")]
 pub use ablation::{
-    Ablation, Kernel, LayerAblation, LayerStat, Scope, TrainOptions, Tuning, directions_from,
-    validate_directions, winsorize,
+    ANY_CHECKPOINT_ENV, Ablation, Kernel, LayerAblation, LayerStat, Scope, TrainOptions, Tuning,
+    any_checkpoint_from_env, directions_from, prompt_set_label, validate_directions, winsorize,
 };
 #[cfg(feature = "mlx")]
 pub use cache::Cache;

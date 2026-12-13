@@ -32,6 +32,9 @@ pub struct Config {
     pub quick_shortcut: String,
     pub chat_save: bool,
     pub share: bool,
+    /// The share token may also run coding agents on this computer through
+    /// `/agent/...` (the Agent page's API, for the phone).
+    pub share_agents: bool,
     pub share_port: u16,
     pub share_token: String,
     /// Named clients and their tokens, for the network share and the
@@ -101,6 +104,7 @@ impl Default for Config {
             quick_shortcut: DEFAULT_SHORTCUT.into(),
             chat_save: false,
             share: false,
+            share_agents: false,
             share_port: 9001,
             share_token: String::new(),
             clients: Vec::new(),

@@ -1,0 +1,5 @@
+{
+  "architectures": ["ZayaForCausalLM"],
+  "model_type": "zaya",
+  "max_position_embeddings": 131072
+}

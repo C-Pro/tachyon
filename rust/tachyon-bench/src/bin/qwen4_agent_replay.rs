@@ -49,6 +49,7 @@ struct Request {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = tachyon_bench::guard::start();
     let dir = checkpoint();
     if !dir.join("model.safetensors.index.json").is_file() {
         eprintln!("qwen4 agent replay: checkpoint absent at {}", dir.display());

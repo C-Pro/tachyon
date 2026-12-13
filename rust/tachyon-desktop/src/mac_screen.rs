@@ -1,0 +1,1152 @@
+//! Screen control of the Mac for a coding agent, the counterpart of the
+//! phone's accessibility service: the frontmost app's window is read through
+//! the Accessibility API as numbered elements, and actions refer to them by
+//! number. Hand-written FFI to ApplicationServices and CoreFoundation, so no
+//! crate is needed.
+
+// `trusted` is for the app that wires the permission prompt.
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use mac::{click, key, open_app, read, scroll, trusted, type_text};
+
+#[cfg(not(target_os = "macos"))]
+#[allow(unused_imports)]
+pub use other::{click, key, open_app, read, scroll, trusted, type_text};
+
+#[cfg(not(target_os = "macos"))]
+mod other {
+    const NOT_MAC: &str = "Screen control works only on macOS.";
+
+    pub fn trusted(_prompt: bool) -> bool {
+        false
+    }
+    pub fn read() -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+    pub fn click(_element: usize) -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+    pub fn type_text(_element: Option<usize>, _text: &str, _enter: bool) -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+    pub fn key(_name: &str) -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+    pub fn scroll(_direction: &str, _element: Option<usize>) -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+    pub fn open_app(_name: &str) -> Result<String, String> {
+        Err(NOT_MAC.into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::{CString, c_char, c_void};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    const NO_ACCESS: &str = "Tachyon needs Accessibility access: System Settings, Privacy & Security, Accessibility, then turn on Tachyon.";
+    /// Time for an app to react before the screen is read again.
+    const SETTLE: Duration = Duration::from_millis(400);
+    const LAUNCH_SETTLE: Duration = Duration::from_millis(1500);
+    const MAX_ELEMENTS: usize = 300;
+    /// Nodes looked at, shown or not: a huge table must not hold the agent up.
+    const MAX_VISITS: usize = 2500;
+    const MAX_DEPTH: usize = 30;
+    const MAX_TEXT: usize = 90;
+    const MAX_OUTPUT: usize = 24_000;
+    const READ_BUDGET: Duration = Duration::from_secs(8);
+
+    // --- FFI ---
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type Boolean = u8;
+    type AXError = i32;
+
+    const UTF8: u32 = 0x0800_0100;
+    const CF_NUMBER_FLOAT64: CFIndex = 6;
+    const AX_VALUE_CGPOINT: u32 = 1;
+    const AX_VALUE_CGSIZE: u32 = 2;
+    const AX_VALUE_ERROR: u32 = 5;
+    const AX_ERR_INVALID_ELEMENT: AXError = -25202;
+
+    const HID_TAP: u32 = 0;
+    const MOUSE_DOWN: u32 = 1;
+    const MOUSE_UP: u32 = 2;
+    const MOUSE_MOVED: u32 = 5;
+    const SCROLL_PIXEL: u32 = 0;
+    const KEY_RETURN: u16 = 36;
+    const KEY_A: u16 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeArrayCallBacks: u8;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
+        fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
+        fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> Boolean;
+        fn CFBooleanGetValue(b: CFTypeRef) -> Boolean;
+        fn CFNumberGetValue(n: CFTypeRef, ty: CFIndex, out: *mut c_void) -> Boolean;
+        fn CFArrayCreate(
+            alloc: CFTypeRef,
+            values: *const CFTypeRef,
+            n: CFIndex,
+            callbacks: *const c_void,
+        ) -> CFTypeRef;
+        fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
+        fn CFDictionaryCreate(
+            alloc: CFTypeRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            n: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFTypeRef;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFTypeRef;
+        fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> Boolean;
+        fn AXUIElementCreateSystemWide() -> CFTypeRef;
+        fn AXUIElementSetMessagingTimeout(el: CFTypeRef, secs: f32) -> AXError;
+        fn AXUIElementCopyAttributeValue(
+            el: CFTypeRef,
+            attr: CFTypeRef,
+            out: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementCopyMultipleAttributeValues(
+            el: CFTypeRef,
+            attrs: CFTypeRef,
+            options: u32,
+            out: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementIsAttributeSettable(
+            el: CFTypeRef,
+            attr: CFTypeRef,
+            out: *mut Boolean,
+        ) -> AXError;
+        fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> AXError;
+        fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFTypeRef) -> AXError;
+        fn AXUIElementPerformAction(el: CFTypeRef, action: CFTypeRef) -> AXError;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetType(v: CFTypeRef) -> u32;
+        fn AXValueGetValue(v: CFTypeRef, ty: u32, out: *mut c_void) -> Boolean;
+
+        fn CGEventCreateKeyboardEvent(src: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
+        fn CGEventKeyboardSetUnicodeString(ev: CFTypeRef, len: usize, s: *const u16);
+        fn CGEventSetFlags(ev: CFTypeRef, flags: u64);
+        fn CGEventCreateMouseEvent(
+            src: CFTypeRef,
+            kind: u32,
+            at: CGPoint,
+            button: u32,
+        ) -> CFTypeRef;
+        fn CGEventCreateScrollWheelEvent2(
+            src: CFTypeRef,
+            units: u32,
+            count: u32,
+            w1: i32,
+            w2: i32,
+            w3: i32,
+        ) -> CFTypeRef;
+        fn CGEventPost(tap: u32, ev: CFTypeRef);
+    }
+
+    // --- owned CoreFoundation values ---
+
+    /// One retain count on a CF object, released on drop.
+    #[derive(Debug)]
+    struct Cf(CFTypeRef);
+
+    // SAFETY: AXUIElement and CF values are immutable, thread-safe handles.
+    unsafe impl Send for Cf {}
+
+    impl Cf {
+        /// Takes a +1 reference from a Create/Copy call.
+        fn owned(p: CFTypeRef) -> Option<Cf> {
+            (!p.is_null()).then(|| Cf(p))
+        }
+        /// Retains a borrowed (Get rule) reference.
+        fn retained(p: CFTypeRef) -> Cf {
+            // SAFETY: callers pass a live CF object they borrow.
+            Cf(unsafe { CFRetain(p) })
+        }
+    }
+
+    impl Clone for Cf {
+        fn clone(&self) -> Cf {
+            Cf::retained(self.0)
+        }
+    }
+
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            // SAFETY: we own one retain count.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    fn cfstr(s: &str) -> Cf {
+        let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+        // SAFETY: `c` is a valid C string for the call; the result is a +1 CFString.
+        Cf::owned(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+            .expect("CFStringCreateWithCString")
+    }
+
+    // Decoders of borrowed values. Each checks the CF type first.
+
+    fn is_type(v: CFTypeRef, id: usize) -> bool {
+        // SAFETY: `v` is a live CF object.
+        !v.is_null() && unsafe { CFGetTypeID(v) } == id
+    }
+
+    fn as_string(v: CFTypeRef) -> Option<String> {
+        // SAFETY: type ids are plain queries.
+        if !is_type(v, unsafe { CFStringGetTypeID() }) {
+            return None;
+        }
+        // SAFETY: `v` is a CFString; the buffer is sized for the worst case plus NUL.
+        unsafe {
+            let max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(v), UTF8) + 1;
+            let mut buf = vec![0u8; max as usize];
+            if CFStringGetCString(v, buf.as_mut_ptr().cast(), max, UTF8) == 0 {
+                return None;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            buf.truncate(end);
+            String::from_utf8(buf).ok()
+        }
+    }
+
+    /// A CFBoolean or CFNumber as a number.
+    fn as_num(v: CFTypeRef) -> Option<f64> {
+        // SAFETY: type ids are plain queries; each getter gets the type it checked.
+        unsafe {
+            if is_type(v, CFBooleanGetTypeID()) {
+                return Some(f64::from(CFBooleanGetValue(v)));
+            }
+            if is_type(v, CFNumberGetTypeID()) {
+                let mut out = 0f64;
+                let ok = CFNumberGetValue(v, CF_NUMBER_FLOAT64, (&raw mut out).cast());
+                return (ok != 0).then_some(out);
+            }
+        }
+        None
+    }
+
+    fn as_ax<T: Default>(v: CFTypeRef, ty: u32) -> Option<T> {
+        // SAFETY: `T` is the C struct that `ty` names (CGPoint or CGSize).
+        unsafe {
+            if v.is_null() || CFGetTypeID(v) != AXValueGetTypeID() || AXValueGetType(v) != ty {
+                return None;
+            }
+            let mut out = T::default();
+            (AXValueGetValue(v, ty, (&raw mut out).cast()) != 0).then_some(out)
+        }
+    }
+
+    // --- Accessibility attribute access ---
+
+    fn copy_attr(el: CFTypeRef, name: &str) -> Result<Cf, AXError> {
+        let key = cfstr(name);
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: `out` receives a +1 value on success only.
+        let e = unsafe { AXUIElementCopyAttributeValue(el, key.0, &mut out) };
+        if e != 0 {
+            return Err(e);
+        }
+        Cf::owned(out).ok_or(-1)
+    }
+
+    fn attr_string(el: CFTypeRef, name: &str) -> Option<String> {
+        copy_attr(el, name).ok().and_then(|v| as_string(v.0))
+    }
+
+    fn set_attr(el: CFTypeRef, name: &str, value: CFTypeRef) -> bool {
+        let key = cfstr(name);
+        // SAFETY: both CF values live across the call.
+        unsafe { AXUIElementSetAttributeValue(el, key.0, value) == 0 }
+    }
+
+    fn settable(el: CFTypeRef, name: &str) -> bool {
+        let key = cfstr(name);
+        let mut out: Boolean = 0;
+        // SAFETY: `out` is a valid Boolean.
+        unsafe { AXUIElementIsAttributeSettable(el, key.0, &mut out) == 0 && out != 0 }
+    }
+
+    fn frame(el: CFTypeRef) -> Option<Rect> {
+        let p = as_ax::<CGPoint>(copy_attr(el, "AXPosition").ok()?.0, AX_VALUE_CGPOINT)?;
+        let s = as_ax::<CGSize>(copy_attr(el, "AXSize").ok()?.0, AX_VALUE_CGSIZE)?;
+        Some(Rect {
+            x: p.x,
+            y: p.y,
+            w: s.width,
+            h: s.height,
+        })
+    }
+
+    fn actions(el: CFTypeRef) -> Vec<String> {
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: `out` receives a +1 CFArray on success only.
+        if unsafe { AXUIElementCopyActionNames(el, &mut out) } != 0 {
+            return Vec::new();
+        }
+        let Some(arr) = Cf::owned(out) else {
+            return Vec::new();
+        };
+        array_items(arr.0)
+            .into_iter()
+            .filter_map(as_string)
+            .collect()
+    }
+
+    /// Borrowed items of a CFArray; valid while the array lives.
+    fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
+        // SAFETY: type id query; index stays within the count.
+        unsafe {
+            if !is_type(a, CFArrayGetTypeID()) {
+                return Vec::new();
+            }
+            (0..CFArrayGetCount(a))
+                .map(|i| CFArrayGetValueAtIndex(a, i))
+                .collect()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    impl Rect {
+        fn center(&self) -> CGPoint {
+            CGPoint {
+                x: self.x + self.w / 2.0,
+                y: self.y + self.h / 2.0,
+            }
+        }
+        fn meets(&self, o: &Rect) -> bool {
+            self.x < o.x + o.w
+                && self.x + self.w > o.x
+                && self.y < o.y + o.h
+                && self.y + self.h > o.y
+        }
+    }
+
+    // --- a node, fetched with one IPC round trip ---
+
+    // Indexes into ATTRS.
+    const ATTRS: [&str; 13] = [
+        "AXRole",
+        "AXSubrole",
+        "AXTitle",
+        "AXDescription",
+        "AXValue",
+        "AXPlaceholderValue",
+        "AXHelp",
+        "AXPosition",
+        "AXSize",
+        "AXEnabled",
+        "AXFocused",
+        "AXSelected",
+        "AXChildren",
+    ];
+    const A_ROLE: usize = 0;
+    const A_SUBROLE: usize = 1;
+    const A_TITLE: usize = 2;
+    const A_DESC: usize = 3;
+    const A_VALUE: usize = 4;
+    const A_PLACEHOLDER: usize = 5;
+    const A_HELP: usize = 6;
+    const A_POS: usize = 7;
+    const A_SIZE: usize = 8;
+    const A_ENABLED: usize = 9;
+    const A_FOCUSED: usize = 10;
+    const A_SELECTED: usize = 11;
+    const A_CHILDREN: usize = 12;
+
+    struct Node {
+        vals: Cf,
+    }
+
+    impl Node {
+        /// The attribute at `i`, or None when the element has none (the API
+        /// puts an error value in its place).
+        fn get(&self, i: usize) -> Option<CFTypeRef> {
+            // SAFETY: `i` is below ATTRS.len(), the array's length.
+            unsafe {
+                let v = CFArrayGetValueAtIndex(self.vals.0, i as CFIndex);
+                if v.is_null()
+                    || (CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v) == AX_VALUE_ERROR)
+                {
+                    return None;
+                }
+                Some(v)
+            }
+        }
+        fn string(&self, i: usize) -> Option<String> {
+            self.get(i)
+                .and_then(as_string)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        fn num(&self, i: usize) -> Option<f64> {
+            self.get(i).and_then(as_num)
+        }
+        fn flag(&self, i: usize) -> Option<bool> {
+            self.num(i).map(|n| n != 0.0)
+        }
+        fn rect(&self) -> Option<Rect> {
+            let p = as_ax::<CGPoint>(self.get(A_POS)?, AX_VALUE_CGPOINT)?;
+            let s = as_ax::<CGSize>(self.get(A_SIZE)?, AX_VALUE_CGSIZE)?;
+            Some(Rect {
+                x: p.x,
+                y: p.y,
+                w: s.width,
+                h: s.height,
+            })
+        }
+        /// Borrowed from this node's array.
+        fn children(&self) -> Vec<CFTypeRef> {
+            self.get(A_CHILDREN).map(array_items).unwrap_or_default()
+        }
+    }
+
+    // --- words for roles ---
+
+    #[derive(PartialEq, Clone, Copy, Debug)]
+    enum Kind {
+        Text,
+        Action,
+        Field,
+        List,
+        Image,
+        Plain,
+    }
+
+    fn classify(role: &str, sub: &str) -> (String, Kind) {
+        let (w, k) = match (role, sub) {
+            ("AXStaticText" | "AXHeading", _) => ("text", Kind::Text),
+            ("AXButton" | "AXDisclosureTriangle", _) => ("button", Kind::Action),
+            ("AXPopUpButton" | "AXMenuButton", _) => ("menu button", Kind::Action),
+            ("AXLink", _) => ("link", Kind::Action),
+            ("AXCheckBox", "AXSwitch") => ("switch", Kind::Action),
+            ("AXCheckBox", _) => ("checkbox", Kind::Action),
+            ("AXRadioButton", "AXTabButton") | ("AXTab", _) => ("tab", Kind::Action),
+            ("AXRadioButton", _) => ("radio button", Kind::Action),
+            ("AXMenuItem" | "AXMenuBarItem", _) => ("menu item", Kind::Action),
+            ("AXSlider", _) => ("slider", Kind::Action),
+            ("AXIncrementor", _) => ("stepper", Kind::Action),
+            ("AXColorWell" | "AXDockItem", _) => ("button", Kind::Action),
+            ("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField", _) => {
+                ("field", Kind::Field)
+            }
+            ("AXList" | "AXTable" | "AXOutline" | "AXBrowser", _) => ("list", Kind::List),
+            ("AXScrollArea", _) => ("scroll area", Kind::List),
+            ("AXImage", _) => ("image", Kind::Image),
+            ("AXRow", _) => ("row", Kind::Plain),
+            ("AXCell", _) => ("cell", Kind::Plain),
+            _ => {
+                return (
+                    role.strip_prefix("AX").unwrap_or(role).to_lowercase(),
+                    Kind::Plain,
+                );
+            }
+        };
+        (w.to_string(), k)
+    }
+
+    /// One line of text for the agent: no newlines, bounded.
+    fn clean(s: &str) -> String {
+        let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > MAX_TEXT {
+            let mut t: String = one.chars().take(MAX_TEXT - 2).collect();
+            t.push_str("..");
+            t
+        } else {
+            one
+        }
+    }
+
+    // --- the screen, as text ---
+
+    struct Walk {
+        names: Cf,
+        out: String,
+        els: Vec<Cf>,
+        visits: usize,
+        deadline: Instant,
+        bounds: Option<Rect>,
+        cut: bool,
+    }
+
+    impl Walk {
+        fn fetch(&self, el: CFTypeRef) -> Option<Node> {
+            let mut out: CFTypeRef = std::ptr::null();
+            // SAFETY: `out` receives a +1 CFArray on success only.
+            let e =
+                unsafe { AXUIElementCopyMultipleAttributeValues(el, self.names.0, 0, &mut out) };
+            if e != 0 {
+                return None;
+            }
+            Cf::owned(out).map(|vals| Node { vals })
+        }
+
+        fn spent(&mut self, depth: usize) -> bool {
+            if self.els.len() >= MAX_ELEMENTS
+                || self.visits >= MAX_VISITS
+                || Instant::now() > self.deadline
+            {
+                self.cut = true;
+            }
+            // Too deep ends this branch only: its siblings are still read.
+            self.cut || depth > MAX_DEPTH
+        }
+
+        /// The texts inside an element with none of its own, such as a row.
+        fn inner(&mut self, children: &[CFTypeRef], depth: usize, out: &mut String) {
+            if depth > 4 {
+                return;
+            }
+            for &c in children {
+                // Each fetch is a round trip to the app: they count against the read's budget.
+                if out.chars().count() > MAX_TEXT
+                    || self.visits >= MAX_VISITS
+                    || Instant::now() > self.deadline
+                {
+                    return;
+                }
+                self.visits += 1;
+                let Some(n) = self.fetch(c) else { continue };
+                let t = n
+                    .string(A_TITLE)
+                    .or_else(|| n.string(A_DESC))
+                    .or_else(|| n.string(A_VALUE));
+                match t {
+                    Some(t) => {
+                        if !out.is_empty() {
+                            out.push_str(" | ");
+                        }
+                        out.push_str(&t);
+                    }
+                    None => self.inner(&n.children(), depth + 1, out),
+                }
+            }
+        }
+
+        fn visit(&mut self, el: CFTypeRef, depth: usize, quiet: bool) {
+            if self.spent(depth) {
+                return;
+            }
+            self.visits += 1;
+            let Some(n) = self.fetch(el) else { return };
+            // Zero-size and offscreen elements: hidden tabs, scrolled-away rows.
+            let Some(r) = n.rect().filter(|r| r.w > 0.0 && r.h > 0.0) else {
+                return;
+            };
+            if self.bounds.is_some_and(|b| !r.meets(&b)) {
+                return;
+            }
+            let role = n.string(A_ROLE).unwrap_or_default();
+            let sub = n.string(A_SUBROLE).unwrap_or_default();
+            let (word, kind) = classify(&role, &sub);
+            let secure = sub == "AXSecureTextField";
+            let children = n.children();
+
+            let value_text = if secure { None } else { n.string(A_VALUE) };
+            let mut name = match kind {
+                Kind::Text => n
+                    .string(A_TITLE)
+                    .or_else(|| n.string(A_DESC))
+                    .or_else(|| value_text.clone()),
+                Kind::Field => n
+                    .string(A_TITLE)
+                    .or_else(|| n.string(A_DESC))
+                    .or_else(|| n.string(A_PLACEHOLDER)),
+                Kind::Action => n
+                    .string(A_TITLE)
+                    .or_else(|| n.string(A_DESC))
+                    .or_else(|| value_text.clone().filter(|_| word != "slider"))
+                    .or_else(|| n.string(A_HELP)),
+                _ => n.string(A_TITLE).or_else(|| n.string(A_DESC)),
+            }
+            .unwrap_or_default();
+            if name.is_empty() && kind == Kind::Action {
+                let mut s = String::new();
+                self.inner(&children, 0, &mut s);
+                name = s;
+            }
+            let named = !name.is_empty();
+
+            let show = match kind {
+                Kind::Field | Kind::List => true,
+                Kind::Action => named,
+                Kind::Text | Kind::Image | Kind::Plain => named && !quiet,
+            };
+            if show {
+                self.els.push(Cf::retained(el));
+                let mut line = format!("[{}] {word}", self.els.len());
+                if named {
+                    line.push_str(&format!(" \"{}\"", clean(&name)));
+                }
+                let mut state: Vec<&str> = Vec::new();
+                match kind {
+                    Kind::Field => {
+                        if secure {
+                            state.push("password");
+                        } else if let Some(v) = value_text.as_ref().filter(|v| **v != name) {
+                            line.push_str(&format!(" = \"{}\"", clean(v)));
+                        }
+                        state.push(if settable(el, "AXValue") {
+                            "editable"
+                        } else {
+                            "read-only"
+                        });
+                    }
+                    Kind::Action => {
+                        if word == "checkbox" || word == "switch" {
+                            match n.num(A_VALUE) {
+                                Some(1.0) => state.push("checked"),
+                                Some(2.0) => state.push("mixed"),
+                                Some(_) => state.push("unchecked"),
+                                None => {}
+                            }
+                        } else if word == "slider"
+                            && let Some(v) = n.num(A_VALUE)
+                        {
+                            line.push_str(&format!(" = {v}"));
+                        }
+                    }
+                    _ => {}
+                }
+                if n.flag(A_SELECTED) == Some(true) {
+                    state.push("selected");
+                }
+                if n.flag(A_FOCUSED) == Some(true) {
+                    state.push("focused");
+                }
+                if n.flag(A_ENABLED) == Some(false) {
+                    state.push("disabled");
+                }
+                if !state.is_empty() {
+                    line.push_str(&format!(" ({})", state.join(", ")));
+                }
+                line.push('\n');
+                self.out.push_str(&line);
+                if self.out.len() > MAX_OUTPUT {
+                    self.cut = true;
+                    return;
+                }
+            }
+            // Texts inside an action are in its name already.
+            let hush = quiet || (kind == Kind::Action && named);
+            if kind != Kind::Text {
+                for c in children {
+                    self.visit(c, depth + 1, hush);
+                }
+            }
+        }
+    }
+
+    // --- shared state: the elements of the last read ---
+
+    struct State {
+        els: Vec<Cf>,
+        window: Option<Rect>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        els: Vec::new(),
+        window: None,
+    });
+
+    fn state() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this process may use the Accessibility API; with `prompt`, asks
+    /// macOS to show its permission dialog when it may not.
+    pub fn trusted(prompt: bool) -> bool {
+        if !prompt {
+            // SAFETY: a null options dictionary is allowed.
+            return unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) } != 0;
+        }
+        // SAFETY: the dictionary is built from live values with the standard
+        // CF callbacks, used for the call, then released.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let vals = [kCFBooleanTrue];
+            let d = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                1,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+            );
+            let ok = AXIsProcessTrustedWithOptions(d) != 0;
+            if !d.is_null() {
+                CFRelease(d);
+            }
+            ok
+        }
+    }
+
+    fn guard() -> Result<(), String> {
+        if trusted(false) {
+            Ok(())
+        } else {
+            Err(NO_ACCESS.into())
+        }
+    }
+
+    fn system_wide() -> Cf {
+        // SAFETY: returns a +1 element.
+        let s = Cf::owned(unsafe { AXUIElementCreateSystemWide() }).expect("system-wide element");
+        // A hung app must not hang the agent; this sets the default for all elements.
+        // SAFETY: `s` is live.
+        unsafe { AXUIElementSetMessagingTimeout(s.0, 1.5) };
+        s
+    }
+
+    fn frontmost_app(sys: &Cf) -> Option<Cf> {
+        copy_attr(sys.0, "AXFocusedApplication").ok()
+    }
+
+    fn front_window(app: &Cf) -> Option<Cf> {
+        copy_attr(app.0, "AXFocusedWindow")
+            .or_else(|_| copy_attr(app.0, "AXMainWindow"))
+            .ok()
+            .or_else(|| {
+                let list = copy_attr(app.0, "AXWindows").ok()?;
+                array_items(list.0).first().map(|&w| Cf::retained(w))
+            })
+    }
+
+    /// The screen as text: the app, its window, then its elements, each with a
+    /// number for the actions.
+    pub fn read() -> Result<String, String> {
+        guard()?;
+        let mut st = state();
+        // The previous numbers are void from here on.
+        st.els.clear();
+        st.window = None;
+        let sys = system_wide();
+        let app = frontmost_app(&sys).ok_or(
+            "Nothing can be read on the screen now (no app in front; the Mac may be locked).",
+        )?;
+        let app_name = attr_string(app.0, "AXTitle").unwrap_or_else(|| "?".into());
+        let mut text = format!("App: {app_name}\n");
+        let Some(win) = front_window(&app) else {
+            text.push_str("(no window is open in this app)");
+            return Ok(text);
+        };
+        if let Some(t) = attr_string(win.0, "AXTitle").filter(|t| !t.is_empty()) {
+            text.push_str(&format!("Window: \"{}\"\n", clean(&t)));
+        }
+        let bounds = frame(win.0);
+        let strs: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
+        let ptrs: Vec<CFTypeRef> = strs.iter().map(|c| c.0).collect();
+        // SAFETY: the array retains its items (CFType callbacks), so `strs`
+        // may be released after the call.
+        let names = Cf::owned(unsafe {
+            CFArrayCreate(
+                std::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as CFIndex,
+                (&raw const kCFTypeArrayCallBacks).cast(),
+            )
+        })
+        .ok_or("Could not build the attribute list.")?;
+        let mut w = Walk {
+            names,
+            out: String::new(),
+            els: Vec::new(),
+            visits: 0,
+            deadline: Instant::now() + READ_BUDGET,
+            bounds,
+            cut: false,
+        };
+        w.visit(win.0, 0, false);
+        st.window = bounds;
+        text.push_str(&w.out);
+        if w.els.is_empty() {
+            text.push_str("(no text or buttons to read here)\n");
+        }
+        if w.cut {
+            text.push_str(&format!(
+                "(cut: the first {} elements are shown; scroll or open a part of the app to see the rest)\n",
+                w.els.len()
+            ));
+        }
+        st.els = w.els;
+        Ok(text.trim_end().to_string())
+    }
+
+    fn element(st: &State, n: usize) -> Result<Cf, String> {
+        if st.els.is_empty() {
+            return Err("Look at the screen first (screen_read).".into());
+        }
+        let el = st.els.get(n.wrapping_sub(1)).ok_or_else(|| {
+            format!("There is no element [{n}] on the last screen; look at the screen again.")
+        })?;
+        match copy_attr(el.0, "AXRole") {
+            Err(AX_ERR_INVALID_ELEMENT) => Err(format!(
+                "Element [{n}] is gone: the screen changed. Look at the screen again."
+            )),
+            _ => Ok(el.clone()),
+        }
+    }
+
+    // --- synthetic input ---
+
+    fn post(ev: Cf) {
+        // SAFETY: `ev` is a live event.
+        unsafe { CGEventPost(HID_TAP, ev.0) }
+    }
+
+    fn mouse(kind: u32, at: CGPoint) -> Result<(), String> {
+        // SAFETY: a null source is allowed; the result is a +1 event.
+        let ev = Cf::owned(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, at, 0) })
+            .ok_or("Could not create a mouse event.")?;
+        post(ev);
+        Ok(())
+    }
+
+    fn click_at(at: CGPoint) -> Result<(), String> {
+        mouse(MOUSE_MOVED, at)?;
+        std::thread::sleep(Duration::from_millis(30));
+        mouse(MOUSE_DOWN, at)?;
+        std::thread::sleep(Duration::from_millis(30));
+        mouse(MOUSE_UP, at)
+    }
+
+    fn key_event(code: u16, down: bool, flags: u64) -> Result<Cf, String> {
+        // SAFETY: a null source is allowed; the result is a +1 event.
+        let ev = Cf::owned(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) })
+            .ok_or("Could not create a key event.")?;
+        // SAFETY: `ev` is live.
+        unsafe { CGEventSetFlags(ev.0, flags) };
+        Ok(ev)
+    }
+
+    fn press(code: u16, flags: u64) -> Result<(), String> {
+        post(key_event(code, true, flags)?);
+        post(key_event(code, false, flags)?);
+        Ok(())
+    }
+
+    /// Types text as unicode key events, whatever the keyboard layout.
+    fn type_unicode(text: &str) -> Result<(), String> {
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                press(KEY_RETURN, 0)?;
+            }
+            let units: Vec<u16> = line.encode_utf16().collect();
+            // Some apps drop the tail of a long string in one event; a chunk never
+            // ends between the two halves of a surrogate pair.
+            let mut chunks = Vec::new();
+            let mut rest = &units[..];
+            while !rest.is_empty() {
+                let mut n = rest.len().min(16);
+                if n < rest.len() && (0xD800..0xDC00).contains(&rest[n - 1]) {
+                    n -= 1;
+                }
+                chunks.push(&rest[..n]);
+                rest = &rest[n..];
+            }
+            for chunk in chunks {
+                for down in [true, false] {
+                    let ev = key_event(0, down, 0)?;
+                    // SAFETY: `chunk` outlives the call, which copies it.
+                    unsafe { CGEventKeyboardSetUnicodeString(ev.0, chunk.len(), chunk.as_ptr()) };
+                    post(ev);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        Ok(())
+    }
+
+    const SHIFT: u64 = 0x2_0000;
+    const CTRL: u64 = 0x4_0000;
+    const ALT: u64 = 0x8_0000;
+    const CMD: u64 = 0x10_0000;
+
+    /// ANSI virtual key codes.
+    #[rustfmt::skip]
+    fn key_code(k: &str) -> Option<u16> {
+        Some(match k {
+            "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7,
+            "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15,
+            "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22,
+            "5" => 23, "=" => 24, "9" => 25, "7" => 26, "-" => 27, "8" => 28, "0" => 29,
+            "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35, "l" => 37,
+            "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42, "," => 43, "/" => 44,
+            "n" => 45, "m" => 46, "." => 47, "`" => 50, "return" | "enter" => 36, "tab" => 48,
+            "space" => 49, "delete" | "backspace" => 51, "escape" | "esc" => 53,
+            "forwarddelete" => 117, "home" => 115, "end" => 119, "pageup" => 116,
+            "pagedown" => 121, "left" => 123, "right" => 124, "down" => 125, "up" => 126,
+            "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97,
+            "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111,
+            _ => return None,
+        })
+    }
+
+    /// `cmd+shift+t` to a key code and modifier flags.
+    fn parse_key(name: &str) -> Result<(u16, u64), String> {
+        let lower = name.trim().to_lowercase();
+        // A lone "+" is the key itself on some layouts; there is no code for it.
+        let parts: Vec<&str> = lower.split('+').map(str::trim).collect();
+        let (last, mods) = parts.split_last().ok_or("Name a key to press.")?;
+        let mut flags = 0u64;
+        for m in mods {
+            flags |= match *m {
+                "cmd" | "command" | "meta" | "super" => CMD,
+                "shift" => SHIFT,
+                "alt" | "option" | "opt" => ALT,
+                "ctrl" | "control" => CTRL,
+                other => {
+                    return Err(format!(
+                        "Unknown modifier \"{other}\"; use cmd, shift, alt or ctrl."
+                    ));
+                }
+            };
+        }
+        let code = key_code(last).ok_or_else(|| {
+            format!("Unknown key \"{last}\"; use a letter or digit, return, escape, tab, space, delete, an arrow, home, end, pageup, pagedown or f1 to f12, with cmd+, shift+, alt+, ctrl+.")
+        })?;
+        Ok((code, flags))
+    }
+
+    // --- actions ---
+
+    fn settle_and_read(wait: Duration) -> Result<String, String> {
+        std::thread::sleep(wait);
+        read()
+    }
+
+    pub fn click(n: usize) -> Result<String, String> {
+        guard()?;
+        {
+            let st = state();
+            let el = element(&st, n)?;
+            let pressed = actions(el.0).iter().any(|a| a == "AXPress") && {
+                let a = cfstr("AXPress");
+                // SAFETY: both values are live.
+                unsafe { AXUIElementPerformAction(el.0, a.0) == 0 }
+            };
+            if !pressed {
+                let at = frame(el.0)
+                    .map(|r| r.center())
+                    .ok_or_else(|| format!("Element [{n}] has no place on the screen to click."))?;
+                click_at(at)?;
+            }
+        }
+        settle_and_read(SETTLE)
+    }
+
+    pub fn type_text(element_no: Option<usize>, text: &str, enter: bool) -> Result<String, String> {
+        guard()?;
+        {
+            let st = state();
+            if let Some(n) = element_no {
+                let el = element(&st, n)?;
+                // SAFETY: a constant exported by CoreFoundation.
+                set_attr(el.0, "AXFocused", unsafe { kCFBooleanTrue });
+                let direct = settable(el.0, "AXValue") && {
+                    let v = cfstr(text);
+                    set_attr(el.0, "AXValue", v.0)
+                        // Some web and Electron fields take the write and ignore it.
+                        && attr_string(el.0, "AXValue").as_deref() == Some(text)
+                };
+                if !direct {
+                    if let Some(r) = frame(el.0) {
+                        click_at(r.center())?;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    press(KEY_A, CMD)?;
+                    type_unicode(text)?;
+                }
+            } else {
+                type_unicode(text)?;
+            }
+            if enter {
+                press(KEY_RETURN, 0)?;
+            }
+        }
+        settle_and_read(SETTLE)
+    }
+
+    pub fn key(name: &str) -> Result<String, String> {
+        guard()?;
+        let (code, flags) = parse_key(name)?;
+        press(code, flags)?;
+        settle_and_read(SETTLE)
+    }
+
+    pub fn scroll(direction: &str, element_no: Option<usize>) -> Result<String, String> {
+        guard()?;
+        let (dx, dy) = match direction {
+            "down" => (0, -1),
+            "up" => (0, 1),
+            "right" => (-1, 0),
+            "left" => (1, 0),
+            _ => return Err("direction must be down, up, left or right".into()),
+        };
+        {
+            let st = state();
+            let (at, span) = match element_no {
+                Some(n) => {
+                    let el = element(&st, n)?;
+                    let r = frame(el.0)
+                        .ok_or_else(|| format!("Element [{n}] has no place on the screen."))?;
+                    (r.center(), if dx == 0 { r.h } else { r.w })
+                }
+                None => {
+                    let r = st.window.ok_or("Look at the screen first (screen_read).")?;
+                    (r.center(), if dx == 0 { r.h } else { r.w })
+                }
+            };
+            // About a page, less a margin so the last rows stay in view.
+            let amount = (span * 0.7).clamp(150.0, 900.0) as i32;
+            // The wheel goes to the window under the pointer.
+            mouse(MOUSE_MOVED, at)?;
+            std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: a null source is allowed; the result is a +1 event.
+            let ev = Cf::owned(unsafe {
+                CGEventCreateScrollWheelEvent2(
+                    std::ptr::null(),
+                    SCROLL_PIXEL,
+                    2,
+                    dy * amount,
+                    dx * amount,
+                    0,
+                )
+            })
+            .ok_or("Could not create a scroll event.")?;
+            post(ev);
+        }
+        settle_and_read(SETTLE)
+    }
+
+    pub fn open_app(name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() || name.starts_with('-') {
+            return Err("Name the app to open.".into());
+        }
+        guard()?;
+        let out = std::process::Command::new("open")
+            .arg("-a")
+            .arg(name)
+            .output()
+            .map_err(|e| format!("Could not run open: {e}"))?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if why.is_empty() {
+                format!("Could not open {name}.")
+            } else {
+                why
+            });
+        }
+        settle_and_read(LAUNCH_SETTLE)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keys_parse_to_codes_and_flags() {
+            assert_eq!(parse_key("return").unwrap(), (36, 0));
+            assert_eq!(parse_key("Escape").unwrap(), (53, 0));
+            assert_eq!(parse_key("cmd+c").unwrap(), (8, CMD));
+            assert_eq!(parse_key("cmd+shift+t").unwrap(), (17, CMD | SHIFT));
+            assert_eq!(parse_key("ctrl + alt + left").unwrap(), (123, CTRL | ALT));
+            assert!(parse_key("cmd+nope").is_err());
+            assert!(parse_key("hyper+a").is_err());
+        }
+
+        #[test]
+        fn roles_get_plain_words() {
+            assert_eq!(classify("AXButton", "").0, "button");
+            assert_eq!(classify("AXCheckBox", "AXSwitch").0, "switch");
+            assert_eq!(classify("AXRadioButton", "AXTabButton").0, "tab");
+            assert_eq!(classify("AXTextArea", "").1, Kind::Field);
+            assert_eq!(classify("AXGroup", "").0, "group");
+            assert_eq!(classify("AXGroup", "").1, Kind::Plain);
+        }
+
+        #[test]
+        fn text_is_one_bounded_line() {
+            assert_eq!(clean("a\n  b\tc"), "a b c");
+            let long = "x".repeat(200);
+            let c = clean(&long);
+            assert_eq!(c.chars().count(), MAX_TEXT);
+            assert!(c.ends_with(".."));
+        }
+
+        #[test]
+        fn rects_meet_only_when_they_overlap() {
+            let a = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            };
+            assert!(a.meets(&Rect {
+                x: 5.0,
+                y: 5.0,
+                w: 10.0,
+                h: 10.0
+            }));
+            assert!(!a.meets(&Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 5.0,
+                h: 5.0
+            }));
+        }
+
+        #[test]
+        fn element_needs_a_read_first() {
+            let st = State {
+                els: Vec::new(),
+                window: None,
+            };
+            assert!(element(&st, 1).unwrap_err().contains("screen_read"));
+        }
+    }
+}

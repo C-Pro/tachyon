@@ -39,236 +39,20 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 
-use serde::Deserialize;
 use tachyon_core::{DType, Error};
 use tachyon_mlx::MlxArray;
 
 use crate::load::{SanitizeOptions, load_dir, sanitize};
 
-use super::config::Qwen4Config;
+use super::dflash_plan::block_mask;
+pub use super::dflash_plan::{
+    DflashConfig, TargetDims, dp_path, expected_tensors, pick_confidence, walk_path,
+};
 use super::model::Model;
 use super::ops::reshape;
 use super::weights::{Loader, QuantLinear, i32_array};
 
 type R<T> = Result<T, Error>;
-
-#[derive(Deserialize)]
-struct RawConfig {
-    hidden_size: usize,
-    vocab_size: usize,
-    num_hidden_layers: usize,
-    intermediate_size: usize,
-    rms_norm_eps: f32,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    rope_theta: f64,
-    #[serde(default)]
-    is_causal: Option<bool>,
-    #[serde(default)]
-    sliding_window: Option<usize>,
-    #[serde(default)]
-    use_sliding_window: Option<bool>,
-    #[serde(default)]
-    layer_types: Option<Vec<String>>,
-    #[serde(default)]
-    partial_rotary_factor: Option<f64>,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    use_gemma_norm: Option<bool>,
-    #[serde(default)]
-    attention_bias: Option<bool>,
-    #[serde(default)]
-    rope_is_neox_style: Option<bool>,
-    #[serde(default)]
-    has_embed_tokens: Option<bool>,
-    dflash_config: RawDflash,
-}
-
-#[derive(Deserialize)]
-struct RawDflash {
-    block_size: usize,
-    target_layer_ids: Vec<usize>,
-    mask_token_id: u32,
-    #[serde(default)]
-    conv_kernel_size: Option<usize>,
-    #[serde(default)]
-    conv_group_size: Option<usize>,
-    #[serde(default)]
-    selector_rank: Option<usize>,
-    #[serde(default)]
-    selector_top_k: Option<usize>,
-    #[serde(default)]
-    output_multiplier: Option<f64>,
-    #[serde(default)]
-    final_logit_softcapping: Option<f64>,
-    #[serde(default)]
-    attention_sink_bias: Option<bool>,
-    #[serde(default)]
-    attention_value_scale: Option<f64>,
-    #[serde(default)]
-    projector_type: Option<String>,
-    #[serde(default)]
-    target_hidden_reduction: Option<String>,
-    #[serde(default)]
-    num_target_layers: Option<usize>,
-}
-
-/// The draft's shape, read from its `config.json` and checked against the
-/// target.
-#[derive(Clone, Debug)]
-pub struct DflashConfig {
-    pub hidden: usize,
-    pub intermediate: usize,
-    pub layers: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub eps: f32,
-    pub rope_theta: f32,
-    /// Rows a block drafts, the anchor included.
-    pub block: usize,
-    /// Target layer ids whose rows the context reads (each read at the next
-    /// layer's mixer input).
-    pub target_layers: Vec<usize>,
-    pub mask_token: u32,
-    pub causal: bool,
-    /// Sliding window of every layer; `None` attends to the whole context.
-    pub window: Option<usize>,
-    pub conv_taps: usize,
-    pub conv_group: usize,
-    pub selector_rank: usize,
-    pub top_k: usize,
-    pub output_multiplier: f32,
-}
-
-/// What the draft checks against its target.
-#[derive(Clone, Copy, Debug)]
-pub struct TargetDims {
-    pub hidden: usize,
-    pub vocab: usize,
-    pub layers: usize,
-}
-
-impl From<&Qwen4Config> for TargetDims {
-    fn from(c: &Qwen4Config) -> Self {
-        Self {
-            hidden: c.hidden,
-            vocab: c.vocab,
-            layers: c.n_layers,
-        }
-    }
-}
-
-impl DflashConfig {
-    pub fn from_dir(dir: &Path, target: impl Into<TargetDims>) -> R<Self> {
-        let target = target.into();
-        let path = dir.join("config.json");
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        let raw: RawConfig = serde_json::from_str(&text)
-            .map_err(|e| Error::InvalidConfig(format!("{}: {e}", path.display())))?;
-        let d = &raw.dflash_config;
-        let refuse = |what: &str| Err(Error::InvalidConfig(format!("DFlash draft: {what}")));
-        if raw.hidden_size != target.hidden {
-            return refuse(&format!(
-                "hidden {} differs from the target's {}",
-                raw.hidden_size, target.hidden
-            ));
-        }
-        if raw.vocab_size != target.vocab {
-            return refuse(&format!(
-                "vocabulary {} differs from the target's {}",
-                raw.vocab_size, target.vocab
-            ));
-        }
-        if raw.has_embed_tokens == Some(true) {
-            return refuse("a draft with its own token table is not supported");
-        }
-        if raw.use_gemma_norm == Some(true) || raw.attention_bias == Some(true) {
-            return refuse("gemma norms and attention biases are not supported");
-        }
-        if raw.rope_is_neox_style == Some(false)
-            || raw.partial_rotary_factor.is_some_and(|f| f != 1.0)
-        {
-            return refuse("only full neox RoPE is supported");
-        }
-        if raw.hidden_act.as_deref().is_some_and(|a| a != "silu") {
-            return refuse("only the silu MLP is supported");
-        }
-        if d.final_logit_softcapping.is_some()
-            || d.attention_sink_bias == Some(true)
-            || d.attention_value_scale.is_some()
-            || d.projector_type.is_some()
-        {
-            return refuse(
-                "softcap, attention sinks, value scale and projectors are not supported",
-            );
-        }
-        if d.target_hidden_reduction
-            .as_deref()
-            .is_some_and(|r| r != "next_layer_mix")
-        {
-            return refuse(&format!(
-                "target_hidden_reduction {:?}: a Qwen4 target gives next_layer_mix",
-                d.target_hidden_reduction
-            ));
-        }
-        if d.num_target_layers.is_some_and(|n| n != target.layers) {
-            return refuse("num_target_layers differs from the target");
-        }
-        if d.target_layer_ids.is_empty()
-            || d.target_layer_ids.iter().any(|&id| id + 1 >= target.layers)
-        {
-            return refuse("every target layer id needs a next layer to read");
-        }
-        if d.mask_token_id as usize >= target.vocab {
-            return refuse("mask token outside the vocabulary");
-        }
-        let (Some(rank), Some(top_k)) = (d.selector_rank, d.selector_top_k) else {
-            return refuse("no candidate selector (selector_rank, selector_top_k)");
-        };
-        let taps = d.conv_kernel_size.unwrap_or(0);
-        let group = d.conv_group_size.unwrap_or(16);
-        if taps == 0 || !raw.hidden_size.is_multiple_of(group) {
-            return refuse("the grouped convolution needs taps and a group dividing hidden");
-        }
-        if d.block_size < 2 {
-            return refuse("a block needs the anchor and one proposal");
-        }
-        let sliding = raw.use_sliding_window.unwrap_or(false)
-            && raw
-                .layer_types
-                .as_ref()
-                .is_none_or(|t| t.iter().all(|l| l == "sliding_attention"));
-        Ok(Self {
-            hidden: raw.hidden_size,
-            intermediate: raw.intermediate_size,
-            layers: raw.num_hidden_layers,
-            heads: raw.num_attention_heads,
-            kv_heads: raw.num_key_value_heads,
-            head_dim: raw.head_dim,
-            eps: raw.rms_norm_eps,
-            rope_theta: raw.rope_theta as f32,
-            block: d.block_size,
-            target_layers: d.target_layer_ids.clone(),
-            mask_token: d.mask_token_id,
-            causal: raw.is_causal.unwrap_or(false),
-            window: if sliding { raw.sliding_window } else { None },
-            conv_taps: taps,
-            conv_group: group,
-            selector_rank: rank,
-            top_k,
-            output_multiplier: d.output_multiplier.unwrap_or(1.0) as f32,
-        })
-    }
-
-    /// The target layers whose mixer input the context reads: each id + 1.
-    pub fn capture_layers(&self) -> Vec<usize> {
-        self.target_layers.iter().map(|&id| id + 1).collect()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Target capture.
@@ -406,8 +190,75 @@ impl GroupedConv {
     }
 
     /// `out[t] = sum_tap (base[side, tap] + delta[t, side, tap]) * h[t - tap]`,
-    /// rows before the block's first reading zero.
+    /// rows before the block's first reading zero. One kernel
+    /// ([`CONV_SOURCE`]) for bf16 rows, with the ops' roundings; the ops
+    /// otherwise.
     fn apply(&self, h: &MlxArray, deltas: &MlxArray, side: usize, s: usize) -> R<MlxArray> {
+        if let Some(out) = self.apply_kernel(h, deltas, side, s)? {
+            return Ok(out);
+        }
+        self.apply_ops(h, deltas, side, s)
+    }
+
+    fn apply_kernel(
+        &self,
+        h: &MlxArray,
+        deltas: &MlxArray,
+        side: usize,
+        s: usize,
+    ) -> R<Option<MlxArray>> {
+        use tachyon_mlx::{MathMode, MetalOutput};
+        let d = self.groups * self.group;
+        let bf16 = |a: &MlxArray| a.dtype() == "bfloat16";
+        if !tachyon_mlx::metal_available()
+            || !(bf16(h) && bf16(deltas) && bf16(&self.base))
+            || h.shape() != [1, s, d]
+            || deltas.shape() != [1, s, 2, self.taps, self.groups]
+            || self.base.shape() != [2, self.taps, d]
+            || side > 1
+            || s == 0
+        {
+            return Ok(None);
+        }
+        let params: Vec<u8> = [s, d, self.taps, self.groups, self.group, side]
+            .iter()
+            .flat_map(|&v| (v as i32).to_le_bytes())
+            .collect();
+        CONV.with(|cell| -> R<Option<MlxArray>> {
+            if cell.get().is_none() {
+                let source = format!("{}\n{CONV_SOURCE}", tachyon_mlx::METAL_PREAMBLE);
+                let kernel = tachyon_mlx::fused_kernel(
+                    CONV_LIBRARY,
+                    &source,
+                    "tq_draft_conv",
+                    MathMode::Safe,
+                )?;
+                let _ = cell.set(kernel);
+            }
+            let kernel = cell.get().expect("set above");
+            // The kernel reads row-contiguous arrays (no-ops for these).
+            let (h, deltas, base) = (
+                h.contiguous()?,
+                deltas.contiguous()?,
+                self.base.contiguous()?,
+            );
+            let out = kernel
+                .launch(
+                    &[&h, &deltas, &base],
+                    &[MetalOutput {
+                        shape: vec![1, s, d],
+                        dtype: DType::BF16,
+                    }],
+                    &params,
+                    [d as u32, s as u32, 1],
+                    [d.min(256) as u32, 1, 1],
+                )?
+                .remove(0);
+            Ok(Some(out))
+        })
+    }
+
+    fn apply_ops(&self, h: &MlxArray, deltas: &MlxArray, side: usize, s: usize) -> R<MlxArray> {
         let d = self.groups * self.group;
         let (taps, groups) = (self.taps as i32, self.groups as i32);
         let delta = deltas.slice(
@@ -593,6 +444,10 @@ struct Selector {
 
 /// The draft's context keys and values: every committed position from
 /// `start` to `len - 1`, per draft layer `[1, kv_heads, len - start, head_dim]`.
+///
+/// A clone shares the arrays: they are never written in place (appends
+/// concatenate, trims slice), so a clone kept aside stays as it was.
+#[derive(Clone)]
 pub struct DflashCache {
     keys: Vec<Option<MlxArray>>,
     values: Vec<Option<MlxArray>>,
@@ -643,84 +498,6 @@ pub struct Proposal {
     /// Per slot, the draft's probability of its pick: the softmax over the
     /// slot's top-k transition scores from the previous pick ([`pick_confidence`]).
     pub confidence: Vec<f32>,
-}
-
-/// Which keys each block row sees, row-major `[block][held + block]`: the
-/// context positions `start .. len` then the block `len .. len + block`.
-/// Context is causal by position, the block causal when `cfg.causal` (else
-/// every block row sees the whole block), all of it inside the sliding
-/// window (`q - k < window`).
-fn block_mask(cfg: &DflashConfig, len: usize, start: usize) -> Vec<bool> {
-    let s = cfg.block;
-    let held = len - start;
-    let total = held + s;
-    let mut m = Vec::with_capacity(s * total);
-    for i in 0..s {
-        let q = len + i;
-        for j in 0..total {
-            let k = if j < held {
-                start + j
-            } else {
-                len + (j - held)
-            };
-            let visible = if j < held || cfg.causal { k <= q } else { true };
-            let in_window = cfg.window.is_none_or(|w| q < k + w);
-            m.push(visible && in_window);
-        }
-    }
-    m
-}
-
-/// Every tensor the draft reads, with its shape (`config.json` decides the
-/// numbers; `vocab` is the target's). The checkpoint must hold exactly these.
-pub fn expected_tensors(cfg: &DflashConfig, vocab: usize) -> Vec<(String, Vec<usize>)> {
-    let (d, i) = (cfg.hidden, cfg.intermediate);
-    let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
-    let groups = cfg.hidden / cfg.conv_group;
-    let mut out = vec![
-        (
-            "fc.weight".to_string(),
-            vec![d, cfg.target_layers.len() * d],
-        ),
-        ("hidden_norm.weight".into(), vec![d]),
-        ("norm.weight".into(), vec![d]),
-        (
-            "candidate_selector.hidden_projection.weight".into(),
-            vec![cfg.selector_rank, d],
-        ),
-        (
-            "candidate_selector.predecessor_codebook".into(),
-            vec![vocab, cfg.selector_rank],
-        ),
-        (
-            "candidate_selector.successor_codebook".into(),
-            vec![vocab, cfg.selector_rank],
-        ),
-    ];
-    for l in 0..cfg.layers {
-        let n = |s: &str| format!("layers.{l}.{s}");
-        out.extend([
-            (n("input_layernorm.weight"), vec![d]),
-            (n("post_attention_layernorm.weight"), vec![d]),
-            (n("self_attn.q_proj.weight"), vec![q, d]),
-            (n("self_attn.k_proj.weight"), vec![kv, d]),
-            (n("self_attn.v_proj.weight"), vec![kv, d]),
-            (n("self_attn.o_proj.weight"), vec![d, q]),
-            (n("self_attn.q_norm.weight"), vec![cfg.head_dim]),
-            (n("self_attn.k_norm.weight"), vec![cfg.head_dim]),
-            (n("mlp.gate_proj.weight"), vec![i, d]),
-            (n("mlp.up_proj.weight"), vec![i, d]),
-            (n("mlp.down_proj.weight"), vec![d, i]),
-        ]);
-        for conv in ["attention_conv", "mlp_conv"] {
-            out.push((n(&format!("{conv}.base_kernel")), vec![2, cfg.conv_taps, d]));
-            out.push((
-                n(&format!("{conv}.kernel_projection.weight")),
-                vec![2 * cfg.conv_taps * groups, d],
-            ));
-        }
-    }
-    out
 }
 
 fn check_tensors(cfg: &DflashConfig, vocab: usize, map: &crate::load::WeightMap) -> R<()> {
@@ -775,6 +552,29 @@ pub struct DflashLoad {
     pub bits: Option<i32>,
     /// A raw little-endian bf16 file of `hidden` values for the mask token.
     pub mask_row: Option<std::path::PathBuf>,
+}
+
+impl DflashLoad {
+    /// `TACHYON_DFLASH_BITS`: 4 (the default) or 8 quantizes the
+    /// projections to affine groups of 64 (Splash loads its drafts at 4
+    /// bits), 16 keeps bf16. The draft only proposes, so its precision moves
+    /// the acceptance and the round cost, never the output; `qwen4_dflash
+    /// --cost` prints the draft's cost per round.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let bits = match get("TACHYON_DFLASH_BITS").map(|v| v.trim().to_string()) {
+            Some(v) if v == "16" => None,
+            Some(v) if v == "8" => Some(8),
+            _ => Some(4),
+        };
+        Self {
+            bits,
+            mask_row: None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
 }
 
 impl Dflash {
@@ -843,6 +643,17 @@ impl Dflash {
             values: (0..self.cfg.layers).map(|_| None).collect(),
             len: 0,
             start: 0,
+        }
+    }
+
+    /// An empty context that starts at position `pos`: the target cache
+    /// already holds `0..pos` (a restored prefix snapshot) and the draft
+    /// reads only what is appended from here.
+    pub fn new_cache_at(&self, pos: usize) -> DflashCache {
+        DflashCache {
+            len: pos,
+            start: pos,
+            ..self.new_cache()
         }
     }
 
@@ -972,10 +783,7 @@ impl Dflash {
         if self.cfg.output_multiplier != 1.0 {
             logits = logits.multiply_scalar(self.cfg.output_multiplier)?;
         }
-        let order = logits
-            .multiply_scalar(-1.0)?
-            .argpartition(k as i32 - 1, -1)?;
-        let cand = order.slice(&[0, 0, 0], &[1, slots as i32, k as i32], &[1, 1, 1])?;
+        let cand = top_k_rows(&logits, slots, k)?;
         let unary = logits.take_along_axis(&cand, -1)?;
         let proj = self.selector.proj.forward(&rows)?.astype(DType::F32)?;
         let anchor_ids = i32_array(&[1, 1, k], &vec![anchor as i32; k])?;
@@ -996,6 +804,11 @@ impl Dflash {
         let scores = a
             .matmul(&b.transpose(&[0, 2, 1])?)?
             .add(&reshape(&unary, &[slots, 1, k])?)?;
+        // One graph pass for both readbacks: reading `cand_i32` first would
+        // wait for the head and top k, then again for the selector.
+        let both = [cand_i32, scores];
+        tachyon_mlx::eval(&both)?;
+        let [cand_i32, scores] = both;
         let ids = cand_i32.to_vec_i32()?;
         let scores = scores.to_vec_f32()?;
         let candidates: Vec<Vec<u32>> = (0..slots)
@@ -1026,22 +839,264 @@ impl Dflash {
     }
 }
 
-/// Per slot, the softmax probability of the picked candidate among the slot's
-/// top-k candidates, given the previous slot's pick: `scores` is
-/// `[slots][k (previous pick)][k]` as in [`walk_path`]. The confidence cuts
-/// of the DFlash round policy read it.
-pub fn pick_confidence(scores: &[f32], picks: &[usize], slots: usize, k: usize) -> Vec<f32> {
-    let mut prev = 0usize;
-    (0..slots)
-        .map(|e| {
-            let base = e * k * k + prev * k;
-            let row = &scores[base..base + k];
-            let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum: f32 = row.iter().map(|v| (v - top).exp()).sum();
-            prev = picks[e];
-            (row[prev] - top).exp() / sum
-        })
-        .collect()
+const TOP_K_LIBRARY: &str = "tachyon_dflash_top_k";
+
+/// Two passes: threadgroup (chunk, row) takes the best `k` of its slice of
+/// the row by `k` argmax rounds; then one threadgroup a row takes the best
+/// `k` of the chunks' picks the same way. Ties go to the lower index, and the
+/// picks come out best first.
+const TOP_K_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct TqTopK {
+  int vocab;
+  int k;
+  int chunks;
+};
+
+constant constexpr int TQ_TOPK_THREADS = 1024;
+constant constexpr int TQ_TOPK_PER = 8;
+
+// The threadgroup's best (value, index) over every thread's `v[...]`; the
+// winning thread clears its entry.
+inline void tq_round(
+    thread float* v,
+    thread int* id,
+    int n,
+    threadgroup float* bv,
+    threadgroup int* bi,
+    uint lid,
+    uint simd_gid,
+    uint simd_lid,
+    thread float& out_v,
+    thread int& out_i) {
+  float best = -INFINITY;
+  int at = INT_MAX;
+  int slot = -1;
+  for (int j = 0; j < n; j++) {
+    if (v[j] > best || (v[j] == best && id[j] < at)) {
+      best = v[j];
+      at = id[j];
+      slot = j;
+    }
+  }
+  for (ushort o = 16; o >= 1; o >>= 1) {
+    const float ov = simd_shuffle_down(best, o);
+    const int oi = simd_shuffle_down(at, o);
+    if (ov > best || (ov == best && oi < at)) {
+      best = ov;
+      at = oi;
+    }
+  }
+  if (simd_lid == 0) {
+    bv[simd_gid] = best;
+    bi[simd_gid] = at;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    best = bv[simd_lid];
+    at = bi[simd_lid];
+    for (ushort o = 16; o >= 1; o >>= 1) {
+      const float ov = simd_shuffle_down(best, o);
+      const int oi = simd_shuffle_down(at, o);
+      if (ov > best || (ov == best && oi < at)) {
+        best = ov;
+        at = oi;
+      }
+    }
+    if (simd_lid == 0) {
+      bv[0] = best;
+      bi[0] = at;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  out_v = bv[0];
+  out_i = bi[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int j = 0; j < n; j++) {
+    if (id[j] == out_i) {
+      v[j] = -INFINITY;
+      id[j] = INT_MAX;
+    }
+  }
+}
+
+[[kernel]] void tq_topk_chunks(
+    const device float* logits [[buffer(0)]],
+    device float* cv [[buffer(1)]],
+    device int* ci [[buffer(2)]],
+    constant TqTopK& p [[buffer(3)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float bv[32];
+  threadgroup int bi[32];
+  const int row = int(tid.y);
+  const int span = (p.vocab + p.chunks - 1) / p.chunks;
+  const int start = int(tid.x) * span;
+  const int end = min(start + span, p.vocab);
+  const device float* x = logits + size_t(row) * p.vocab;
+  float v[TQ_TOPK_PER];
+  int id[TQ_TOPK_PER];
+  for (int j = 0; j < TQ_TOPK_PER; j++) {
+    const int at = start + int(lid) + j * TQ_TOPK_THREADS;
+    const bool ok = at < end;
+    v[j] = ok ? x[at] : -INFINITY;
+    id[j] = ok ? at : INT_MAX;
+  }
+  const size_t out = (size_t(row) * p.chunks + tid.x) * p.k;
+  for (int r = 0; r < p.k; r++) {
+    float bvv;
+    int bii;
+    tq_round(v, id, TQ_TOPK_PER, bv, bi, lid, simd_gid, simd_lid, bvv, bii);
+    if (lid == 0) {
+      cv[out + r] = bvv;
+      ci[out + r] = bii;
+    }
+  }
+}
+
+[[kernel]] void tq_topk_merge(
+    const device float* cv [[buffer(0)]],
+    const device int* ci [[buffer(1)]],
+    device uint32_t* picks [[buffer(2)]],
+    constant TqTopK& p [[buffer(3)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float bv[32];
+  threadgroup int bi[32];
+  const int row = int(tid.y);
+  const int n = p.chunks * p.k;
+  float v[1];
+  int id[1];
+  const bool ok = int(lid) < n;
+  v[0] = ok ? cv[size_t(row) * n + lid] : -INFINITY;
+  id[0] = ok ? ci[size_t(row) * n + lid] : INT_MAX;
+  for (int r = 0; r < p.k; r++) {
+    float bvv;
+    int bii;
+    tq_round(v, id, 1, bv, bi, lid, simd_gid, simd_lid, bvv, bii);
+    if (lid == 0) {
+      picks[size_t(row) * p.k + r] = uint32_t(bii);
+    }
+  }
+}
+"#;
+
+thread_local! {
+    static TOP_K: std::cell::OnceCell<(tachyon_mlx::FusedKernel, tachyon_mlx::FusedKernel)> =
+        const { std::cell::OnceCell::new() };
+    static CONV: std::cell::OnceCell<tachyon_mlx::FusedKernel> = const { std::cell::OnceCell::new() };
+}
+
+const CONV_LIBRARY: &str = "tachyon_dflash_conv";
+
+/// [`GroupedConv::apply`] in one dispatch, one thread per output element
+/// (grid `[d, rows]`): each product and sum rounds to bf16 as the separate
+/// ops do (MLX computes a bf16 op in f32 and rounds the result), and taps
+/// at or past the row count are skipped as the op loop skips them.
+const CONV_SOURCE: &str = r#"
+struct TqConv {
+  int s;
+  int d;
+  int taps;
+  int groups;
+  int group;
+  int side;
+};
+
+[[kernel]] void tq_draft_conv(
+    const device bfloat16_t* h [[buffer(0)]],
+    const device bfloat16_t* deltas [[buffer(1)]],
+    const device bfloat16_t* base [[buffer(2)]],
+    device bfloat16_t* out [[buffer(3)]],
+    constant TqConv& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  const int c = int(gid.x);
+  const int t = int(gid.y);
+  if (c >= p.d || t >= p.s) {
+    return;
+  }
+  const int g = c / p.group;
+  const int taps = min(p.taps, p.s);
+  bfloat16_t acc = static_cast<bfloat16_t>(0.0f);
+  for (int tap = 0; tap < taps; tap++) {
+    const bfloat16_t coef = static_cast<bfloat16_t>(
+        float(base[(p.side * p.taps + tap) * p.d + c]) +
+        float(deltas[((t * 2 + p.side) * p.taps + tap) * p.groups + g]));
+    const bfloat16_t hv = t >= tap ? h[(t - tap) * p.d + c] : static_cast<bfloat16_t>(0.0f);
+    const bfloat16_t prod = static_cast<bfloat16_t>(float(coef) * float(hv));
+    acc = tap == 0 ? prod : static_cast<bfloat16_t>(float(acc) + float(prod));
+  }
+  out[t * p.d + c] = acc;
+}
+"#;
+
+/// The ids of the `k` largest of each of `rows` rows of f32 `logits`
+/// `[1, rows, vocab]`, best first (ties to the lower id), as u32
+/// `[1, rows, k]`; one dispatch pair instead of a sort of every row.
+fn top_k_rows(logits: &MlxArray, rows: usize, k: usize) -> R<MlxArray> {
+    use tachyon_mlx::{MathMode, MetalOutput};
+    let vocab = *logits.shape().last().expect("logits have a vocab axis");
+    // Chunks of at most 8 x 1024 entries; the merge holds every pick in one
+    // threadgroup of 1024 threads.
+    let chunks = vocab.div_ceil(8 * 1024);
+    if k == 0 || k > 32 || chunks * k > 1024 {
+        let order = logits
+            .multiply_scalar(-1.0)?
+            .argpartition(k as i32 - 1, -1)?;
+        return order.slice(&[0, 0, 0], &[1, rows as i32, k as i32], &[1, 1, 1]);
+    }
+    let params: Vec<u8> = [vocab, k, chunks]
+        .iter()
+        .flat_map(|&v| (v as i32).to_le_bytes())
+        .collect();
+    TOP_K.with(|cell| -> R<MlxArray> {
+        if cell.get().is_none() {
+            let kernel = |name: &str| {
+                tachyon_mlx::fused_kernel(TOP_K_LIBRARY, TOP_K_SOURCE, name, MathMode::Safe)
+            };
+            let _ = cell.set((kernel("tq_topk_chunks")?, kernel("tq_topk_merge")?));
+        }
+        let (chunk_kernel, merge_kernel) = cell.get().expect("set above");
+        // The kernels read row-contiguous f32 (a no-op for the draft head's).
+        let logits = logits.astype(DType::F32)?.contiguous()?;
+        let mut part = chunk_kernel.launch(
+            &[&logits],
+            &[
+                MetalOutput {
+                    shape: vec![rows, chunks * k],
+                    dtype: DType::F32,
+                },
+                MetalOutput {
+                    shape: vec![rows, chunks * k],
+                    dtype: DType::I32,
+                },
+            ],
+            &params,
+            [1024 * chunks as u32, rows as u32, 1],
+            [1024, 1, 1],
+        )?;
+        let ci = part.remove(1);
+        let cv = part.remove(0);
+        let picks = merge_kernel
+            .launch(
+                &[&cv, &ci],
+                &[MetalOutput {
+                    shape: vec![1, rows, k],
+                    dtype: DType::U32,
+                }],
+                &params,
+                [1024, rows as u32, 1],
+                [1024, 1, 1],
+            )?
+            .remove(0);
+        Ok(picks)
+    })
 }
 
 /// `hidden` raw little-endian bf16 values as a `[1, 1, hidden]` array.
@@ -1059,170 +1114,112 @@ fn read_mask_row(path: &Path, hidden: usize) -> R<MlxArray> {
     MlxArray::from_bytes(&[1, 1, hidden], DType::BF16, &bytes)
 }
 
-/// How the proposal path is chosen from the transition scores.
-fn argmax_f32(row: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &v) in row.iter().enumerate() {
-        if v > row[best] {
-            best = i;
-        }
-    }
-    best
-}
-
-/// Candidate index per slot of the greedy walk over `scores`
-/// `[slots][k (previous pick)][k]` (slot 0's rows are all the anchor's):
-/// the greedy path selection SGLang documents for DFlash candidates.
-pub fn walk_path(scores: &[f32], slots: usize, k: usize) -> Vec<usize> {
-    let mut picks = Vec::with_capacity(slots);
-    let mut prev = 0usize;
-    for e in 0..slots {
-        let base = e * k * k + prev * k;
-        prev = argmax_f32(&scores[base..base + k]);
-        picks.push(prev);
-    }
-    picks
-}
-
-/// Candidate index per slot of the path with the largest summed score
-/// (slot 0 scored from the anchor row), ties to the lower index.
-pub fn dp_path(scores: &[f32], slots: usize, k: usize) -> Vec<usize> {
-    let mut best: Vec<f32> = scores[..k].to_vec();
-    let mut from = vec![vec![0usize; k]; slots];
-    for e in 1..slots {
-        let mut next = vec![f32::NEG_INFINITY; k];
-        for c in 0..k {
-            for p in 0..k {
-                let v = best[p] + scores[e * k * k + p * k + c];
-                if v > next[c] {
-                    next[c] = v;
-                    from[e][c] = p;
-                }
-            }
-        }
-        best = next;
-    }
-    let mut at = argmax_f32(&best);
-    let mut picks = vec![0usize; slots];
-    for e in (0..slots).rev() {
-        picks[e] = at;
-        at = from[e][at];
-    }
-    picks
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::dflash_plan::tests::{DIMS, DIR, draft_dir, rng};
     use super::*;
 
+    /// The conv kernel gives the op chain's bits, both sides, every row
+    /// count up to a block and past the tap count.
     #[test]
-    fn mask_is_causal_in_block_and_windowed() {
-        let cfg = DflashConfig {
-            hidden: 32,
-            intermediate: 64,
-            layers: 0,
-            heads: 2,
-            kv_heads: 1,
-            head_dim: 16,
-            eps: 1e-6,
-            rope_theta: 1e4,
-            block: 3,
-            target_layers: vec![1],
-            mask_token: 0,
-            causal: true,
-            window: Some(4),
-            conv_taps: 2,
-            conv_group: 16,
-            selector_rank: 4,
-            top_k: 2,
-            output_multiplier: 1.0,
+    fn conv_kernel_matches_ops() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        let (taps, group, d) = (2usize, 16usize, 2048usize);
+        let groups = d / group;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut bf16 = |shape: &[usize], scale: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+                })
+                .collect();
+            MlxArray::from_f32(shape, &v)
+                .unwrap()
+                .astype(DType::BF16)
+                .unwrap()
         };
-        let rows = |len: usize, start: usize, cfg: &DflashConfig| -> Vec<String> {
-            let m = block_mask(cfg, len, start);
-            let total = len - start + cfg.block;
-            m.chunks(total)
-                .map(|r| r.iter().map(|&b| if b { '1' } else { '0' }).collect())
-                .collect()
+        let base = bf16(&[2, taps, d], 1.5);
+        let conv = GroupedConv {
+            base: base.try_clone().unwrap(),
+            proj: Lin::Dense(bf16(&[2 * taps * groups, d], 0.05)),
+            taps,
+            groups,
+            group,
         };
-        // Context positions 1..4, block 5..7; window 4 (q - k < 4).
-        assert_eq!(rows(5, 1, &cfg), vec!["0111100", "0011110", "0001111"]);
-        let mut open = cfg.clone();
-        open.causal = false;
-        open.window = None;
-        assert_eq!(rows(2, 0, &open), vec!["11111", "11111", "11111"]);
-    }
-    fn rng(seed: u64) -> impl FnMut() -> f32 {
-        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            ((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        for s in [1usize, 2, 3, 8, 16] {
+            let h = bf16(&[1, s, d], 3.0);
+            let deltas = bf16(&[1, s, 2, taps, groups], 0.7);
+            for side in 0..2 {
+                let got = conv
+                    .apply_kernel(&h, &deltas, side, s)
+                    .unwrap()
+                    .expect("bf16 rows take the kernel");
+                let want = conv.apply_ops(&h, &deltas, side, s).unwrap();
+                assert_eq!(got.shape(), want.shape());
+                let bits = |a: &MlxArray| -> Vec<u32> {
+                    a.astype(DType::F32)
+                        .unwrap()
+                        .to_vec_f32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                let (g, w) = (bits(&got), bits(&want));
+                let bad = g.iter().zip(&w).filter(|(a, b)| a != b).count();
+                assert_eq!(bad, 0, "rows {s} side {side}: {bad} of {} differ", g.len());
+            }
         }
     }
 
-    const DIR: &str = ".cache/qwen4-35b-dflash2";
-    const DIMS: TargetDims = TargetDims {
-        hidden: 2048,
-        vocab: 248320,
-        layers: 40,
-    };
-
-    fn draft_dir() -> Option<std::path::PathBuf> {
-        let dir = std::path::PathBuf::from(std::env::var_os("HOME")?).join(DIR);
-        dir.join("model.safetensors").is_file().then_some(dir)
-    }
-
+    /// The two-pass top-k gives the sorted top `k` (ties to the lower id) of
+    /// rows with ties, a vocabulary that does not fill its last chunk and
+    /// rows of equal values.
     #[test]
-    fn pick_confidence_is_the_softmax_of_the_row_after_the_previous_pick() {
-        let (slots, k) = (2, 3);
-        let mut scores = vec![0.0f32; slots * k * k];
-        scores[..k].copy_from_slice(&[2.0, 0.0, 0.0]);
-        scores[k * k + 2 * k..k * k + 3 * k].copy_from_slice(&[0.0, 5.0, 5.0]);
-        let conf = pick_confidence(&scores, &[0, 1], slots, k);
-        let z = 2.0f32.exp() + 2.0;
-        assert!((conf[0] - 2.0f32.exp() / z).abs() < 1e-6);
-        assert!((conf[1] - 1.0 / 3.0).abs() < 1e-6);
-        let conf = pick_confidence(&scores, &[2, 1], slots, k);
-        let z = 1.0 + 2.0 * 5.0f32.exp();
-        assert!((conf[1] - 5.0f32.exp() / z).abs() < 1e-6);
-    }
-
-    #[test]
-    fn selector_paths_match_brute_force() {
-        for seed in 0..40u64 {
-            let (slots, k) = (4usize, 3usize);
-            let mut r = rng(seed + 1);
-            // Integer-valued scores: no float ties between different paths.
-            let scores: Vec<f32> = (0..slots * k * k).map(|_| (r() * 8.0).round()).collect();
-            let at = |e: usize, p: usize, c: usize| scores[e * k * k + p * k + c];
-            let total = |path: &[usize]| -> f32 {
-                let mut t = at(0, 0, path[0]);
-                for e in 1..slots {
-                    t += at(e, path[e - 1], path[e]);
+    fn top_k_rows_matches_a_sort() {
+        if crate::qwen4::skip_without_metal() {
+            return;
+        }
+        for (vocab, k) in [(248_320usize, 16usize), (1000, 16), (70_000, 8), (8192, 32)] {
+            let rows = 7;
+            let mut state = 0x9e37_79b9_u64 ^ vocab as u64;
+            let mut values = Vec::with_capacity(rows * vocab);
+            for r in 0..rows {
+                for _ in 0..vocab {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    // Row 3 is constant; the others draw from 64 levels, so ties are common.
+                    let v = if r == 3 {
+                        1.5
+                    } else {
+                        ((state >> 40) % 64) as f32 / 8.0 - 4.0
+                    };
+                    values.push(v);
                 }
-                t
-            };
-            let mut best = f32::NEG_INFINITY;
-            let mut path = vec![0usize; slots];
-            for code in 0..k.pow(slots as u32) {
-                let p: Vec<usize> = (0..slots).map(|e| code / k.pow(e as u32) % k).collect();
-                best = best.max(total(&p));
-                path = p;
             }
-            let _ = path;
-            let dp = dp_path(&scores, slots, k);
-            assert_eq!(total(&dp), best, "seed {seed}: dp {dp:?}");
-            // The walk is greedy: each pick is the best successor of the last.
-            let walk = walk_path(&scores, slots, k);
-            let mut prev = 0;
-            for (e, &pick) in walk.iter().enumerate() {
-                let row: Vec<f32> = (0..k).map(|c| at(e, prev, c)).collect();
-                assert!(row.iter().all(|&v| v <= row[pick]));
-                assert_eq!(pick, row.iter().position(|&v| v == row[pick]).unwrap());
-                prev = pick;
+            let logits = MlxArray::from_f32(&[1, rows, vocab], &values).unwrap();
+            let got = super::top_k_rows(&logits, rows, k)
+                .unwrap()
+                .to_vec_i32()
+                .unwrap();
+            for r in 0..rows {
+                let row = &values[r * vocab..(r + 1) * vocab];
+                let mut order: Vec<usize> = (0..vocab).collect();
+                order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                let want: Vec<i32> = order[..k].iter().map(|&i| i as i32).collect();
+                assert_eq!(
+                    &got[r * k..(r + 1) * k],
+                    &want[..],
+                    "vocab {vocab} k {k} row {r}"
+                );
             }
-            assert!(total(&walk) <= best);
         }
     }
 
@@ -1264,46 +1261,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn config_and_tensor_header_match_checkpoint() {
-        let Some(dir) = draft_dir() else {
-            eprintln!("skipped: no draft in ~/{DIR}");
-            return;
-        };
-        let cfg = DflashConfig::from_dir(&dir, DIMS).unwrap();
-        assert_eq!(cfg.block, 8);
-        assert_eq!(cfg.target_layers, vec![19, 23, 27, 31, 35]);
-        assert_eq!(cfg.capture_layers(), vec![20, 24, 28, 32, 36]);
-        assert!(cfg.causal);
-        assert_eq!(cfg.window, Some(2048));
-        assert_eq!(
-            (cfg.conv_taps, cfg.conv_group, cfg.top_k, cfg.selector_rank),
-            (2, 16, 16, 256)
-        );
-        assert_eq!(cfg.mask_token, 248077);
-        let mut f = std::fs::File::open(dir.join("model.safetensors")).unwrap();
-        let mut len = [0u8; 8];
-        std::io::Read::read_exact(&mut f, &mut len).unwrap();
-        let mut head = vec![0u8; u64::from_le_bytes(len) as usize];
-        std::io::Read::read_exact(&mut f, &mut head).unwrap();
-        let header: serde_json::Value = serde_json::from_slice(&head).unwrap();
-        let mut seen = 0;
-        for (name, shape) in expected_tensors(&cfg, DIMS.vocab) {
-            let t = &header[&name];
-            assert_eq!(t["dtype"], "BF16", "{name}");
-            let got: Vec<usize> = t["shape"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{name} not in the checkpoint"))
-                .iter()
-                .map(|v| v.as_u64().unwrap() as usize)
-                .collect();
-            assert_eq!(got, shape, "{name}");
-            seen += 1;
-        }
-        assert_eq!(seen, 81);
-        assert_eq!(header.as_object().unwrap().len() - 1, 81, "extra tensors");
     }
 
     /// A target stand-in: token rows from a hash of the id, and a head that

@@ -263,6 +263,17 @@ dialog .acts { display: flex; justify-content: flex-end; gap: var(--space-2); ma
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
 
 /* chat */
+/* agent page: shares the chat layout; tool calls, diffs and the plan are its own */
+#page-agent { padding: 0; display: flex; }
+#page-agent > * + * { margin-top: 0; }
+.chat-item .dot { display: inline-block; margin-right: 8px; vertical-align: 1px; flex: none; }
+.chat-item .dot.warn { background: var(--signal-warn); animation: pulse 1.2s var(--ease) infinite; }
+.agent-start { max-width: 640px; margin: 10vh auto 0; display: grid; gap: var(--space-3); padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.agent-start h3 { margin: 0; font: var(--text-title); }
+.agent-start label { gap: 6px; }
+.agent-start input { min-width: 0; }
+.msg:has(> .tool) { margin-bottom: var(--space-2); }
+.msg:has(> .tool) + .msg.assistant, .msg:has(> .tool) + details.think { margin-top: var(--space-4); }
 #page-chat { padding: 0; display: flex; }
 #page-chat > * + * { margin-top: 0; }
 .chat { flex: 1; display: grid; grid-template-columns: 200px 1fr; min-height: 0; }
@@ -290,6 +301,11 @@ dialog .acts { display: flex; justify-content: flex-end; gap: var(--space-2); ma
 details.think { margin-bottom: var(--space-2); padding: var(--space-2) var(--space-3); border-left: 2px solid var(--border); color: var(--ink-muted); font: var(--text-small); }
 details.think summary { cursor: pointer; color: var(--ink-faint); }
 .chat-hint { padding: 0 var(--space-4); text-align: center; min-height: 16px; }
+#acp-form { grid-template-columns: 1fr auto auto; }
+.chat-input .mic { padding: 0 var(--space-3); }
+.chat-input .mic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.chat-input .mic.on { color: var(--accent); border-color: var(--accent); }
+.chat-input .mic.hearing svg { animation: pulse 1s ease-in-out infinite; }
 .chat-input { flex: none; display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); align-items: end; padding: var(--space-3) var(--space-4) var(--space-4); }
 .chat-input textarea { min-height: 38px; max-height: 200px; padding: 9px var(--space-3); resize: none; font: var(--text-body); border-radius: var(--radius-md); }
 .md p { margin: 0 0 var(--space-2); }
@@ -304,6 +320,7 @@ details.think summary { cursor: pointer; color: var(--ink-faint); }
 /* server extras */
 .spark { width: 100%; height: 44px; display: block; margin-top: var(--space-2); }
 .spark path { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.spark path.dot { stroke-width: 5; stroke-linecap: round; }
 .spark .a { stroke: var(--accent); }
 .spark .b { stroke: var(--signal-warn); }
 .legend-key { display: inline-block; width: 10px; height: 2px; margin: 0 4px 3px 8px; vertical-align: middle; }

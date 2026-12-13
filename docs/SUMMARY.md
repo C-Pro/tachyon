@@ -6,6 +6,8 @@
 
 - [Install](INSTALL.md)
 - [Running](RUN.md)
+- [Coding agents](CODING-AGENTS.md)
+- [Device reports](REPORT.md)
 - [Configuration](CONFIG.md)
 - [HTTP API](API.md)
 - [MCP server](MCP.md)
@@ -16,12 +18,14 @@
 
 - [Architecture](ARCHITECTURE.md)
 - [Backends](BACKENDS.md)
+- [Adding a model family](ADDING-A-MODEL.md)
 - [Decision records](adr/README.md)
   - [0001: Language](adr/0001-language.md)
   - [0002: Execution model](adr/0002-execution-model.md)
 
 # Project
 
+- [Benchmarks](BENCHMARKS.md)
 - [Roadmap](ROADMAP.md)
 - [Releasing](RELEASING.md)
 - [Brand and design system](BRAND.md)

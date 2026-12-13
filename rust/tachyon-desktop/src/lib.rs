@@ -6,6 +6,8 @@
 #[cfg(desktop)]
 mod acp;
 #[cfg(desktop)]
+mod acp_host;
+#[cfg(desktop)]
 mod agents;
 #[cfg(desktop)]
 mod app;
@@ -28,20 +30,35 @@ mod control;
 #[cfg(desktop)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_entry;
+mod device;
 #[cfg(desktop)]
 mod engine;
 #[cfg(desktop)]
 mod front;
 #[cfg_attr(mobile, allow(dead_code))]
 mod gate;
+mod gguf_hub;
 #[cfg(desktop)]
 mod hf;
+mod journal;
 mod local;
+#[cfg(desktop)]
+mod mac_mcp;
+#[cfg(desktop)]
+mod mac_screen;
+#[cfg_attr(desktop, allow(dead_code))]
+mod mcp_client;
 #[cfg(desktop)]
 mod mesh;
 mod mobile;
+#[cfg_attr(desktop, allow(dead_code))]
+mod pet;
+#[cfg_attr(desktop, allow(dead_code))]
+mod phone_agent;
 #[cfg(desktop)]
 mod quick;
+#[cfg_attr(desktop, allow(dead_code))]
+mod repl;
 #[cfg(desktop)]
 mod server;
 #[cfg(desktop)]
@@ -53,13 +70,19 @@ mod storage;
 #[cfg(desktop)]
 mod sys;
 #[cfg(desktop)]
+mod tachy;
+#[cfg(desktop)]
 mod terminal;
 #[cfg(desktop)]
 mod tern;
+mod text_only;
 #[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]
 mod update;
+mod voice;
+#[cfg(desktop)]
+mod voice_engine;
 #[cfg(desktop)]
 mod watch;
 #[cfg_attr(mobile, allow(dead_code))]
@@ -140,6 +163,12 @@ pub fn run() {
     // `tachyon-desktop status` and the other control commands talk to the
     // running app and exit; they never open a window.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // The MCP server a coding agent spawns for screen control; it speaks on
+    // stdio and never opens a window.
+    if argv.first().is_some_and(|c| c == "mac-mcp") {
+        mac_mcp::serve();
+        std::process::exit(0);
+    }
     if argv
         .first()
         .is_some_and(|c| control::COMMANDS.contains(&c.as_str()) || c == "help" || c == "--help")
@@ -174,6 +203,7 @@ pub fn run() {
             app::snapshot,
             app::notice_dismiss,
             app::logs,
+            app::diagnostics,
             app::server_start,
             app::server_stop,
             app::server_restart,
@@ -200,6 +230,15 @@ pub fn run() {
             app::model_forget,
             app::agents_list,
             app::agent_launch,
+            app::acp_agents,
+            app::acp_open,
+            app::acp_prompt,
+            app::acp_answer,
+            app::acp_cancel,
+            app::acp_events,
+            app::acp_sessions,
+            app::acp_option,
+            app::acp_close,
             app::tern_state,
             app::tern_apply,
             app::connect_list,
@@ -207,6 +246,7 @@ pub fn run() {
             app::agent_connect,
             app::storage_get,
             app::prefix_clear,
+            app::pins_clear,
             app::hub_search,
             app::hub_probe,
             app::board_get,
@@ -239,20 +279,41 @@ pub fn run() {
             app::reveal,
             app::open_url,
             app::quit,
+            voice::voice_state,
+            voice::voice_download,
+            voice::voice_cancel,
+            voice::voice_delete,
+            voice::voice_use,
+            voice::voice_sample,
+            tachy::voice_dictate,
+            tachy::voice_dictate_stop,
+            tachy::tachy_ready,
+            tachy::tachy_say,
+            tachy::tachy_answer,
+            tachy::tachy_stop,
+            tachy::tachy_new,
+            tachy::tachy_option,
+            tachy::tachy_mic,
+            tachy::tachy_sound,
+            tachy::tachy_listen,
+            tachy::tachy_layout,
         ])
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            let voices = voice::Voices::new(data_dir.join("voice"), &config_dir);
+            app.manage(voices.clone());
             let state = App::new(config_dir, data_dir);
             app.manage(state);
             app.manage(tray::TrayState::new());
+            app.manage(acp_host::Host::default());
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let state = handle.state::<App>();
                 state.resolve_path_env();
                 if state.store.get().start_server_on_launch {
-                    match app::start_server(&state, false) {
+                    match app::start_server_quiet(&state, false) {
                         Ok(out) if !out.started => {
                             state.notify("warn", out.warnings.join(" "), Some("start-force"))
                         }
@@ -263,6 +324,7 @@ pub fn run() {
             });
             tray::create(app.handle())?;
             quick::apply_saved(app.handle());
+            tachy::start(app.handle(), &voices)?;
             app::reconcile_share(app.handle());
             front::reconcile(app.handle());
             control::serve(app.handle().clone());
@@ -285,6 +347,8 @@ pub fn run() {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main(window.app_handle());
+                    } else if window.label() == tachy::LABEL {
+                        tachy::toggle(window.app_handle());
                     } else {
                         quick::hide(window.app_handle());
                     }
@@ -317,6 +381,7 @@ pub fn run() {
             if state.worker.owns_process() {
                 state.worker.stop_and_wait(Duration::from_secs(5));
             }
+            app.state::<acp_host::Host>().close_all();
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main(app),

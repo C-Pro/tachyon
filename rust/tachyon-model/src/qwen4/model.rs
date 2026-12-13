@@ -129,6 +129,10 @@ impl Model {
     ) -> Result<Self, Error> {
         let cfg = Qwen4Config::from_dir(dir)?;
         let span = span.unwrap_or(0..cfg.n_layers);
+        // A sidecar measured on another checkpoint fails before the weights load.
+        if let Some(path) = ablation {
+            super::ablation::Ablation::check_file(path, dir)?;
+        }
         let store = load_dir(dir).map_err(|e| Error::Io(format!("checkpoint: {e}")))?;
         let map = sanitize(&store, &SanitizeOptions::default())
             .map_err(|e| Error::Io(format!("sanitize: {e}")))?;

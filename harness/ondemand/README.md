@@ -21,7 +21,7 @@ on the first request that needs it and unloaded after an idle period.
   "weights locked in RAM") keeps them resident, so macOS compresses and swaps other processes instead of
   the model. With the weights locked, `TACHYON_WIRED_MB=max` only keeps the KV, the prefix snapshots and
   the MLX buffer cache wired longer, with no speed gain. The cache cap and clear cut the idle footprint by
-  about 1 GB. Agent clients such as omp send a side request on the same prefix after each turn; the
+  about 1 GB. Agent clients such as [omp](https://omp.sh) send a side request on the same prefix after each turn; the
   eviction keeps the system-prefix anchor and the two newest tips, which needs a budget of
   anchor + 2 x context: the default 131,072 holds ~49k contexts, 196,608 (~4.2 GB of RAM snapshots at most)
   holds 64k.
@@ -84,7 +84,7 @@ The launcher appends `--addr 127.0.0.1:<backend-port>` itself.
 | `cached`, `hit_kind` | tokens taken from a snapshot and its role: `none` (cold), `anchor` (system prefix, first split), `tip` (a turn's last split / tail grid), `crossing` (`TACHYON_PREFIX_EVERY`), `disk` (SSD restore) |
 | `candidates` | RAM snapshots of the current ablation mode that are strict token prefixes of the prompt (snapshots are tagged by mode and kept across `qwen4-35b` / `qwen4-35b-abliterated` flips; both share one budget) |
 | `store` | `snapshots/tokens` held in RAM when the request arrived |
-| `miss`, `lost` | why the longest reusable prefix was not used, and its length: `none` (nothing lost), `no-candidate` (no stored snapshot shares a prefix), `evicted` (a snapshot the plan would continue from was dropped by the slot/token budget), `key-mismatch` (a prefix on a boundary but under other split points), `off-grid` (a prefix not on the chunk grid), `disabled` (`TACHYON_PREFIX=0`, MTP/DFlash prefill, one-token prompt), `other` |
+| `miss`, `lost` | why the longest reusable prefix was not used, and its length: `none` (nothing lost), `no-candidate` (no stored snapshot shares a prefix), `evicted` (a snapshot the plan would continue from was dropped by the slot/token budget), `key-mismatch` (a prefix on a boundary but under other split points), `off-grid` (a prefix not on the chunk grid), `disabled` (`TACHYON_PREFIX=0`, MTP prefill, one-token prompt; a DFlash prefill reuses snapshots, its draft context starts at the hit), `other` |
 | `prefill_ms` | time to the first token (prefill plus the first step) |
 | `decode_ms_tok` | ms per token after the first |
 

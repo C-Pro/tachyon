@@ -296,6 +296,53 @@ pub async fn phone_chat(
     Ok(())
 }
 
+/// `/agent/...` on the linked computer, with the token: the Agent tab, which
+/// runs a coding agent there. `body` goes as JSON with a `POST`; `GET` has
+/// none. Returns the answer's JSON, or its error message.
+#[tauri::command]
+pub async fn phone_agent(
+    phone: State<'_, Phone>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Res<serde_json::Value> {
+    if !path.starts_with("/agent/") {
+        return Err(format!("{path} is not an agent request."));
+    }
+    let link = phone.link()?;
+    // Opening may wait for the model to load; reading events waits for one.
+    let wait = match path.split('?').next() {
+        Some("/agent/open") => 20 * 60,
+        Some("/agent/events") => 45,
+        _ => 90,
+    };
+    let url = format!("{}{path}", link.base);
+    let req = match method.as_str() {
+        "GET" => phone.http.get(url),
+        "POST" => phone
+            .http
+            .post(url)
+            .json(&body.unwrap_or_else(|| serde_json::json!({}))),
+        m => return Err(format!("{m} is not an agent request.")),
+    };
+    let resp = req
+        .bearer_auth(&link.token)
+        .timeout(Duration::from_secs(wait))
+        .send()
+        .await
+        .map_err(|e| format!("Cannot reach {}: {}", link.name, e.without_url()))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(v["error"]["message"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} answered {status}.", link.name)))
+    }
+}
+
 #[tauri::command]
 pub async fn phone_stop(
     phone: State<'_, Phone>,
@@ -317,6 +364,8 @@ pub fn run() {
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
             #[cfg(target_os = "android")]
             app.handle().plugin(crate::work::init())?;
+            #[cfg(target_os = "android")]
+            app.handle().plugin(crate::device::init())?;
             let handle = app.handle().clone();
             crate::work::on_stop(move || {
                 if let Some(phone) = handle.try_state::<Phone>() {
@@ -333,11 +382,31 @@ pub fn run() {
             #[cfg(feature = "ondevice")]
             tachyon_ggml::set_kernel_cache(&app.path().app_cache_dir()?.join("opencl"));
             let models = app.path().app_data_dir()?.join("models");
-            app.manage(crate::local::Local::new(
-                models,
-                app.path().download_dir().ok(),
-                config.join("local.json"),
+            let local = crate::local::Local::new(models, app.path().download_dir().ok(), &config);
+            let agents = crate::phone_agent::Agents::new(
+                std::sync::Arc::new(crate::phone_agent::PhoneModel(local.clone())),
+                std::sync::Arc::new(crate::device::call),
+                app.path().app_data_dir()?.join("workspace"),
+            );
+            #[cfg(target_os = "android")]
+            tauri::async_runtime::spawn(crate::pet::run(
+                agents.clone(),
+                std::sync::Arc::new(crate::device::call),
             ));
+            app.manage(agents);
+            app.manage(local);
+            let voices =
+                crate::voice::Voices::new(app.path().app_data_dir()?.join("voice"), &config);
+            // Tachy's bubble runs the voices in Kotlin (`TachyVoice.kt`): it gets their files.
+            #[cfg(target_os = "android")]
+            voices.on_change(|engine| {
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::device::call("voiceSet", engine) {
+                        eprintln!("tachy voice: {e}");
+                    }
+                });
+            });
+            app.manage(voices);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -347,13 +416,29 @@ pub fn run() {
             phone_find,
             phone_get,
             phone_chat,
+            phone_agent,
             phone_stop,
             crate::local::phone_local_state,
             crate::local::phone_local_backend,
+            crate::local::phone_local_context,
             crate::local::phone_local_download,
             crate::local::phone_local_cancel,
             crate::local::phone_local_delete,
-            crate::local::phone_local_chat
+            crate::local::phone_local_use,
+            crate::local::phone_local_add,
+            crate::local::phone_hub_search,
+            crate::local::phone_hub_files,
+            crate::local::phone_local_chat,
+            crate::phone_agent::phone_local_agent,
+            crate::pet::phone_pet,
+            crate::device::phone_setup,
+            crate::device::phone_dictate,
+            crate::voice::voice_sample,
+            crate::voice::voice_state,
+            crate::voice::voice_download,
+            crate::voice::voice_cancel,
+            crate::voice::voice_delete,
+            crate::voice::voice_use
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the app");

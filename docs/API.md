@@ -18,6 +18,23 @@ one listener (default `http://127.0.0.1:9000`).
 | `GET /nice` | nice mode state: level, reasons, signals, time per level, pauses, sheds; `{"enabled": false}` without nice mode |
 | `/mcp` | MCP over streamable HTTP, only with `--mcp` |
 
+A panic on the engine thread, or an engine error that ends it, makes the
+server drop the engine (the panic left its caches in an unknown state), write
+a crash bundle and reload it with an exponential backoff (1 s doubling, capped
+at 30 s). The third crash within five minutes is the last: with the defaults
+the engine reloads twice, after 1 s and after 2 s, then stays down. `/ready`
+returns 503 with `reason` and a `detail` that says how many crashes, when the
+next retry is and the bundle's file name; the panic text and the folder stay
+in the server log and the bundle, because `/ready` needs no API key. A model
+that fails to load before it ever served (a wrong checkpoint path, a corrupt
+shard) is not retried and writes no bundle. `tachyon-cli serve` exits with
+status 70 once the engine stays down.
+
+The supervisor does not see a C++ abort (a Metal error raised in a completion
+handler, for example) or a kill by the system: the process ends with no
+bundle and no reload. Run the server under an outer supervisor (the desktop
+app, or launchd with `KeepAlive`) to restart it.
+
 `POST /v1/embeddings` exists for API completeness; the local chat model has no
 embedding head and answers with an error.
 
@@ -201,7 +218,8 @@ host name, `tachyon-<host>.local`, with these TXT records:
 | `auth` | `bearer`: requests need a token |
 
 **Phone page.** `GET` and `HEAD` of exactly `/`, `/mobile.css`, `/mobile.js`,
-`/tokens.css`, `/chat-core.js`, `/icon.png` and `/favicon.ico` are answered
+`/tokens.css`, `/chat-core.js`, `/agent-core.js`, `/agent.css`, `/icon.png`
+and `/favicon.ico` are answered
 without a token, on the share listener only. They are fixed files built into
 the app: no secrets, no per-installation data, nothing read from disk, no
 other path. The page sends the API requests above with the token it keeps in
@@ -218,8 +236,9 @@ ignored. A pasted token works as well; the token is also shown next to the
 code.
 
 **Agents.** `tachyon-desktop agents --json` prints the ACP agents that run on
-this server, for an ACP host (an editor, Tern, a gateway that serves a phone)
-to start. The app must be running.
+this server, for an ACP host to start: an editor, [Tern](https://stencil.so/tern)
+(Stencil's native terminal with agent chats over ACP, in closed beta) or a
+gateway that serves a phone. The app must be running.
 
 ```json
 {
@@ -233,6 +252,9 @@ to start. The app must be running.
       "command": "/usr/local/bin/omp",
       "args": ["--mode", "acp", "--model", "tachyon/qwen4-35b"],
       "env": { "PI_CODING_AGENT_DIR": "<app data>/agents/omp" },
+      "mcpServers": [
+        { "type": "http", "name": "tachyon", "url": "http://127.0.0.1:9000/mcp", "headers": [] }
+      ],
       "launcher": "<app data>/agents/acp/tachyon-omp"
     }
   ],
@@ -249,6 +271,7 @@ to start. The app must be running.
 | `agents[].protocol` | `acp`: the program speaks ACP over stdio |
 | `agents[].command`, `args` | the program to start and its arguments |
 | `agents[].env` | variables to add to the environment, all strings |
+| `agents[].mcpServers` | MCP servers to pass in ACP's `session/new`, in ACP's shape: the server's own `/mcp` when it runs with `--mcp` or `--mcp-control` (with an `Authorization` header when it has `--mcp-token`), else empty. An `http` server goes only to an agent whose `initialize` answer has `mcpCapabilities.http`; the app's own Agent page does that |
 | `agents[].launcher` | macOS and Linux: a script that sets `env` and starts `command` with `args`, then the arguments the host adds; for hosts that cannot set variables per agent |
 | `missing` | a note, for people, on each agent that cannot run here |
 
@@ -265,6 +288,56 @@ to start. The app must be running.
 - For a server the app did not start, the command refuses unless given
   `--trust-foreign`, as opening an agent asks first.
 - Without `--json` the command prints each agent as a shell command line.
+- Per-agent setup and snippets for Claude Code, Codex, OpenCode, omp, Aider
+  and editors: [Coding agents](CODING-AGENTS.md).
+
+**Coding agents over the share.** With Coding agents on under Share on the
+network, the share listener also answers `/agent/...`: the window's Agent
+page, for the phone app and the phone page. These requests run omp or Claude
+Code on this computer, in a folder the client names, and the agent reads,
+writes and runs commands there. So only the share token is let in, not client
+tokens and not loopback without a token; anything else gets `403`. The
+requests never reach the server. Bodies are JSON, at most 256 KiB; errors are
+`{"error": {"message", "type"}}` with status `400`, `403`, `404` or `413`.
+
+| request | body or query | answer |
+|---|---|---|
+| `GET /agent/agents` | | `{agents: [{id, name}], missing: [string], cwd}`: the agents that can run, notes on the others, the default folder |
+| `GET /agent/sessions` | | `[{key, agent, name, cwd, title, started, busy, ended}]`, newest first: every open session, whoever opened it |
+| `POST /agent/open` | `{agent, cwd?, trust?}` | `{key, confirm, info, cwd}`. Starts a stopped server first and waits for the model. `confirm` set, nothing started: the server was not started by the app, send again with `trust: true` |
+| `GET /agent/events` | `?key=K&after=N` | `{events, next, gap, busy, ended}`: events numbered `N` and up, waiting up to 25 s for one. Ask again with `after=next`. `gap`: older events were dropped (50,000 are kept) |
+| `POST /agent/prompt` | `{key, text}` | `{}`; one message at a time |
+| `POST /agent/answer` | `{key, id, option}` | `{}`; `option` is an `optionId` of the question, null declines |
+| `POST /agent/cancel` | `{key}` | `{}`; declines open questions and stops the turn |
+| `POST /agent/option` | `{key, option, value}` | the session's config options after the change |
+| `POST /agent/close` | `{key}` | `{}`; stops the agent and its commands |
+
+Events, by `kind`: `opened` (first: `info.agent` and `info.session` with its
+`configOptions`), `prompt` (`text`), `update` (an ACP `session/update` as
+`update`, less tool calls' `rawOutput`), `permission` (`id`, `toolCall`,
+`options`), `answered` (`id`, `option`), `turn` (`stopReason` and `usage`,
+or `error`; `ms`, how long the turn took, and `at`, Unix seconds when it
+ended) and `exit` (`code`, `stderr`: the agent stopped). A session ends
+with the app, and with `close`.
+
+The Android app's own agent, on the phone's model, answers the same calls and
+writes the same events inside the app (no HTTP), and two more: `status`
+(`text`: what it does now, such as loading the model; empty when done) and
+`note` (`level`, `text`: such as an MCP server that did not answer). After
+each model call it sends a `usage_update` (`used`: tokens the call held,
+`size`: the context), and its `turn` `usage` counts `inputTokens` (prompt
+tokens read, those from the cache left out) and `outputTokens` over the
+turn. Its `run_js` tool calls have kind `execute`. Its
+`open` also takes `mcp` (MCP server lines, `URL [token]`), `now` (the
+phone's local time, for the system prompt) and `thinking` (the level the
+session starts at; `off` when left out), and `pet: true` opens a session of
+Tachy, the bubble over other apps, with the screen tools; its entry in
+`sessions` has `pet: true`. Its config options are `model` (category `model`:
+the models downloaded on the phone, by id; setting it switches the phone's
+model for every session, which each hear as a `config_option_update`, and
+fails while an answer runs) and `thinking` (category `thought_level`: `off`,
+`low`, `medium` or `high`). See the desktop app's README, "Phone agent" and
+"Tachy".
 
 ## Example
 

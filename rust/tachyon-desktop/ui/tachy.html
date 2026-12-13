@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tachy</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="tachy.css">
+<script src="tachy.js" defer></script>
+</head>
+<body>
+<main id="panel" aria-label="Tachy">
+  <header class="head">
+    <div class="title"><b>Tachy</b><span id="status"></span></div>
+    <button type="button" class="ib" id="b-mic" aria-label="Always listening" title="Always listening">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="2.5" width="6" height="10" rx="3"/><path d="M4.5 10a5.5 5.5 0 0 0 11 0M10 15.5V18"/><path class="slash" d="M3.5 3.5l13 13"/></svg>
+    </button>
+    <button type="button" class="ib" id="b-sound" aria-label="Read answers aloud" title="Read answers aloud">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8h3l4-3.5v11L6 12H3z"/><path class="waves" d="M13.5 7.5a3.5 3.5 0 0 1 0 5M15.5 5.5a6.5 6.5 0 0 1 0 9"/><path class="cross" d="m13 8 4 4M17 8l-4 4"/></svg>
+    </button>
+    <button type="button" class="ib" id="b-new" aria-label="New conversation" title="New conversation">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg>
+    </button>
+    <button type="button" class="ib" id="b-hide" aria-label="Hide Tachy" title="Hide">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+    </button>
+  </header>
+
+  <div id="log" role="log" aria-live="polite"></div>
+
+  <div class="foot">
+    <div id="pills" hidden></div>
+    <div class="row">
+      <button type="button" id="chip" class="chip" hidden aria-expanded="false"></button>
+      <span id="bars" class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    </div>
+    <div id="heard" hidden></div>
+    <div class="row">
+      <label for="ask" class="sr">Ask Tachy</label>
+      <input id="ask" autocomplete="off" spellcheck="false" placeholder="Ask Tachy, or just talk">
+      <button type="button" id="act" class="act" data-mode="mic" aria-label="Talk to Tachy">
+        <svg class="i-stop" viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2" fill="currentColor"/></svg>
+        <svg class="i-send" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10.5 4.5 16 10l-5.5 5.5"/></svg>
+        <svg class="i-mic" viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="2.5" width="6" height="10" rx="3"/><path d="M4.5 10a5.5 5.5 0 0 0 11 0M10 15.5V18"/></svg>
+      </button>
+    </div>
+  </div>
+</main>
+
+<div id="creature" class="tachy s-idle" role="button" tabindex="0" aria-label="Tachy, idle">
+  <svg viewBox="0 0 256 256" aria-hidden="true">
+    <ellipse class="ground" cx="128" cy="192" rx="44" ry="6"/>
+    <g class="p-rings" aria-hidden="true">
+      <circle cx="128" cy="118" r="72"/>
+      <circle cx="128" cy="118" r="72" style="animation-delay:.6s"/>
+      <circle cx="128" cy="118" r="72" style="animation-delay:1.2s"/>
+    </g>
+    <g class="who">
+      <g class="tl"><path d="M108 90 L30 112 A9 9 0 0 0 32 130 L108 148 Z" fill="#2fc4f2"/></g>
+      <g class="tb">
+        <circle cx="128" cy="118" r="61" fill="#0b0e13"/>
+        <circle cx="128" cy="118" r="54" fill="#e9fbff"/>
+        <path class="spk" d="M176 66 L179 75 L188 78 L179 81 L176 90 L173 81 L164 78 L173 75 Z" fill="#2fc4f2"/>
+        <ellipse cx="98" cy="134" rx="9" ry="5" fill="#2fc4f2" opacity=".35"/>
+        <ellipse cx="158" cy="134" rx="9" ry="5" fill="#2fc4f2" opacity=".35"/>
+        <g class="look">
+          <g class="p-eyes"><g class="ey">
+            <ellipse cx="110" cy="112" rx="8.5" ry="11" fill="#0b0e13"/><ellipse cx="146" cy="112" rx="8.5" ry="11" fill="#0b0e13"/>
+            <circle cx="113" cy="106" r="3.2" fill="#fff"/><circle cx="149" cy="106" r="3.2" fill="#fff"/>
+          </g></g>
+          <g class="p-happy" fill="none" stroke="#0b0e13" stroke-width="4.5" stroke-linecap="round"><path d="M101 115 Q110 102 119 115"/><path d="M137 115 Q146 102 155 115"/></g>
+          <g class="p-shut" fill="none" stroke="#0b0e13" stroke-width="4" stroke-linecap="round"><path d="M101 113 Q110 120 119 113"/><path d="M137 113 Q146 120 155 113"/></g>
+        </g>
+        <path class="p-mouth" d="M120 134 Q128 141 136 134" fill="none" stroke="#0b0e13" stroke-width="3.5" stroke-linecap="round"/>
+        <g class="p-talk"><ellipse class="m" cx="128" cy="137" rx="7" ry="6" fill="#0b0e13"/>
+          <path d="M196 104 Q206 118 196 132" fill="none" stroke="#2fc4f2" stroke-width="3" stroke-linecap="round"/>
+          <path d="M206 96 Q220 118 206 140" fill="none" stroke="#2fc4f2" stroke-width="3" stroke-linecap="round" style="animation-delay:.4s"/></g>
+      </g>
+      <g class="p-orbit"><circle cx="128" cy="40" r="5" fill="#2fc4f2"/><circle cx="116" cy="42" r="3" fill="#2fc4f2" opacity=".5"/><circle cx="106" cy="46" r="2" fill="#2fc4f2" opacity=".25"/></g>
+      <g class="p-ask"><circle cx="190" cy="52" r="17" fill="#e9fbff"/><circle cx="190" cy="52" r="17" fill="none" stroke="#0b0e13" stroke-width="4"/><text x="190" y="60" text-anchor="middle" font-weight="700" font-size="22" fill="#0b0e13">?</text></g>
+      <g class="p-z" font-weight="700" fill="#2fc4f2"><text x="178" y="70" font-size="18">z</text><text x="194" y="52" font-size="13" style="animation-delay:1.2s">z</text></g>
+    </g>
+    <g class="badge-muted" aria-hidden="true"><circle cx="178" cy="168" r="22" fill="#1d232d" stroke="#0b0e13" stroke-width="4"/><path d="M167 162 h6 l7 -6 v22 l-7 -6 h-6 z" fill="#a3acb9"/><path d="M185 161 l9 13 M194 161 l-9 13" stroke="#f2a93b" stroke-width="3" stroke-linecap="round"/></g>
+    <g class="badge-news" aria-hidden="true"><circle cx="184" cy="62" r="13" fill="#0b0e13"/><circle cx="184" cy="62" r="10" fill="#f25f6b"/></g>
+  </svg>
+</div>
+</body>
+</html>

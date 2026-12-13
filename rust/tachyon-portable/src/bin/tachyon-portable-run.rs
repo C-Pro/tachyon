@@ -68,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = PortableGraph::load(&dir, &backend)?;
     let load_s = t0.elapsed().as_secs_f64();
     eprintln!("loaded in {load_s:.2} s: {}", graph.summary());
-    let vocab = graph.config().vocab;
+    let vocab = graph.shape().vocab;
     let prompts: Vec<Vec<u32>> = match std::env::var("TACHYON_PROMPT_IDS") {
         Ok(list) => vec![
             list.split(',')

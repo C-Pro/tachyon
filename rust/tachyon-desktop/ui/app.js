@@ -158,8 +158,8 @@ async function run(fn, ok) {
 }
 
 /* ---------- chrome ---------- */
-const TITLES = { server: "Server", chat: "Chat", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
-const ORDER = ["server", "chat", "models", "settings", "agents", "logs"];
+const TITLES = { server: "Server", chat: "Chat", agent: "Agent", models: "Models", settings: "Settings", agents: "Agents", logs: "Log", prefs: "Preferences" };
+const ORDER = ["server", "chat", "agent", "models", "settings", "agents", "logs"];
 function go(page) {
   S.page = page;
   $$(".nav").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
@@ -243,18 +243,60 @@ function metric(label, value, unit, dim = false) {
   return `<div class="metric ${dim ? "dim" : ""}"><div class="label">${label}</div><div class="value">${value}<span class="unit">${unit}</span></div></div>`;
 }
 
+function sparkChart(samples, x, total, label, series) {
+  const W = 300, H = 44;
+  const paths = series.map(([color, value]) => {
+    let d = "", dots = "", connected = false;
+    samples.forEach((s, i) => {
+      const v = value(s);
+      if (!Number.isFinite(v)) { connected = false; return; }
+      const px = 1 + x(s, i) * (W - 2);
+      const py = H - 2 - Math.min(1, v / total) * (H - 4);
+      const at = `${px.toFixed(1)} ${py.toFixed(1)}`;
+      d += `${connected ? "L" : "M"}${at}`;
+      // A line needs two points: a sample with no valid neighbour gets a dot
+      // (a zero-length round-capped stroke) so it is not lost on either side of a gap.
+      if (!connected && !Number.isFinite(i + 1 < samples.length ? value(samples[i + 1]) : NaN)) dots += `M${at}h0`;
+      connected = true;
+    });
+    return `<path class="${color}" d="${d}"/>` + (dots ? `<path class="${color} dot" d="${dots}"/>` : "");
+  });
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">${paths.join("")}</svg>`;
+}
+
 /* Last hour of memory in use (line) and swap (amber), from 10 s samples. */
 function spark(h, total) {
   if (!h || h.length < 2 || !total) return "";
-  const W = 300, H = 44;
   const t0 = h[0].t, span = Math.max(60, h[h.length - 1].t - t0);
-  const x = (s) => ((s.t - t0) / span) * W;
-  const y = (v) => H - 2 - Math.min(1, v / total) * (H - 4);
-  const line = (f) => h.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)} ${y(f(s)).toFixed(1)}`).join("");
   const swapMax = Math.max(...h.map((s) => s.swap));
-  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Memory over the last hour">
-    <path class="a" d="${line((s) => s.used)}"/>${swapMax > 1e8 ? `<path class="b" d="${line((s) => s.swap)}"/>` : ""}</svg>
+  const series = [["a", (s) => s.used]];
+  if (swapMax > 1e8) series.push(["b", (s) => s.swap]);
+  return `${sparkChart(h, (s) => (s.t - t0) / span, total, "Memory over the last hour", series)}
     <div class="row small faint"><span>${dur(h[h.length - 1].t - t0)} ago</span><span class="spacer"></span><span><i class="legend-key a"></i>in use${swapMax > 1e8 ? ` <i class="legend-key b"></i>swap` : ""}</span></div>`;
+}
+
+function benchTrends(history) {
+  const profiles = new Map();
+  for (const run of history) {
+    if (!profiles.has(run.profile)) profiles.set(run.profile, []);
+    profiles.get(run.profile).push(run);
+  }
+  const metrics = [
+    ["Prefill 4k, tok/s", (r) => r.prefill[0]?.tps],
+    ["Prefill 16k, tok/s", (r) => r.prefill[1]?.tps],
+    ["Decode, tok/s", (r) => r.decode_tps],
+    ["Agent first token (cold), ms", (r) => r.agent?.cold_ttft_ms],
+  ];
+  return Array.from(profiles, ([profile, runs]) => {
+    const charts = metrics.map(([label, value]) => {
+      const samples = runs.map(value);
+      const valid = samples.filter(Number.isFinite);
+      const chart = valid.length ? sparkChart(samples, (_, i) => i / Math.max(1, runs.length - 1),
+        Math.max(1, ...valid), label, [["a", (v) => v]]) : '<span class="faint">No samples</span>';
+      return `<div><div class="small muted">${label}</div>${chart}</div>`;
+    });
+    return `<section><h4>${esc(profile)} · ${runs.length} ${runs.length === 1 ? "run" : "runs"}</h4><div class="metrics">${charts.join("")}</div></section>`;
+  }).join("");
 }
 
 function benchCard(live) {
@@ -274,6 +316,7 @@ function benchCard(live) {
     <div class="row"><h3>Benchmark</h3><span class="small muted">Prefill at 4k and 16k tokens, 256 tokens of decode, then an agent trace: a 6k-token agent prompt over three turns, first token cold and warm. Takes about a minute on an Apple Silicon Mac, much longer on the cpu backend.</span><span class="spacer"></span>
       <button class="btn" data-act="bench" ${r?.pending ? "disabled" : ""}>${r?.pending ? "Running..." : "Run"}</button></div>
     ${r?.pending ? `<div class="small muted">${esc(r.step || "")}</div>` : r?.error ? `<div class="small" style="color:var(--signal-err)">${esc(r.error)}</div>` : ""}
+    ${benchTrends(S.bench || [])}
     ${rows.length ? `<table class="bench"><thead><tr><th>When</th><th>Profile</th><th>Prefill 4k, tok/s</th><th>Prefill 16k, tok/s</th><th>Decode, tok/s</th><th title="Time to the first token: the first turn of an agent conversation (nothing cached), then the slowest later turn">Agent first token, cold → warm</th></tr></thead><tbody>
       ${rows.map((b) => `<tr><td>${new Date(b.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(b.profile)}</td><td class="mono">${pre(b, 0)}</td><td class="mono">${pre(b, 1)}</td><td class="mono">${tps(b.decode_tps)}</td><td class="mono">${agent(b)}</td></tr>`).join("")}
       </tbody></table>` : `<div class="small faint">${live ? "No runs yet." : "No runs yet. The server starts for the run."}</div>`}
@@ -286,7 +329,11 @@ async function runBench() {
   const ch = new window.__TAURI__.core.Channel();
   ch.onmessage = (ev) => {
     if (ev.kind === "step") S.benchRun.step = ev.text;
-    if (ev.kind === "done") { S.benchRun = null; (S.bench ||= []).push(ev.result); }
+    if (ev.kind === "done") {
+      S.benchRun = null;
+      (S.bench ||= []).push(ev.result);
+      if (S.bench.length > 30) S.bench.shift(); // Match bench.json retention.
+    }
     if (ev.kind === "error") S.benchRun = { error: ev.message };
     serverPage.tick();
   };
@@ -351,6 +398,21 @@ function workerCard(s) {
     <div class="row"><h3>Mesh worker</h3>${chip}<span class="spacer"></span>${button}</div>
     ${body}${errLine}${log}</div>`;
 }
+/* The engine's crash bundle: what panicked, and the file to hand to a bug
+   report. It holds no prompt or reply text. */
+function crashCard(c) {
+  if (!c) return "";
+  const when = c.at ? new Date(c.at * 1000).toLocaleString() : "";
+  return `<div class="card stack">
+    <div class="row"><h3>The engine crashed</h3><span class="spacer"></span>
+      <button class="btn" data-act="crash-reveal" data-path="${esc(c.path || "")}" ${c.path ? "" : "disabled"}>Show the crash bundle</button></div>
+    <div class="small selectable" style="color:var(--signal-err)">${esc(c.panic)}</div>
+    <div class="small muted selectable">${esc(c.version)} · ${esc(c.backend)} · ${esc(c.model_id)}${when ? ` · ${esc(when)}` : ""}</div>
+    ${c.log && c.log.length ? `<pre class="cmd tail selectable">${esc(c.log.join("\n"))}</pre>` : ""}
+    <div class="small muted">The bundle has no prompt or reply text.</div>
+  </div>`;
+}
+
 const serverPage = {
   el: $("#page-server"),
   show() {
@@ -396,7 +458,7 @@ const serverPage = {
         }
         title = "The server is stopped";
         sub = S.profileView
-          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>`
+          ? `Profile <b>${esc(s.profile)}</b> serves <span class="mono selectable">${esc(S.profileView.checkpoint)}</span>${S.profileView.plan ? `<br><span class="small muted">${esc(S.profileView.plan.summary)}</span>` : ""}`
           : "";
     }
     const workerOn = s.worker && ["starting", "ready", "stopping"].includes(s.worker.phase);
@@ -442,6 +504,7 @@ const serverPage = {
           ${url ? `<button class="btn icon big" data-act="copy-url" title="Copy API address">${ICON.copy}</button>` : ""}
         </div>
       </div>
+      ${crashCard(v.crash)}
       ${workerOn ? workerCard(s) : ""}
       <div class="metrics">
         ${metric("Decode", live && itl > 0 ? (1000 / itl).toFixed(1) : "-", "tok/s", !live)}
@@ -534,6 +597,7 @@ serverPage.el.addEventListener("click", async (e) => {
     case "stop": return run(() => invoke("server_stop"));
     case "restart": return run(() => invoke("server_restart"));
     case "copy-url": return copy(url_of(S.snap));
+    case "crash-reveal": return run(() => invoke("reveal", { path: b.dataset.path }));
     case "copy-cmd": return copy(S.profileView.command);
     case "logs": return go("logs");
     case "settings": return go("settings");
@@ -568,7 +632,7 @@ const modelsPage = {
         <div id="model-list" class="stack"></div>
         <div id="found-list" class="stack"></div>
         <div class="card stack">
-          <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">tachyon serves Qwen4 MoE checkpoints in MLX 4-bit and DFlash drafts.</span></div>
+          <div class="row"><h3>Find a model on Hugging Face</h3><span class="spacer"></span><span class="small muted">Check a checkpoint against your active backend. Single-machine MLX also supports ZAYA.</span></div>
           <form class="add-model" id="hub-form">
             <input type="text" name="q" placeholder="Search, or paste org/model-name" autocomplete="off" spellcheck="false">
             <select name="kind"><option value="auto">Detect kind</option><option value="checkpoint">Checkpoint</option><option value="dflash">DFlash draft</option><option value="other">Other</option></select>
@@ -617,12 +681,15 @@ const modelsPage = {
     let st;
     try { st = await invoke("storage_get"); } catch { return; }
     const row = (name, bytes, extra = "") => `<div class="row small"><span>${esc(name)}</span><span class="spacer"></span><span class="mono">${bytes ? gb(bytes) : "-"}</span>${extra}</div>`;
+    const pinNames = (st.pins || []).map((p) => p.name);
+    const pinsLabel = pinNames.length ? `Pinned prompts: ${pinNames.slice(0, 6).join(", ")}${pinNames.length > 6 ? ` and ${pinNames.length - 6} more` : ""}${st.pins_private ? "; readable only by you" : ""}` : "Pinned prompts: none";
     morph($("#storage"), `
       <div class="row"><h3>Storage</h3>${st.low ? `<span class="chip warn">Disk nearly full</span>` : ""}<span class="spacer"></span>
         <span class="small muted">${st.models_free != null ? `${gb(st.models_free)} free on the models disk` : ""}</span></div>
       ${st.models.map((m) => row(m.name, m.bytes)).join("") || `<div class="small faint">No models on disk.</div>`}
       <div class="storage-sep"></div>
       ${row(`${st.prefix.name}: saved prompt prefixes that make repeat requests start fast`, st.prefix.bytes, `<button class="btn ghost" data-act="prefix-clear" ${st.prefix.bytes && ["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "disabled"} title="${["stopped", "failed"].includes(S.snap?.server.phase) ? "" : "Stop the server first: it reads and writes them while it runs."}">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.prefix.path)}" title="Show in file manager">${ICON.folder}</button>`)}
+      ${row(pinsLabel, st.pins_total, `<button class="btn ghost" data-act="pins-clear" ${st.pins_total ? "" : "disabled"} title="Delete every pinned prompt">Clear</button><button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.pins_dir)}" title="Show in file manager">${ICON.folder}</button>`)}
       ${row(st.app.name, st.app.bytes, `<button class="btn icon ghost" data-act="reveal-path" data-path="${esc(st.app.path)}" title="Show in file manager">${ICON.folder}</button>`)}`);
   },
   async search(q) {
@@ -685,7 +752,7 @@ const modelsPage = {
       if (active) primary = `<button class="btn" data-act="cancel">Cancel</button>`;
       else if (m.status === "missing") primary = `<button class="btn primary" data-act="download">Download</button>`;
       else if (m.status === "partial") primary = `<button class="btn primary" data-act="download">Resume</button>`;
-      else if (m.kind !== "other" && (!m.in_use || m.kind === "dflash")) primary = `<button class="btn ${m.in_use ? "" : "primary"}" data-act="use">${useLabel}</button>`;
+      else if (m.supported && m.kind !== "other" && (!m.in_use || m.kind === "dflash")) primary = `<button class="btn ${m.in_use ? "" : "primary"}" data-act="use">${useLabel}</button>`;
       else if (m.in_use) primary = `<button class="btn" disabled title="The active profile serves this model">Active</button>`;
       const size = d && d.total ? d.total : m.size_gb * 1e9;
       const progress = d && d.total > 0 && (active || d.phase === "failed" || d.phase === "cancelled") ? `
@@ -705,7 +772,7 @@ const modelsPage = {
         <div class="stack">
           <div class="title"><h3>${esc(m.name)}</h3>${status}<span class="chip">${kind}</span>
             ${m.in_use ? `<span class="chip accent">In use</span>` : ""}
-            ${m.supported ? "" : `<span class="chip warn">Unsupported architecture</span>`}</div>
+            ${m.supported || m.status === "missing" ? "" : `<span class="chip warn">Unsupported architecture</span>`}</div>
           ${m.description ? `<div class="muted">${esc(m.description)}</div>` : ""}
           <div class="facts">
             <a data-act="hf">${esc(m.repo)}</a>
@@ -860,6 +927,11 @@ modelsPage.el.addEventListener("click", async (e) => {
     case "prefix-clear": {
       const ok = await ask({ title: "Clear prefix snapshots?", body: "The server saves the start of long prompts so a repeat request skips most of the prefill. Clearing frees the disk space; the next long requests start slower until the snapshots are rebuilt.", ok: "Clear" });
       if (ok) { await run(() => invoke("prefix_clear"), (m) => m); modelsPage.storage(); }
+      return;
+    }
+    case "pins-clear": {
+      const ok = await ask({ title: "Clear pinned prompts?", body: "A pin is a client's last generation request kept whole on disk, so its prefix can be loaded after a start. Clearing deletes every pin; those clients warm up again from their next request.", ok: "Clear" });
+      if (ok) { await run(() => invoke("pins_clear"), (m) => m); modelsPage.storage(); }
       return;
     }
     case "reveal-path": return run(() => invoke("reveal", { path: b.dataset.path }));
@@ -1239,6 +1311,273 @@ $("#page-agents").addEventListener("change", async (e) => {
   agentsPage.terminals();
 });
 
+/* ---------- agent page: ACP agents (omp, Claude Code) in the window ---------- */
+const AC = window.agentCore;
+const agentPage = {
+  el: $("#page-agent"),
+  ready: false,
+  list: [],
+  active: null,
+  kinds: null,
+  frame: 0,
+  opening: 0,
+  synced: 0,
+  async show() {
+    if (!this.ready) {
+      this.ready = true;
+      this.el.innerHTML = `<div class="chat">
+        <aside class="chat-list"><button class="btn" data-act="acp-new">New session</button><div id="acp-items" class="stack"></div></aside>
+        <section class="chat-main">
+          <div class="chat-head row" id="acp-head"></div>
+          <div class="chat-log" id="acp-log"></div>
+          <div class="chat-hint small faint" id="acp-hint"></div>
+          <form class="chat-input" id="acp-form">
+            <textarea id="acp-text" rows="1" placeholder="Ask the agent. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button type="button" class="btn big mic" id="acp-mic" title="Dictate with Tachy's listening voice" aria-label="Dictate" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="7.5" y="2.5" width="5" height="9.5" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></svg></button>
+            <button class="btn primary big" id="acp-go">Send</button>
+          </form>
+        </section></div>`;
+      const ta = $("#acp-text");
+      ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#acp-form").requestSubmit(); }
+      });
+      // Dictation through Tachy's ears (`voice_dictate`): phrases land in the
+      // input as they are heard, until the button is pressed again.
+      const mic = $("#acp-mic");
+      let dictation = null;
+      let late = 0;
+      const end = () => {
+        dictation = null;
+        clearTimeout(late);
+        mic.classList.remove("on", "hearing");
+        mic.setAttribute("aria-pressed", "false");
+      };
+      mic.addEventListener("click", async () => {
+        if (dictation) {
+          invoke("voice_dictate_stop").catch(() => {});
+          late = setTimeout(end, 4000); // the last phrase normally ends it first
+          return;
+        }
+        const ch = new window.__TAURI__.core.Channel();
+        ch.onmessage = (m) => {
+          if (dictation !== ch) return;
+          if (m.text) {
+            const v = ta.value;
+            ta.value = v && !/\s$/.test(v) ? `${v} ${m.text}` : v + m.text;
+            ta.dispatchEvent(new Event("input"));
+          }
+          if ("hearing" in m) mic.classList.toggle("hearing", !!m.hearing);
+          if (m.error) { toast("error", m.error); end(); }
+          if (m.done) end();
+        };
+        dictation = ch;
+        mic.classList.add("on");
+        mic.setAttribute("aria-pressed", "true");
+        try { await invoke("voice_dictate", { onEvent: ch }); }
+        catch (err) { end(); toast("error", errText(err)); }
+      });
+      $("#acp-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const s = this.current();
+        if (s?.st.busy && s.key) return invoke("acp_cancel", { key: s.key }).catch((err) => toast("error", errText(err)));
+        const text = ta.value.trim();
+        if (!text) return;
+        ta.value = "";
+        ta.style.height = "auto";
+        this.send(text);
+      });
+      // A tool the user folded or opened stays so. A click, not the toggle
+      // event: repaints toggle too.
+      this.el.addEventListener("click", (e) => {
+        const d = e.target.closest("summary")?.parentElement;
+        const k = d?.dataset.key;
+        const s = this.current();
+        if (k?.startsWith("td-") && s?.st.tools[k.slice(3)]) s.st.tools[k.slice(3)].open = !d.open;
+      }, true);
+    }
+    if (!this.kinds) {
+      try { this.kinds = await invoke("acp_agents"); } catch (e) { this.kinds = { agents: [], missing: [errText(e)], cwd: "" }; }
+    }
+    await this.sync();
+    this.renderAll();
+    $("#acp-text").focus();
+  },
+  tick() {
+    this.hint();
+    // Only on a change: a repaint replaces the buttons a click may be on.
+    if (Date.now() - this.synced > 3000) this.sync().then((changed) => { if (changed) this.renderAll(); });
+  },
+  current() { return this.list.find((s) => s.id === this.active) || null; },
+  /* Sessions live in the app, not the page: a phone may have opened one.
+     Says whether the list changed. */
+  async sync() {
+    if (this.opening) return false;
+    this.synced = Date.now();
+    let all;
+    try { all = await invoke("acp_sessions"); } catch { return false; }
+    let changed = false;
+    for (const m of all) {
+      const s = this.list.find((x) => x.key === m.key);
+      if (s) { if (m.title && m.title !== s.title) { s.title = m.title; changed = true; } continue; }
+      this.follow(this.add({ key: m.key, name: m.name, cwd: m.cwd, title: m.title || "Session" }), false);
+      changed = true;
+    }
+    return changed;
+  },
+  add({ key = null, name, cwd, title }) {
+    const s = { id: key != null ? `k${key}` : `n${Date.now()}`, key, name, cwd, title, st: AC.session(), gone: false };
+    this.list.unshift(s);
+    this.list.sort((a, b) => (b.key ?? Infinity) - (a.key ?? Infinity));
+    return s;
+  },
+  follow(s) {
+    AC.follow(s.st, (after) => invoke("acp_events", { key: s.key, after }), () => this.schedule(), () => s.gone);
+  },
+  hint() {
+    const s = this.current();
+    const go = $("#acp-go");
+    if (!go) return;
+    const busy = !!(s?.st.busy && s.key);
+    const label = busy ? "Stop" : "Send";
+    if (go.textContent !== label) { go.textContent = label; go.classList.toggle("primary", !busy); }
+    const t = s?.st.ended ? "This session is over. Type to start a new one." : !s && !this.kinds?.agents.length ? "No agent to run: see below." : "";
+    if ($("#acp-hint").textContent !== t) $("#acp-hint").textContent = t;
+  },
+  renderAll() {
+    morph($("#acp-items"), this.list.map((s) => `<button class="chat-item ${s.id === this.active ? "active" : ""}" data-key="${s.id}" data-act="acp-open" data-id="${s.id}"><span class="dot ${s.st.ended ? "" : s.st.busy ? "warn" : "ok"}"></span>${esc(s.title)}</button>`).join("") || `<div class="small faint">No sessions yet.</div>`);
+    this.renderHead();
+    this.renderLog();
+    this.hint();
+  },
+  renderHead() {
+    const s = this.current();
+    const head = $("#acp-head");
+    if (!s) { head.innerHTML = `<span class="muted small">An agent works in a folder of yours, with the model this server runs.</span>`; return; }
+    const selects = (s.st.options || []).filter((o) => o.type === "select" && (o.options || []).length > 1).map((o) => `<label class="small muted row">${esc(o.name)} <select data-opt="${esc(o.id)}" ${s.key && !s.st.ended ? "" : "disabled"}>${o.options.map((v) => `<option value="${esc(v.value)}" ${v.value === o.currentValue ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>`).join("");
+    morph(head, `<b class="chat-title" title="${esc(s.cwd)}">${esc(s.name)} <span class="faint mono small">${esc(s.cwd.replace(/^\/Users\/[^/]+/, "~"))}</span></b>${selects}<span class="small faint" data-key="usage">${esc(AC.usageText(s.st.usage))}</span><button class="btn ghost" data-act="acp-close">${s.st.ended ? "Remove" : "End"}</button>`);
+  },
+  renderLog() {
+    const log = $("#acp-log");
+    const s = this.current();
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 60;
+    if (!s) {
+      const k = this.kinds || { agents: [], missing: [] };
+      const pick = S.acpAgent || k.agents[0]?.id || "";
+      morph(log, `<div class="agent-start" data-key="start">
+        <h3>Start a coding agent</h3>
+        <div class="small muted">It reads and edits files in the folder you pick and runs commands there, with the model this server runs. It asks before a shell command; file edits show up below as diffs.</div>
+        <div class="row wrap">
+          <label class="small muted row">Agent <select id="acp-agent" ${k.agents.length ? "" : "disabled"}>${k.agents.map((a) => `<option value="${esc(a.id)}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option>None found</option>`}</select></label>
+          <label class="small muted row" style="flex:1">Folder <input type="text" id="acp-cwd" style="flex:1" placeholder="home folder" spellcheck="false" value="${esc(S.acpCwd ?? k.cwd ?? "")}"></label>
+        </div>
+        ${(k.missing || []).map((m) => `<div class="small faint">${esc(m)}</div>`).join("")}
+        <div class="small faint">Type below to start.</div>
+      </div>`);
+      return;
+    }
+    morph(log, AC.planHtml(s.st.plan) + AC.html(s.st, s.cwd));
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  },
+  schedule() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      if (S.page !== "agent") return;
+      this.renderAll();
+    });
+  },
+  /* Opens a session of the agent and folder picked on the start card. */
+  async open() {
+    const agent = $("#acp-agent")?.value || S.acpAgent || this.kinds?.agents[0]?.id;
+    const cwd = $("#acp-cwd")?.value.trim() ?? S.acpCwd ?? "";
+    if (!agent) throw new Error("No agent to run.");
+    S.acpAgent = agent;
+    S.acpCwd = cwd;
+    const name = this.kinds.agents.find((a) => a.id === agent)?.name || agent;
+    const s = this.add({ name, cwd: cwd || "~", title: "New session" });
+    s.st.busy = true;
+    s.st.status = `Starting ${name}; a stopped server loads the model first`;
+    this.active = s.id;
+    this.renderAll();
+    const start = (trustForeign) => invoke("acp_open", { agent, cwd: cwd || null, trustForeign });
+    this.opening += 1;
+    try {
+      let out = await start(false);
+      if (out.confirm) {
+        if (!(await ask({ title: "Server not started by Tachyon", body: esc(out.confirm), ok: "Start anyway" }))) throw new Error("Not started.");
+        out = await start(true);
+      }
+      s.key = out.key;
+      s.id = `k${out.key}`;
+      s.cwd = out.cwd;
+      this.active = s.id;
+      s.st.status = "";
+      this.follow(s);
+      return s;
+    } catch (e) {
+      s.st.busy = false;
+      s.st.ended = { code: null, stderr: "" };
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      throw e;
+    } finally {
+      this.opening -= 1;
+      this.renderAll();
+    }
+  },
+  async send(text) {
+    let s = this.current();
+    try {
+      if (!s || s.st.ended) s = await this.open();
+    } catch { return; }
+    if (s.title === "New session") s.title = text.replace(/\s+/g, " ").slice(0, 48);
+    s.st.busy = true;
+    this.renderAll();
+    try {
+      await invoke("acp_prompt", { key: s.key, text });
+    } catch (e) {
+      s.st.busy = false;
+      s.st.items.push({ type: "note", level: "err", text: errText(e) });
+      this.renderAll();
+    }
+  },
+};
+agentPage.el.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b || b.disabled) return;
+  const s = agentPage.current();
+  if (b.dataset.act === "acp-new") { agentPage.active = null; return agentPage.renderAll(); }
+  if (b.dataset.act === "acp-open") { agentPage.active = b.dataset.id; return agentPage.renderAll(); }
+  if (!s) return;
+  if (b.dataset.act === "acp-answer") {
+    const id = JSON.parse(b.dataset.ask);
+    AC.apply(s.st, { kind: "answered", id });
+    agentPage.renderAll();
+    return invoke("acp_answer", { key: s.key, id, option: b.dataset.opt }).catch((err) => toast("error", errText(err)));
+  }
+  if (b.dataset.act === "acp-close") {
+    if (!s.st.ended && s.st.busy && !(await ask({ title: `End ${s.name}?`, body: "It is still working; ending stops it.", ok: "End", danger: true }))) return;
+    // A stopped agent's session stays in the app until it is closed too.
+    if (s.key != null) invoke("acp_close", { key: s.key }).catch(() => {});
+    if (s.st.ended) {
+      s.gone = true;
+      agentPage.list = agentPage.list.filter((x) => x !== s);
+      agentPage.active = agentPage.list[0]?.id ?? null;
+    }
+    agentPage.renderAll();
+  }
+});
+agentPage.el.addEventListener("change", async (e) => {
+  const s = agentPage.current();
+  const opt = e.target.dataset?.opt;
+  if (!s || !opt || !s.key) return;
+  try {
+    const opts = await invoke("acp_option", { key: s.key, option: opt, value: e.target.value });
+    if (Array.isArray(opts)) s.st.options = opts;
+  } catch (err) { toast("error", errText(err)); }
+  agentPage.renderAll();
+});
+
 /* ---------- chat page ---------- */
 const { render: mdRender, splitThink, chatStream } = window.chatCore;
 const chatPage = {
@@ -1420,13 +1759,17 @@ const logsPage = {
   show() {
     if (!this.pre) {
       this.el.innerHTML = `<div class="row"><span class="muted small">Output of the server this app started. The last 4000 lines are kept.</span><span class="spacer"></span>
-        <button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
+        <button class="btn ghost" data-act="diagnostics" title="App and engine versions, OS and chip, backend, the active profile without tokens, and the last 200 log lines. Read it before pasting a bug report.">${ICON.copy} Copy diagnostics</button><button class="btn ghost" data-act="copy">${ICON.copy} Copy</button><button class="btn ghost" data-act="clear">Clear</button></div>
         <pre class="log selectable mono" id="log"></pre>`;
       this.pre = $("#log", this.el);
-      this.el.addEventListener("click", (e) => {
+      this.el.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-act]");
-        if (b?.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
-        if (b?.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
+        if (!b) return;
+        if (b.dataset.act === "copy") copy(S.logLines.map((l) => l.text).join("\n"));
+        if (b.dataset.act === "diagnostics") {
+          try { await copy(await invoke("diagnostics")); } catch (e) { toast("error", errText(e), 9000); }
+        }
+        if (b.dataset.act === "clear") { S.logLines = []; this.pre.textContent = ""; }
       });
     }
     this.tick();
@@ -1489,12 +1832,70 @@ const prefsPage = {
         <button type="button" class="btn ghost danger" data-act="quit">Quit Tachyon</button>
         <button class="btn primary">Save</button></div>
     </form>
+    <div class="card stack" id="voice-card"></div>
     <div class="card stack" id="share-card"></div>
     <div class="card stack" id="engine-card"></div>
     <div class="card stack" id="update-card"></div>`;
+    this.voices();
     this.share();
     this.engine();
     this.updates();
+  },
+  // Tachy's ears and voice: models that run on this computer, downloaded here.
+  async voices() {
+    let v;
+    try { v = await invoke("voice_state"); } catch { return; }
+    const mb = (b) => `${Math.round(b / 1e6)} MB`;
+    const row = (x) => {
+      const dl = this.voiceDl?.id === x.id ? this.voiceDl : null;
+      const state = dl ? `${Math.floor((100 * dl.have) / Math.max(dl.total, 1))}% of ${mb(x.bytes)}`
+        : x.present ? (x.chosen ? "In use" : "Downloaded") : x.have ? `Paused, ${mb(x.have)} of ${mb(x.bytes)}` : mb(x.bytes);
+      const listen = x.sample ? `<button type="button" class="btn ghost" data-act="voice-listen" data-id="${x.id}">${this.playing === x.id ? "Stop" : "Listen"}</button>` : "";
+      const acts = listen + (dl ? `<button type="button" class="btn ghost" data-act="voice-cancel">Pause</button>`
+        : x.present ? `${x.chosen ? "" : `<button type="button" class="btn" data-act="voice-use" data-id="${x.id}" data-kind="${x.kind}">Use</button>`}
+            <button type="button" class="btn ghost danger" data-act="voice-delete" data-id="${x.id}">Delete</button>`
+        : `<button type="button" class="btn" data-act="voice-get" data-id="${x.id}" ${this.voiceDl || x.downloading ? "disabled" : ""}>Download</button>`);
+      return `<div class="row small"><div style="min-width:0"><b>${esc(x.name)}</b> <span class="faint">${esc(x.langs)} · ${esc(x.license)}</span>
+          <div class="muted">${esc(x.about)}</div></div><span class="spacer"></span><span class="muted mono">${state}</span>${acts}</div>`;
+    };
+    const kind = (k) => v.voices.filter((x) => x.kind === k).map(row).join("");
+    const speakNone = !v.voices.some((x) => x.kind === "speak" && x.chosen);
+    morph($("#voice-card"), `<div class="row"><h3>Voice</h3><span class="spacer"></span>${v.free != null ? `<span class="small muted">${mb(v.free)} free</span>` : ""}</div>
+      <div class="small muted">Tachy hears you with a listening model and answers with a speaking one; both run on this computer. Show Tachy from the menu bar icon.</div>
+      <div class="small muted">Listening</div>${kind("listen")}
+      <div class="small muted">Speaking${speakNone ? ": the system voice now" : ""}</div>${kind("speak")}
+      ${speakNone ? "" : `<div class="row small"><span class="spacer"></span><button type="button" class="btn ghost" data-act="voice-system">Use the system voice</button></div>`}`);
+  },
+  // A voice's sound (`voice_sample`): its recording, or a phrase it reads.
+  async listen(id) {
+    const was = this.playing;
+    if (this.audio) { this.audio.pause(); URL.revokeObjectURL(this.audio.src); this.audio = null; }
+    this.playing = "";
+    if (was !== id) {
+      this.playing = id;
+      this.voices();
+      try {
+        const bytes = new Uint8Array(await invoke("voice_sample", { id }));
+        const a = new Audio(URL.createObjectURL(new Blob([bytes], { type: bytes[0] === 0x52 ? "audio/wav" : "audio/mpeg" })));
+        this.audio = a;
+        a.onended = () => { if (this.audio === a) { URL.revokeObjectURL(a.src); this.audio = null; this.playing = ""; this.voices(); } };
+        await a.play();
+      } catch (err) { this.playing = ""; toast("error", errText(err)); }
+    }
+    this.voices();
+  },
+  async voiceGet(id) {
+    const ch = new window.__TAURI__.core.Channel();
+    this.voiceDl = { id, have: 0, total: 1 };
+    let last = 0;
+    ch.onmessage = (p) => {
+      this.voiceDl = { id, have: p.have, total: p.total };
+      if (Date.now() - last > 400) { last = Date.now(); this.voices(); }
+    };
+    try { await invoke("voice_download", { id, onEvent: ch }); toast("info", "Downloaded."); }
+    catch (err) { toast("error", errText(err)); }
+    this.voiceDl = null;
+    this.voices();
   },
   async engine() {
     let e;
@@ -1532,6 +1933,7 @@ const prefsPage = {
             <div class="row"><span class="mono selectable">${esc(sh.token.slice(0, 6))}...${esc(sh.token.slice(-4))}</span><button class="btn icon ghost" data-act="share-copy-token" title="Copy">${ICON.copy}</button><button class="btn ghost" data-act="share-new">New token</button></div>
             <div class="small muted">Phone</div>
             <div class="row"><span class="small">Scan the code with a phone camera, or copy the link.</span><button class="btn icon ghost" data-act="share-copy-phone" title="Copy the phone link (it holds the token)">${ICON.copy}</button></div>
+            <div class="row small"><label class="switch"><input type="checkbox" id="share-agents" ${sh.agents ? "checked" : ""}><span></span></label><span>Coding agents: the share token can also run omp or Claude Code here, in your folders, from the phone app or page. Other client tokens cannot. The share is plain HTTP: use it on a network you trust, or over Tailscale.</span></div>
             <div class="row small muted">Port <input type="number" id="share-port" min="1024" max="65535" value="${sh.port}" style="width:90px"><button class="btn ghost" data-act="share-port">Apply</button></div>
           </div>
           ${sh.qr ? `<div class="qr" title="Opens the phone page with the token">${sh.qr}</div>` : ""}
@@ -1570,6 +1972,7 @@ prefsPage.el.addEventListener("change", async (e) => {
   const t = e.target;
   if (t.id === "login") { await run(() => invoke("autostart_set", { on: t.checked })); return prefsPage.show(); }
   if (t.id === "share-on") { await run(() => invoke("share_set", { on: t.checked, port: S.share.port, newToken: false })); return prefsPage.share(); }
+  if (t.id === "share-agents") { await run(() => invoke("share_set", { on: S.share.on, port: S.share.port, newToken: false, agents: t.checked })); return prefsPage.share(); }
   if (t.id === "update-daily") { await run(() => invoke("prefs_set", { prefs: { update_check: t.checked } })); S.prefs.update_check = t.checked; }
 });
 prefsPage.el.addEventListener("click", async (e) => {
@@ -1578,6 +1981,14 @@ prefsPage.el.addEventListener("click", async (e) => {
   const sh = S.share;
   switch (b.dataset.act) {
     case "quit": return invoke("quit");
+    case "voice-get": return prefsPage.voiceGet(b.dataset.id);
+    case "voice-listen": return prefsPage.listen(b.dataset.id);
+    case "voice-cancel": await run(() => invoke("voice_cancel")); return;
+    case "voice-use": await run(() => invoke("voice_use", { kind: b.dataset.kind, id: b.dataset.id })); return prefsPage.voices();
+    case "voice-system": await run(() => invoke("voice_use", { kind: "speak", id: null })); return prefsPage.voices();
+    case "voice-delete":
+      if (!(await ask({ title: "Delete this voice?", body: "Its files are removed; download it again to use it.", ok: "Delete", danger: true }))) return;
+      await run(() => invoke("voice_delete", { id: b.dataset.id })); return prefsPage.voices();
     case "token-clear": await run(() => invoke("prefs_set", { prefs: { remote_token: "" } }), "Cleared."); return prefsPage.show();
     case "find": {
       const box = $("#found");
@@ -1623,10 +2034,10 @@ prefsPage.el.addEventListener("click", async (e) => {
   }
 });
 
-const PAGES = { server: serverPage, chat: chatPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
+const PAGES = { server: serverPage, chat: chatPage, agent: agentPage, models: modelsPage, settings: settingsPage, agents: agentsPage, logs: logsPage, prefs: prefsPage };
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && /^[1-6]$/.test(e.key)) {
+  if ((e.metaKey || e.ctrlKey) && /^[1-7]$/.test(e.key)) {
     go(ORDER[Number(e.key) - 1]);
     e.preventDefault();
   }

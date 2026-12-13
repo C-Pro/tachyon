@@ -17,6 +17,8 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/mobile.js", JS, include_bytes!("../ui/mobile.js")),
     ("/tokens.css", CSS, include_bytes!("../ui/tokens.css")),
     ("/chat-core.js", JS, include_bytes!("../ui/chat-core.js")),
+    ("/agent-core.js", JS, include_bytes!("../ui/agent-core.js")),
+    ("/agent.css", CSS, include_bytes!("../ui/agent.css")),
     ("/icon.png", PNG, include_bytes!("../icons/128x128@2x.png")),
     ("/favicon.ico", PNG, include_bytes!("../icons/32x32.png")),
 ];

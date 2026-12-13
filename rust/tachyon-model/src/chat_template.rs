@@ -446,6 +446,8 @@ pub enum TemplateFamily {
     Qwen,
     /// ZAYA1 / ZAYA1.5 (`crate::zaya::template`).
     Zaya,
+    /// Qwen3.5 text chats (`crate::qwen3_5::template`).
+    Qwen35,
 }
 
 /// The engine-authored Qwen template with its options.
@@ -510,6 +512,9 @@ impl ChatTemplate {
     ) -> Result<String, TemplateError> {
         if self.family == TemplateFamily::Zaya {
             return crate::zaya::template::render(self, messages, tools);
+        }
+        if self.family == TemplateFamily::Qwen35 {
+            return crate::qwen3_5::template::render(self, messages, tools);
         }
         let effort = self.effort()?;
         let preserve_thinking = self.preserve_thinking.unwrap_or(true);

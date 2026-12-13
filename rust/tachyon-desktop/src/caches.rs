@@ -5,6 +5,7 @@
 //! Ollama keeps GGUF blobs, which the MLX engine does not read, so its
 //! folder is not searched.
 
+use crate::catalog::architecture::{self, Architecture};
 use crate::catalog::{self, Kind, Status};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -75,18 +76,8 @@ fn hf_snapshot(repo_dir: &Path) -> Option<PathBuf> {
 }
 
 fn read_config(dir: &Path) -> (Vec<String>, Option<u64>) {
-    let v = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .unwrap_or_default();
-    let archs = v["architectures"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let v = catalog::read_config(dir).unwrap_or_default();
+    let archs = architecture::names(&v).map(String::from).collect();
     (archs, v["quantization"]["bits"].as_u64())
 }
 
@@ -138,9 +129,8 @@ pub fn find(repo: &str, kind: Kind) -> Vec<Found> {
     find_in(repo, kind, &hf_hub(), &lm_studio())
 }
 
-/// Every checkpoint in the caches that tachyon can serve: a supported
-/// architecture in MLX 4-bit.
-pub fn scan_in(hub: &Path, studio: &[PathBuf]) -> Vec<Found> {
+/// Checkpoints in the caches in a format the active backend serves.
+pub fn scan_in(hub: &Path, studio: &[PathBuf], supported: &[Architecture]) -> Vec<Found> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(hub) {
         for e in rd.flatten() {
@@ -174,13 +164,18 @@ pub fn scan_in(hub: &Path, studio: &[PathBuf]) -> Vec<Found> {
             }
         }
     }
-    out.retain(|f| catalog::supported_architecture(&f.architectures) && f.bits == Some(4));
+    // A family's `cache_bits` is the quantization its engine loads as is
+    // (`None`: MLX quantizes the unquantized weights on load).
+    out.retain(|f| {
+        catalog::family(&f.architectures, supported)
+            .is_some_and(|family| f.bits == family.spec().cache_bits.map(u64::from))
+    });
     out.sort_by(|a, b| (!a.complete, &a.repo).cmp(&(!b.complete, &b.repo)));
     out
 }
 
-pub fn scan() -> Vec<Found> {
-    scan_in(&hf_hub(), &lm_studio())
+pub fn scan(supported: &[Architecture]) -> Vec<Found> {
+    scan_in(&hf_hub(), &lm_studio(), supported)
 }
 
 #[cfg(test)]
@@ -238,7 +233,24 @@ mod tests {
         assert_eq!(got[0].bytes, 4);
         assert_eq!(got[0].bits, Some(4));
 
-        let all = scan_in(&hub, &[studio]);
+        write(
+            &hub.join("models--Zyphra--ZAYA/snapshots/r/config.json"),
+            r#"{"architectures":["ZayaForCausalLM"]}"#,
+        );
+        assert!(
+            scan_in(
+                &hub,
+                &[],
+                &architecture::serving(architecture::Backend::Mlx)
+            )
+            .iter()
+            .any(|f| f.repo == "Zyphra/ZAYA")
+        );
+        let all = scan_in(
+            &hub,
+            &[studio],
+            &architecture::serving(architecture::Backend::Portable),
+        );
         let repos: Vec<_> = all.iter().map(|f| (f.repo.as_str(), f.complete)).collect();
         assert_eq!(
             repos,

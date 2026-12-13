@@ -45,6 +45,15 @@ first. `--backend NAME` or `TACHYON_BACKEND=NAME` picks one for `serve`.
 
 `rust/tachyon-portable`. Pure Rust, threads via rayon.
 
+- **Models**: the Qwen4 architecture of the 35B checkpoint, and the dense
+  Qwen3.5 models (`qwen3_5`: GatedDeltaNet and gated attention layers, SwiGLU
+  MLP, tied head), the latter only here: `mlx` and `torch` refuse them. A
+  Qwen3.5 checkpoint loads from the mlx-community layout, with or without its
+  vision tower (`language_model.model.*`), from mlx_lm's (`model.language_model.*`)
+  and from a text-only copy (`model.*`). On Qwen3.5 0.8B 4-bit its greedy
+  output matched mlx_lm in f32 token for token on a chat prompt (24
+  generated tokens). The phone app runs these models (`rust/tachyon-desktop`).
+
 - **Weights** are read in place from the memory-mapped safetensors shards:
   no copy at load, and pages a step does not need are never read. 2-, 4- and
   8-bit affine weights with any group size, and dense BF16/F16/F32.
@@ -173,17 +182,33 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   backend's own kernels (`tachyon-torch/src/tk`, one source for nvcc and
   hipcc): 4-bit matrix-vector products straight on the checkpoint's MLX
   layout with the norm, conv, gate and residual steps fused into them, about
-  ten launches per layer instead of about a hundred and fifty. Prefill and
-  verify passes keep ATen except for the MoE block, which runs through the
-  same kernels (the routed experts are stored once, in their layout). The
+  ten launches per layer instead of about a hundred and fifty. Prefill keeps
+  ATen except for the MoE block, which runs through the same kernels (the
+  routed experts are stored once, in their layout). The verify pass of
+  speculative decoding (below) runs on the kernels as well: they take 1 to 7
+  token rows per call and compute each row exactly as the one-row step does,
+  so the pass commits the tokens plain decoding would. The
   kernels round where the ATen code holds a bf16 tensor, so the difference
   from the ATen graph is the size of a reduction-order change. Built for the
   Qwen4-35B-A3B geometry only; another one is refused at load. On an RTX 5090
   (greedy, 128 tokens after a 47 to 55-token chat prompt, CUDA 12.8) the
   decode runs at 330 to 342 tok/s against 101 to 103 for the ATen graph, and
-  at 338 against 96 after a 4096-token prompt. Speculative decoding with the
-  MTP head is slower than plain decoding with the kernels for now (150 to
-  185 tok/s), because the verify pass still runs on ATen.
+  at 338 against 96 after a 4096-token prompt. On an MI300X (hipcc, ROCm 7.2)
+  it runs at 214 to 218 tok/s against 38.4 to 38.9, and at 210 against 37.7
+  after a 4096-token prompt. With the MTP head drafting one token per pass
+  (`TACHYON_TORCH_SPEC=1`) the RTX 5090 decodes 448 to 462 tok/s against 330
+  plain on the same chat prompts (1.36 to 1.40x), with the plain greedy
+  tokens; a pass costs 4.0 ms against a 3.0 ms step. Two drafts run at 398 to
+  409 tok/s and three at 342 to 350: past the first draft the head is
+  accepted too rarely to pay for the extra rows. The command, plain and spec
+  arms interleaved in one process, medians of 5 repetitions per prompt (the
+  first repetition of an arm includes its graph capture; the other four are
+  within 0.6%): `TACHYON_TORCH_MTP=<head dir> TACHYON_TORCH_TK=1
+  TACHYON_TORCH_GRAPH=1 TACHYON_PROMPT_IDS=<three chat prompts>
+  TACHYON_TOKENS=160 TACHYON_SPEC_DRAFTS=1,2,3 TACHYON_SPEC_DRAFT=mtp,oracle
+  TACHYON_SPEC_REPS=5 tachyon-torch-run` (`oracle` drafts the plain tokens:
+  the cost of a pass with every draft accepted). The fused verify pass is not
+  measured on ROCm yet.
 - `TACHYON_TORCH_FUSED_NORM=1` runs the RMS norms as one fused ATen kernel
   instead of seven small ones: far fewer launches per token, rounding-level
   differences from the default (opt-in, like the graph).
@@ -209,13 +234,85 @@ NVIDIA, gfx942 on AMD); the n-gram tables stay in the host mapping.
   with plus its own next token, and rewinds the recurrent state to that point.
   The pass is device ops only (on CUDA with `TACHYON_TORCH_GRAPH=1` it replays
   as one captured graph per `n`), so a round costs one host sync; without the
-  graph the rows run eagerly and the speed-up is small. Two or three drafts per
-  pass is the useful range: the head's acceptance falls quickly with the
-  position and every extra row adds to the pass. A pass over
-  several rows runs different kernels from the one-row step, so greedy tokens
-  are the model's own choices up to the same rounding noise as the graph
-  decode, not bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. Fewer than
-  eight rows per pass (`n` at most 6) keep the deltanet on its recurrence.
+  graph the rows run eagerly and the speed-up is small. On the ATen graph two
+  or three drafts per pass is the useful range; with `TACHYON_TORCH_TK=1` one
+  is the fastest: the head's acceptance falls quickly with the position and
+  every extra row adds to the pass. On the ATen graph a pass over several rows
+  runs different kernels from the one-row step, so greedy tokens are the
+  model's own choices up to the same rounding noise as the graph decode, not
+  bit-identical: opt-in, like `TACHYON_TORCH_GRAPH`. With
+  `TACHYON_TORCH_TK=1` they are the plain greedy tokens. A verify pass (at
+  most 8 rows) always runs the deltanet on its recurrence, so the state after
+  every row is there to rewind to.
+- `TACHYON_TORCH_DFLASH=<dir>` loads a DFlash 2 block draft (a checkpoint
+  directory with `config.json` and `model.safetensors`, e.g.
+  `RadixArk/Qwen4-35B-A3B-Dflash2`; bf16, about 0.8 GB on the device) in place
+  of the MTP head. The draft proposes a whole block (8 rows: the anchor and 7
+  proposals) in one forward from the target's hidden states, so every verify
+  pass takes 8 rows and greedy decode runs it by default
+  (`TACHYON_TORCH_SPEC=0` turns it off, `n` makes it verify only the first `n`
+  of the 7 proposals). The target records the mixer input of
+  the draft's tapped layers inside the verify pass, the draft's context (a
+  sliding window of 2048 positions, kept as a ring a block wider than the
+  window) is appended and the next block proposed in the same captured graph,
+  and the pass returns the block's candidates and transition scores to the
+  host, which walks the greedy path as on MLX. The 8-row pass
+  reads the routed experts of every row, so it pays off with
+  `TACHYON_TORCH_GRAPH=1`. The same rounding-level difference from plain
+  decode as the MTP head applies; opt-in like it. The draft's maths follow the
+  MLX implementation (`TACHYON_DFLASH`); `tests/dflash_parity.rs` checks both
+  agree on the same context rows.
+  On an RTX 5090 (graph on, greedy chat, 160 tokens) a round costs about
+  `14.2 + 1.8 * K` ms for K verified proposals (a plain step is 12 ms; the
+  per-row part is the expert gather of `moe_rows`), so the whole block (K=7)
+  is slower than a short one: `TACHYON_TORCH_SPEC=3` is the best setting
+  measured, 132 tok/s against 83.5 plain (1.59x; 1.80x of plain with
+  `TACHYON_TORCH_FUSED_NORM=1`, 151 tok/s), K=7 gives 1.23x. The prefill cost
+  of the draft is 10..40 ms per request. `TACHYON_TORCH_TK=1` refuses a
+  draft: its fused verify pass drafts with the MTP head only.
+
+### ZAYA on torch
+
+`serve --backend torch` takes a ZAYA1.5 checkpoint (`model_type` `zaya` in
+`config.json`) as well, with the ZAYA chat shape, its end-of-turn ids and the
+model card's sampling defaults, as on `mlx` (`docs/ZAYA.md`). The forward is
+ATen over libtorch, bf16, with no quantization: the 18 GB checkpoint sits on
+the device (20 GB of free memory is the least, with room for the KV cache
+on top). There is no custom kernel in this crate: a decode token is many
+small ATen launches per layer, so the decode rate is bound by launch cost,
+and `TACHYON_TORCH_GRAPH=1` (CUDA or ROCm builds with graph support) and
+`TACHYON_TORCH_FUSED_NORM=1` are the first things to try.
+
+- The step keeps the Qwen graph's rules: position and token in device
+  buffers, the KV cache preallocated and attended whole under a mask, the
+  routed expert's weights gathered on the device (a skipped row has weight 0).
+  The eager decode reads the expert id back once per layer and selects the
+  weights without a copy. Greedy tokens of the graph differ from the eager
+  decode where two router scores are within a bf16 step (the attention is a
+  different kernel), so it is opt-in. All 40 layers attend over the KV
+  buffer, so unlike the Qwen path the graph's decode rate falls as the
+  context grows.
+- Prefill runs rows in chunks of `TACHYON_TORCH_PREFILL_CHUNK` and groups
+  rows by expert.
+- Not supported on torch: the draft heads and the 16-row canvas (the
+  speculative mode of the checkpoint), prefix snapshots, quantized loads.
+- Parity: `rust/tachyon-torch/tests/zaya_tiny.rs` runs on a CPU against
+  transformers on a tiny random checkpoint (prefill logits at every position,
+  the router's choice in every layer, split prefill, teacher-forced decode,
+  the graph step without capture). `tests/zaya_golden.rs` holds the real
+  checkpoint to the MLX port's golden files (opt-in, on a GPU machine):
+
+```bash
+cd rust
+TACHYON_RUN_ZAYA=1 TACHYON_TORCH_DEVICE=cuda cargo test --release -p tachyon-torch --test zaya_golden -- --test-threads=1 --nocapture
+TACHYON_RUN_ZAYA=1 TACHYON_TORCH_DEVICE=cuda TACHYON_TORCH_GRAPH=1 cargo test --release -p tachyon-torch --test zaya_golden -- --test-threads=1 --nocapture
+```
+
+- `tachyon-zaya-run` (`rust/tachyon-torch/src/bin`) loads the checkpoint once
+  and runs the arms `eager`, `graph`, `eager+fused`, `graph+fused`
+  interleaved (`TACHYON_BENCH_ARMS`, `TACHYON_BENCH_REPS`), switching the
+  graph and the norm on the loaded model; `TACHYON_PASS_ROWS=8,16,24` also
+  times a forward over that many rows against one row.
 
 ## Adding an accelerator
 
@@ -277,7 +374,11 @@ so GPUs go behind `Device`.
 The tiny fixture is `rust/tachyon-torch/fixtures/tiny`: a 4-layer, 3.9 MB
 checkpoint with the full architecture, made by
 `rust/tachyon-torch/fixtures/gen_tiny.py`, with logits from mlx_lm in bf16 and
-from the same weights in f32.
+from the same weights in f32. `fixtures/tiny-qwen3_5` (1.6 MB, made by
+`gen_tiny_qwen3_5.py`) is its Qwen3.5 counterpart for the portable backend:
+the parity tests run on both. Its final norm is sharp (about 20) so greedy
+tokens are well apart, which also scales the int8 kernels' error: their
+bound there is 4e-3 against the f32 truth, 2e-3 on `tiny`.
 
 ## Measuring
 

@@ -11,7 +11,10 @@
 //!
 //! The sidecar is one safetensors file: `layer.{i}.direction` (f32 `[d]`, unit
 //! length in the collapsed residual space) and `layer.{i}.lambda`
-//! (f32 `[attn, mlp]`), plus metadata naming the format and model shape.
+//! (f32 `[attn, mlp]`), plus metadata naming the format and model shape, and
+//! the checkpoint the directions were measured on: `checkpoint` is its
+//! [`crate::load::checkpoint_id`] and `base_model` a readable name for it.
+//! [`Ablation::check_file`] refuses a sidecar measured on another checkpoint.
 //! Hyper-connection models flatten their streams, so the direction is measured
 //! after averaging the streams and applied to the `d`-wide increment, which is
 //! what the write matrix emits.
@@ -32,6 +35,8 @@ pub type R<T> = Result<T, Error>;
 pub const FORMAT: &str = "tachyon-ablation";
 /// Sidecar version.
 pub const VERSION: &str = "1";
+/// Set to apply a sidecar measured on a different checkpoint.
+pub const ANY_CHECKPOINT_ENV: &str = "TACHYON_ABLATION_ANY_CHECKPOINT";
 
 /// One layer's edit: `y -> y - λ r (r·y)` on both write paths.
 #[derive(Clone)]
@@ -108,6 +113,12 @@ pub struct Ablation {
     pub lambda_attn: f32,
     pub lambda_mlp: f32,
     pub source: String,
+    /// [`crate::load::checkpoint_id`] of the checkpoint the directions were
+    /// measured on; `None` in a sidecar written before sidecars named one.
+    pub checkpoint: Option<String>,
+    /// A readable name for that checkpoint (`ablate train --base-model`, or
+    /// its directory name), for messages and model cards.
+    pub base_model: Option<String>,
 }
 
 /// Per-component weight kernel over the layer axis: full weight at
@@ -269,6 +280,12 @@ impl Ablation {
         if !self.source.is_empty() {
             meta.insert("source".to_string(), self.source.clone());
         }
+        if let Some(id) = &self.checkpoint {
+            meta.insert("checkpoint".to_string(), id.clone());
+        }
+        if let Some(name) = &self.base_model {
+            meta.insert("base_model".to_string(), name.clone());
+        }
         let bytes =
             serialize(views, Some(meta)).map_err(|e| Error::Io(format!("ablation: {e}")))?;
         std::fs::write(path.as_ref(), bytes)
@@ -285,20 +302,8 @@ impl Ablation {
     /// cast once here, not per token.
     pub fn load(path: impl AsRef<Path>, dtype: DType) -> R<Self> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path)
-            .map_err(|e| Error::Io(format!("ablation read {}: {e}", path.display())))?;
-        let (_, metadata) =
-            SafeTensors::read_metadata(&bytes).map_err(|e| Error::Io(format!("ablation: {e}")))?;
-        let meta = metadata.metadata().clone().unwrap_or_default();
-        match meta.get("format").map(String::as_str) {
-            Some(FORMAT) => {}
-            other => {
-                return Err(Error::InvalidConfig(format!(
-                    "ablation {}: format {other:?}, expected {FORMAT:?}",
-                    path.display()
-                )));
-            }
-        }
+        let bytes = read_sidecar(path)?;
+        let meta = sidecar_metadata(&bytes, path)?;
         let st =
             SafeTensors::deserialize(&bytes).map_err(|e| Error::Io(format!("ablation: {e}")))?;
         let hidden: usize = meta
@@ -338,7 +343,40 @@ impl Ablation {
             lambda_attn,
             lambda_mlp,
             source: meta.get("source").cloned().unwrap_or_default(),
+            checkpoint: named(&meta, "checkpoint"),
+            base_model: named(&meta, "base_model"),
         })
+    }
+
+    /// Refuse the sidecar at `path` for the checkpoint in `dir` when it was
+    /// measured on another one, unless `TACHYON_ABLATION_ANY_CHECKPOINT` is
+    /// set ([`Self::check_checkpoint`]). Only the metadata is read, so loaders
+    /// run this before the weights and a wrong sidecar fails in a second.
+    pub fn check_file(path: impl AsRef<Path>, dir: &Path) -> R<()> {
+        let path = path.as_ref();
+        let meta = sidecar_metadata(&read_sidecar(path)?, path)?;
+        let id = crate::load::checkpoint_id(dir)
+            .map_err(|e| Error::Io(format!("ablation: checkpoint id: {e}")))?;
+        check_binding(
+            path,
+            named(&meta, "checkpoint").as_deref(),
+            named(&meta, "base_model").as_deref(),
+            &id,
+            any_checkpoint_from_env(),
+        )
+    }
+
+    /// Refuse this sidecar (read from `path`) for the checkpoint `id` when it
+    /// names another one, unless `any`. A sidecar that names no checkpoint
+    /// passes with a warning: the model still checks its shape.
+    pub fn check_checkpoint(&self, path: &Path, id: &str, any: bool) -> R<()> {
+        check_binding(
+            path,
+            self.checkpoint.as_deref(),
+            self.base_model.as_deref(),
+            id,
+            any,
+        )
     }
 
     /// Build an edit from per-layer unit directions: choose each layer's
@@ -405,6 +443,8 @@ impl Ablation {
                 .mlp_kernel
                 .map_or(tuning.lambda_mlp, |k| k.max_weight),
             source,
+            checkpoint: None,
+            base_model: None,
         })
     }
 
@@ -414,10 +454,102 @@ impl Ablation {
     }
 
     /// [`Self::from_directions`] over this edit's own directions, in f32: a
-    /// different scope or weighting without re-measuring anything.
+    /// different scope or weighting without re-measuring anything. The
+    /// directions still come from the same checkpoint, so it stays named.
     pub fn retune(&self, tuning: &Tuning, source: String) -> R<Self> {
-        Self::from_directions(&self.directions(), tuning, DType::F32, source)
+        let mut out = Self::from_directions(&self.directions(), tuning, DType::F32, source)?;
+        out.checkpoint = self.checkpoint.clone();
+        out.base_model = self.base_model.clone();
+        Ok(out)
     }
+}
+
+fn read_sidecar(path: &Path) -> R<Vec<u8>> {
+    std::fs::read(path).map_err(|e| Error::Io(format!("ablation read {}: {e}", path.display())))
+}
+
+/// The sidecar's metadata, after checking it is one.
+fn sidecar_metadata(bytes: &[u8], path: &Path) -> R<HashMap<String, String>> {
+    let (_, metadata) =
+        SafeTensors::read_metadata(bytes).map_err(|e| Error::Io(format!("ablation: {e}")))?;
+    let meta = metadata.metadata().clone().unwrap_or_default();
+    match meta.get("format").map(String::as_str) {
+        Some(FORMAT) => Ok(meta),
+        other => Err(Error::InvalidConfig(format!(
+            "ablation {}: format {other:?}, expected {FORMAT:?}",
+            path.display()
+        ))),
+    }
+}
+
+fn named(meta: &HashMap<String, String>, key: &str) -> Option<String> {
+    meta.get(key).filter(|v| !v.is_empty()).cloned()
+}
+
+/// [`Ablation::check_checkpoint`] over the two metadata values.
+fn check_binding(
+    path: &Path,
+    checkpoint: Option<&str>,
+    base_model: Option<&str>,
+    id: &str,
+    any: bool,
+) -> R<()> {
+    let Some(own) = checkpoint else {
+        eprintln!(
+            "tachyon: ablation {} names no checkpoint; applying it on a shape match \
+             (`tachyon-cli ablate train` writes one that does)",
+            path.display()
+        );
+        return Ok(());
+    };
+    if own == id {
+        return Ok(());
+    }
+    let name = base_model.map(|n| format!(" ({n})")).unwrap_or_default();
+    let what = format!(
+        "ablation {} was measured on checkpoint {own}{name}, this checkpoint is {id}",
+        path.display()
+    );
+    if any {
+        eprintln!("tachyon: {what}; applying it anyway ({ANY_CHECKPOINT_ENV})");
+        return Ok(());
+    }
+    Err(Error::InvalidConfig(format!(
+        "{what}: train a sidecar on this checkpoint, or set {ANY_CHECKPOINT_ENV}=1 \
+         to apply it anyway"
+    )))
+}
+
+/// `TACHYON_ABLATION_ANY_CHECKPOINT`: `1`, `true`, `on` or `yes`.
+pub fn any_checkpoint_from_env() -> bool {
+    std::env::var(ANY_CHECKPOINT_ENV)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// `name@sha16` of a prompt file: the file name and the first 16 hex digits
+/// of the SHA-256 of its bytes. A sidecar names its prompt sets this way,
+/// never by their path, so it carries no local directory and a reader can
+/// check which prompts it was measured on.
+pub fn prompt_set_label(path: &Path) -> R<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)
+        .map_err(|e| Error::Io(format!("ablation: read {}: {e}", path.display())))?;
+    let digest = Sha256::digest(&bytes);
+    let sha: String = digest.as_slice()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(format!("{name}@{sha}"))
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -562,7 +694,8 @@ impl Model {
         Ok(())
     }
 
-    /// Load a sidecar and apply it; the dtype comes from this model.
+    /// Load a sidecar and apply it; the dtype comes from this model. The
+    /// checkpoint it names is not checked here ([`Ablation::check_file`]).
     pub fn set_ablation_from_file(&mut self, path: impl AsRef<Path>) -> R<()> {
         let dtype = self.compute_dtype()?;
         let ablation = Ablation::load(path, dtype)?;
@@ -879,6 +1012,8 @@ mod tests {
             lambda_attn: 0.75,
             lambda_mlp: 0.25,
             source: "unit".into(),
+            checkpoint: Some("0123456789abcdef".into()),
+            base_model: Some("tiny".into()),
         };
         let path = std::env::temp_dir().join(format!(
             "tachyon-ablation-{}-{:?}.safetensors",
@@ -891,9 +1026,109 @@ mod tests {
         assert_eq!(loaded.hidden, d);
         assert_eq!(loaded.layers.len(), 1);
         assert_eq!(loaded.source, "unit");
+        assert_eq!(loaded.checkpoint.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(loaded.base_model.as_deref(), Some("tiny"));
         assert_eq!(loaded.layers[0].attn, 0.75);
         assert_eq!(loaded.layers[0].mlp, 0.25);
         assert_eq!(loaded.layers[0].raw, direction);
+    }
+
+    fn bound(checkpoint: Option<&str>) -> Ablation {
+        let dirs = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let mut a = Ablation::from_directions(&dirs, &Tuning::default(), DType::F32, String::new())
+            .unwrap();
+        a.checkpoint = checkpoint.map(str::to_string);
+        a.base_model = Some("tiny".into());
+        a
+    }
+
+    #[test]
+    fn checkpoint_check_refuses_another_checkpoint() {
+        let path = Path::new("side.safetensors");
+        let a = bound(Some("aaaaaaaaaaaaaaaa"));
+        assert!(a.check_checkpoint(path, "aaaaaaaaaaaaaaaa", false).is_ok());
+        let err = a
+            .check_checkpoint(path, "bbbbbbbbbbbbbbbb", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("aaaaaaaaaaaaaaaa (tiny)"), "{err}");
+        assert!(err.contains("bbbbbbbbbbbbbbbb"), "{err}");
+        assert!(err.contains(ANY_CHECKPOINT_ENV), "{err}");
+        // The override applies it anyway.
+        assert!(a.check_checkpoint(path, "bbbbbbbbbbbbbbbb", true).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_check_passes_a_sidecar_that_names_none() {
+        // Sidecars written before the binding keep loading; the model still
+        // checks hidden and layer count.
+        let a = bound(None);
+        assert!(
+            a.check_checkpoint(Path::new("old.safetensors"), "cccccccccccccccc", false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn retune_keeps_the_checkpoint() {
+        let a = bound(Some("aaaaaaaaaaaaaaaa"));
+        let tuning = Tuning {
+            lambda_attn: 0.5,
+            ..Tuning::default()
+        };
+        let b = a.retune(&tuning, "rescaled".into()).unwrap();
+        assert_eq!(b.checkpoint.as_deref(), Some("aaaaaaaaaaaaaaaa"));
+        assert_eq!(b.base_model.as_deref(), Some("tiny"));
+        assert_eq!(b.layers[0].attn, 0.5);
+    }
+
+    #[test]
+    fn prompt_set_label_is_name_and_sha16() {
+        let path = std::env::temp_dir().join(format!(
+            "tachyon-prompts-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"abc").unwrap();
+        let label = prompt_set_label(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let name = path.file_name().unwrap().to_string_lossy();
+        // SHA-256("abc") = ba7816bf8f01cfea...
+        assert_eq!(label, format!("{name}@ba7816bf8f01cfea"));
+        assert!(!label.contains('/'));
+    }
+
+    #[test]
+    fn check_file_compares_the_sidecar_with_the_checkpoint_on_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "tachyon-ablation-ckpt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let w = f32_bytes(&[1.0, 2.0]);
+        let view = TensorView::new(StDtype::F32, vec![2], &w).unwrap();
+        let shard = serialize(vec![("w".to_string(), view)], None).unwrap();
+        std::fs::write(root.join("model.safetensors"), shard).unwrap();
+        let id = crate::load::checkpoint_id(&root).unwrap();
+        let side = root.join("side.safetensors");
+
+        let mut a = bound(Some(&id));
+        a.save(&side).unwrap();
+        let same = Ablation::check_file(&side, &root);
+        a.checkpoint = Some("0000000000000000".into());
+        a.save(&side).unwrap();
+        let other = Ablation::check_file(&side, &root);
+        std::fs::remove_dir_all(&root).ok();
+
+        assert!(same.is_ok(), "{same:?}");
+        if !any_checkpoint_from_env() {
+            let err = other.unwrap_err().to_string();
+            assert!(
+                err.contains(&id) && err.contains("0000000000000000"),
+                "{err}"
+            );
+        }
     }
 
     fn planted(

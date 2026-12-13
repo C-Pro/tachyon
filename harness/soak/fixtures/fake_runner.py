@@ -6,6 +6,7 @@ weights. Stdout is protocol-only.
 """
 
 import json
+import os
 import sys
 
 HASH = 0x9E3779B97F4A7C15
@@ -32,7 +33,8 @@ for line in sys.stdin:
         emit({"type": "ready", "id": message.get("id"),
               "protocol": "tachyon-soak/1", "backend": "fake",
               "model": "/tmp/fake", "model_sha256": "0" * 64,
-              "mlx_version": "0.0", "limits_applied": True})
+              "mlx_version": "0.0", "limits_applied": True,
+              "family": os.environ.get("FAKE_RUNNER_FAMILY", "qwen4")})
     elif kind == "soak":
         count = max(1, round(message["duration_s"] / message["bucket_s"]))
         for i in range(count):

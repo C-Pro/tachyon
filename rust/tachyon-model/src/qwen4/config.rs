@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use tachyon_core::config::{LayerType, LinearAttnConfig, ModelConfig};
-use tachyon_core::{Error, QuantSpec};
+use tachyon_core::{Error, QuantSpec, architecture};
 use tachyon_formats::{GgufFile, GgufValue};
 
 /// splitmix64 and n-gram hash constants, as in the reference.
@@ -135,16 +135,21 @@ pub struct Qwen4Config {
 
 impl Qwen4Config {
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(dir.as_ref().join("config.json"))
-            .map_err(|e| Error::Io(format!("config.json: {e}")))?;
-        Self::from_json_str(&text)
+        let root = tachyon_core::config::read_checkpoint(dir.as_ref())?;
+        architecture::require(&root, &[architecture::Architecture::Qwen4])
+            .map_err(Error::InvalidConfig)?;
+        Self::from_value(&root)
     }
 
     pub fn from_json_str(text: &str) -> Result<Self, Error> {
         let root: Value =
             serde_json::from_str(text).map_err(|e| Error::InvalidConfig(format!("json: {e}")))?;
-        let base = ModelConfig::from_value(&root)?;
-        let text_cfg = root.get("text_config").unwrap_or(&root);
+        Self::from_value(&root)
+    }
+
+    fn from_value(root: &Value) -> Result<Self, Error> {
+        let base = ModelConfig::from_value(root)?;
+        let text_cfg = root.get("text_config").unwrap_or(root);
 
         let quant = base
             .quantization

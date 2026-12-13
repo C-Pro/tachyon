@@ -52,8 +52,8 @@ fn low_memory_knobs_keep_logits_bit_identical() {
     set("TACHYON_MOE_TRACE", Some(trace.to_str().unwrap()));
     let mut graph = PortableGraph::load(fixture(), "cpu").unwrap();
     let ahead = run(&mut graph);
-    let layers = graph.config().n_layers;
-    let top_k = graph.config().top_k;
+    let layers = graph.shape().layers;
+    let top_k = graph.shape().top_k;
     drop(graph);
     set("TACHYON_MOE_TRACE", None);
     assert_eq!(ahead, plain, "read-ahead changed the logits");

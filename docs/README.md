@@ -19,8 +19,12 @@ change between releases.
   platform.
 - [Running](RUN.md): get the model, build or download a release, serve, point a
   client at it.
+- [Coding agents](CODING-AGENTS.md): point Claude Code, Codex, OpenCode, omp,
+  Aider and editors at the server, and check each wire format.
 - [Configuration](CONFIG.md): every flag and environment variable.
 - [HTTP API](API.md): endpoints and request fields.
+- [Device reports](REPORT.md): measure tachyon on your machine and send us
+  the report, so we can tune for that hardware.
 
 ## Going deeper
 

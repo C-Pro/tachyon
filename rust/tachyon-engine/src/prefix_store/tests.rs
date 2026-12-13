@@ -794,6 +794,7 @@ fn an_evicted_snapshot_is_unmapped_when_its_arrays_go() {
 /// ZAYA has no snapshot keyed by this identity.
 const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_ABLATION",
+    "TACHYON_ABLATION_ANY_CHECKPOINT",
     "TACHYON_ANE_DIR",
     "TACHYON_ANE_PREFILL",
     "TACHYON_ANE_RATIO",
@@ -801,6 +802,11 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_CACHE_LIMIT_MB",
     "TACHYON_DET_LAYERS",
     "TACHYON_DET_VERBOSE",
+    // Drafters: the model only checks whether one is named (expert warm-up
+    // after its load); a DFlash prefill is the plain prefill with captures,
+    // and the draft's precision changes acceptance, not the target's bits.
+    "TACHYON_DFLASH",
+    "TACHYON_DFLASH_BITS",
     "TACHYON_MAX_CONTEXT",
     "TACHYON_MEM_BUDGET",
     "TACHYON_MLOCK_WEIGHTS",
@@ -816,6 +822,8 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_MOE_SPEC_MISS",
     "TACHYON_MOE_TRACE",
     "TACHYON_MOE_WARM",
+    // An MTP prefill does not use the prefix store.
+    "TACHYON_MTP",
     "TACHYON_PLE_CACHE_MB",
     "TACHYON_PLE_READERS",
     "TACHYON_PREFIX_SLOTS",
@@ -823,6 +831,7 @@ const NOT_NUMERICS_ENV: &[&str] = &[
     "TACHYON_QSA_DUMP",
     "TACHYON_QWEN4_DIR",
     "TACHYON_ROUTE_COUNTS",
+    "TACHYON_RUN_QWEN35",
     "TACHYON_RUN_QWEN4",
     "TACHYON_RUN_ZAYA",
     "TACHYON_SORTED_DISTS",

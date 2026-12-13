@@ -10,11 +10,11 @@
 //! output, stop sequences and cancellation. `TACHYON_BACKEND=mlx` selects
 //! [`ModelGraph`]; `torch` is reserved for `TorchGraph` from `tachyon-torch`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -143,6 +143,22 @@ pub trait Engine: 'static {
         Admission::Alone(request, sink)
     }
 
+    /// [`Self::run`] for a request served alone. The engine may move it into
+    /// its held requests mid-generation, taking `sink`; a sink left in place
+    /// is the caller's to fail with the returned error.
+    fn run_alone(
+        &mut self,
+        request: EngineRequest,
+        sink: &mut Option<Sink>,
+    ) -> Result<(), BackendError> {
+        let s = sink.as_mut().expect("run_alone needs the request's sink");
+        self.run(request, &mut |delta| s.emit(delta))
+    }
+
+    /// `pending`: the worker's count of generations not started yet, read by
+    /// engines that serve a request alone only while nobody waits.
+    fn watch_queue(&mut self, _pending: Arc<AtomicUsize>) {}
+
     /// One decode step of every held request; finished ones leave.
     fn step(&mut self) {}
 
@@ -244,13 +260,170 @@ enum Command {
 /// are refused with `429` (`EngineBackend::with_queue_limit`).
 pub const DEFAULT_QUEUE_LIMIT: usize = 64;
 
+/// What a crash bundle says about the engine, shared with the inference
+/// thread. The supervisor updates `detail` so `/ready` can explain a reload
+/// or a give-up.
+struct CrashInfo {
+    backend: &'static str,
+    model_id: String,
+    dir: Mutex<PathBuf>,
+    settings: Mutex<BTreeMap<String, String>>,
+    policy: Mutex<crate::crash::RestartPolicy>,
+    log: crate::crash::EngineLog,
+    detail: Mutex<String>,
+}
+
+impl CrashInfo {
+    fn new(backend: &'static str, models: &[String], queue_limit: usize) -> Self {
+        let mut settings = crate::crash::env_settings();
+        settings.insert("backend".to_string(), backend.to_string());
+        settings.insert("queue_limit".to_string(), queue_limit.to_string());
+        settings.insert(
+            "model_id".to_string(),
+            models.first().cloned().unwrap_or_default(),
+        );
+        Self {
+            backend,
+            model_id: models.first().cloned().unwrap_or_default(),
+            dir: Mutex::new(crate::crash::dir()),
+            settings: Mutex::new(settings),
+            policy: Mutex::new(crate::crash::RestartPolicy::default()),
+            log: crate::crash::EngineLog::default(),
+            detail: Mutex::new(String::new()),
+        }
+    }
+
+    fn set_detail(&self, text: impl Into<String>) {
+        *self.detail.lock().unwrap() = text.into();
+    }
+
+    fn set_queue_limit(&self, limit: usize) {
+        self.settings
+            .lock()
+            .unwrap()
+            .insert("queue_limit".to_string(), limit.to_string());
+    }
+
+    /// Write the bundle for one crash and return where it landed. Runs on the
+    /// inference thread, after the engine is gone.
+    fn record(&self, message: &str) -> Option<PathBuf> {
+        let policy = *self.policy.lock().unwrap();
+        let settings = self.settings.lock().unwrap().clone();
+        let crash = crate::crash::Crash {
+            version: crate::crash::VERSION.to_string(),
+            backend: self.backend.to_string(),
+            model_id: self.model_id.clone(),
+            settings,
+            panic: crate::crash::clip(message, crate::crash::PANIC_BYTES),
+            at: crate::crash::now_secs(),
+            log: self.log.tail(),
+        };
+        let written = crash.write(self.dir.lock().unwrap().as_path());
+        match &written {
+            Ok(path) => crate::crash::note(
+                &self.log,
+                format_args!(
+                    "{}: {} (restart limit {} in {} s)",
+                    crate::crash::WRITTEN_LINE,
+                    path.display(),
+                    policy.max_failures,
+                    policy.window.as_secs()
+                ),
+            ),
+            Err(e) => crate::crash::note(
+                &self.log,
+                format_args!("tachyon-engine: crash bundle not written: {e}"),
+            ),
+        }
+        written.ok()
+    }
+}
+
+/// Text of a [`BackendError`] for a bundle and `/ready`.
+fn error_text(err: &BackendError) -> String {
+    match err {
+        BackendError::Unavailable(m) | BackendError::Overloaded(m) | BackendError::Internal(m) => {
+            m.clone()
+        }
+    }
+}
+
+/// Decide after a crash or a failed load whether to reload: `Some(delay)`
+/// means retry after that delay, `None` means stay down. Prunes crashes older
+/// than the policy window first. An engine that never served fails fast: a
+/// bad checkpoint or a config error does not get better by retrying, and it
+/// is not a crash, so it writes no bundle.
+///
+/// `/ready` is open without a key, so its `detail` carries counters and the
+/// bundle's file name only; the panic text and the full path stay in the
+/// server log and the bundle.
+fn after_crash(
+    info: &CrashInfo,
+    failures: &mut VecDeque<Instant>,
+    message: &str,
+    served: bool,
+) -> Option<Duration> {
+    if !served {
+        crate::crash::note(
+            &info.log,
+            format_args!("tachyon-engine: the model did not load: {message}"),
+        );
+        info.set_detail("the model did not load; see the server log");
+        return None;
+    }
+    let now = Instant::now();
+    let policy = *info.policy.lock().unwrap();
+    failures.push_back(now);
+    while failures
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > policy.window)
+    {
+        failures.pop_front();
+    }
+    crate::crash::note(
+        &info.log,
+        format_args!(
+            "tachyon-engine: crash {} of {} in {} s: {message}",
+            failures.len(),
+            policy.max_failures,
+            policy.window.as_secs()
+        ),
+    );
+    let bundle = info.record(message);
+    let bundle = match bundle.as_ref().and_then(|p| p.file_name()) {
+        Some(name) => format!("a crash bundle was written ({})", name.to_string_lossy()),
+        None => "no crash bundle could be written".to_string(),
+    };
+    if failures.len() as u32 >= policy.max_failures {
+        info.set_detail(format!(
+            "engine gave up after {} crashes in {} s; {bundle}; see the server log",
+            failures.len(),
+            policy.window.as_secs()
+        ));
+        return None;
+    }
+    let delay = policy.delay(failures.len());
+    info.set_detail(format!(
+        "engine restarting after crash {} of {}; next retry in {} ms; {bundle}",
+        failures.len(),
+        policy.max_failures,
+        delay.as_millis()
+    ));
+    Some(delay)
+}
+
 /// [`Backend`] that owns a dedicated inference thread.
 ///
 /// Requests queue while the engine loads; `/ready` reports `model_unloaded`
-/// until the loader returns. A load failure, or a panic while serving, marks
-/// the backend dead: `/ready` reports `engine_dead` and every queued or later
-/// request receives an error. At most `queue_limit` generations wait; past
-/// that `stream` returns [`BackendError::Overloaded`].
+/// until the loader returns. A load failure or a panic while serving drops
+/// the engine (its caches are in an unknown state) and writes a crash bundle;
+/// the thread reloads it with exponential backoff. A load that fails before
+/// the engine ever served is not retried. `/ready` reports the retry in
+/// `detail`, without the panic text. A C++ abort or a kill ends the process
+/// before any of this runs. After the crash limit inside the policy window it stays
+/// down: `/ready` reports `engine_dead` with the reason, and every queued or
+/// later request receives an error. At most `queue_limit` generations wait;
+/// past that `stream` returns [`BackendError::Overloaded`].
 pub struct EngineBackend {
     models: Vec<String>,
     status: Arc<AtomicU8>,
@@ -259,6 +432,7 @@ pub struct EngineBackend {
     /// Generations sent to the engine thread and not yet started.
     pending: Arc<AtomicUsize>,
     queue_limit: usize,
+    crash: Arc<CrashInfo>,
 }
 
 /// Text of a panic payload, for the log and the error sent to the client.
@@ -295,69 +469,129 @@ fn refuse(command: Command, pending: &AtomicUsize, err: &BackendError) {
     }
 }
 
-/// Run `f` on the engine thread; a panic marks the backend dead and becomes
-/// the error the requests it hit get.
-fn guarded<T>(status: &AtomicU8, what: &str, f: impl FnOnce() -> T) -> Result<T, BackendError> {
+/// Run `f` on the engine thread; a panic becomes the error the requests it
+/// hit get and is recorded for the crash bundle. The supervisor decides
+/// whether to reload the engine or stay down.
+fn guarded<T>(
+    log: &crate::crash::EngineLog,
+    what: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, BackendError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
         let message = panic_message(payload.as_ref());
-        eprintln!("tachyon-engine: {what} panicked, engine is dead: {message}");
-        status.store(STATUS_DEAD, Ordering::SeqCst);
+        crate::crash::note(
+            log,
+            format_args!("tachyon-engine: {what} panicked: {message}"),
+        );
         BackendError::Unavailable(format!("engine_dead: {what} panicked: {message}"))
     })
 }
 
 impl EngineBackend {
     /// Spawn the inference thread. `make_engine` runs on that thread, so it may
-    /// build an MLX graph.
+    /// build an MLX graph; it runs again after a crash, so it must be
+    /// callable more than once.
     pub fn spawn<E, F>(make_engine: F, models: Vec<String>) -> Self
     where
         E: Engine,
-        F: FnOnce() -> Result<E, BackendError> + Send + 'static,
+        F: FnMut() -> Result<E, BackendError> + Send + 'static,
+    {
+        Self::spawn_named("engine", make_engine, models)
+    }
+
+    fn spawn_named<E, F>(backend: &'static str, mut make_engine: F, models: Vec<String>) -> Self
+    where
+        E: Engine,
+        F: FnMut() -> Result<E, BackendError> + Send + 'static,
     {
         let (commands, mut rx) = mpsc::unbounded_channel::<Command>();
         let status = Arc::new(AtomicU8::new(STATUS_LOADING));
         let thread_status = Arc::clone(&status);
         let pending = Arc::new(AtomicUsize::new(0));
         let thread_pending = Arc::clone(&pending);
+        let crash = Arc::new(CrashInfo::new(backend, &models, DEFAULT_QUEUE_LIMIT));
+        let thread_crash = Arc::clone(&crash);
 
         let spawned = std::thread::Builder::new()
             .name("tachyon-engine".to_string())
             .spawn(move || {
-                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_engine))
-                    .unwrap_or_else(|payload| {
-                        Err(BackendError::Unavailable(format!(
-                            "engine_dead: model load panicked: {}",
-                            panic_message(payload.as_ref())
-                        )))
-                    });
-                let mut engine = match loaded {
-                    Ok(engine) => {
-                        thread_status.store(STATUS_READY, Ordering::SeqCst);
-                        engine
-                    }
-                    Err(err) => {
-                        thread_status.store(STATUS_DEAD, Ordering::SeqCst);
-                        refuse_all(&mut rx, &thread_pending, &err);
+                let mut failures: VecDeque<Instant> = VecDeque::new();
+                // Set by the first load that succeeds; a failure before that
+                // is a setup error and ends the engine at once.
+                let mut served = false;
+                loop {
+                    // The backend is gone while a backoff waits: stop.
+                    if rx.is_closed() {
                         return;
                     }
-                };
+                    let loaded =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut make_engine))
+                            .unwrap_or_else(|payload| {
+                                Err(BackendError::Unavailable(format!(
+                                    "engine_dead: model load panicked: {}",
+                                    panic_message(payload.as_ref())
+                                )))
+                            });
+                    let mut engine = match loaded {
+                        Ok(mut engine) => {
+                            engine.watch_queue(Arc::clone(&thread_pending));
+                            if !failures.is_empty() {
+                                crate::crash::note(
+                                    &thread_crash.log,
+                                    format_args!("{}", crate::crash::RELOADED_LINE),
+                                );
+                            }
+                            served = true;
+                            thread_crash.set_detail("");
+                            thread_status.store(STATUS_READY, Ordering::SeqCst);
+                            engine
+                        }
+                        Err(err) => {
+                            if let Some(delay) =
+                                after_crash(&thread_crash, &mut failures, &error_text(&err), served)
+                            {
+                                thread_status.store(STATUS_LOADING, Ordering::SeqCst);
+                                std::thread::sleep(delay);
+                                continue;
+                            }
+                            thread_status.store(STATUS_DEAD, Ordering::SeqCst);
+                            refuse_all(&mut rx, &thread_pending, &err);
+                            return;
+                        }
+                    };
 
-                // A panic leaves the graph and its caches in an unknown state,
-                // so the engine is not reused: the requests it was serving get
-                // an error, the backend turns dead and refuses the rest.
-                if let Err((err, queue)) =
-                    serve_commands(&mut engine, &mut rx, &thread_pending, &thread_status)
-                {
-                    drop(engine);
-                    for command in queue {
-                        refuse(command, &thread_pending, &err);
+                    // A panic leaves the graph and its caches in an unknown
+                    // state, so the engine is dropped and rebuilt. Its held
+                    // requests got errors from the panicking sinks; the rest
+                    // of the queue is refused here.
+                    match serve_commands(&mut engine, &mut rx, &thread_pending, &thread_crash.log) {
+                        Ok(()) => {
+                            drop(engine);
+                            return;
+                        }
+                        Err((err, queue)) => {
+                            drop(engine);
+                            for command in queue {
+                                refuse(command, &thread_pending, &err);
+                            }
+                            if let Some(delay) =
+                                after_crash(&thread_crash, &mut failures, &error_text(&err), served)
+                            {
+                                thread_status.store(STATUS_LOADING, Ordering::SeqCst);
+                                std::thread::sleep(delay);
+                                continue;
+                            }
+                            thread_status.store(STATUS_DEAD, Ordering::SeqCst);
+                            refuse_all(&mut rx, &thread_pending, &err);
+                            return;
+                        }
                     }
-                    refuse_all(&mut rx, &thread_pending, &err);
                 }
             });
 
         if spawned.is_err() {
             status.store(STATUS_DEAD, Ordering::SeqCst);
+            crash.set_detail("engine thread could not start");
         }
 
         Self {
@@ -367,6 +601,7 @@ impl EngineBackend {
             next_request: AtomicU64::new(1),
             pending,
             queue_limit: DEFAULT_QUEUE_LIMIT,
+            crash,
         }
     }
 
@@ -374,6 +609,39 @@ impl EngineBackend {
     /// with [`BackendError::Overloaded`] (`429`). At least 1.
     pub fn with_queue_limit(mut self, limit: usize) -> Self {
         self.queue_limit = limit.max(1);
+        self.crash.set_queue_limit(self.queue_limit);
+        self
+    }
+
+    /// Crashes allowed inside [`crate::crash::RestartPolicy::window`] before
+    /// the engine stays down. With the defaults the third crash within five
+    /// minutes is the last: two reloads, after 1 s and 2 s.
+    pub fn with_restart_policy(self, policy: crate::crash::RestartPolicy) -> Self {
+        *self.crash.policy.lock().unwrap() = policy;
+        let mut settings = self.crash.settings.lock().unwrap();
+        settings.insert(
+            "restart_max_failures".to_string(),
+            policy.max_failures.to_string(),
+        );
+        settings.insert(
+            "restart_window_s".to_string(),
+            policy.window.as_secs().to_string(),
+        );
+        settings.insert(
+            "restart_backoff_ms".to_string(),
+            policy.backoff.as_millis().to_string(),
+        );
+        settings.insert(
+            "restart_max_backoff_ms".to_string(),
+            policy.max_backoff.as_millis().to_string(),
+        );
+        drop(settings);
+        self
+    }
+
+    /// Where crash bundles go (defaults to [`crate::crash::dir`]).
+    pub fn with_crash_dir(self, dir: impl Into<PathBuf>) -> Self {
+        *self.crash.dir.lock().unwrap() = dir.into();
         self
     }
 
@@ -395,7 +663,8 @@ impl EngineBackend {
         if ablation.is_some() {
             models.push(format!("{model_id}{ABLITERATED_SUFFIX}"));
         }
-        Self::spawn(
+        Self::spawn_named(
+            "mlx",
             move || {
                 Qwen4Engine::load(
                     &model_dir,
@@ -411,27 +680,32 @@ impl EngineBackend {
     /// Spawn an engine over any [`DecodeGraph`]: `make_graph` and the
     /// tokenizer load on the inference thread, so the graph need not be `Send`.
     pub fn spawn_graph<G, F>(
-        make_graph: F,
+        mut make_graph: F,
         tokenizer_path: impl Into<PathBuf>,
         models: Vec<String>,
     ) -> Self
     where
         G: DecodeGraph + Introspect + 'static,
-        F: FnOnce() -> Result<G, tachyon_core::Error> + Send + 'static,
+        F: FnMut() -> Result<G, tachyon_core::Error> + Send + 'static,
     {
         let tokenizer_path = tokenizer_path.into();
-        Self::spawn(
-            move || GraphEngine::load_graph(&tokenizer_path, make_graph),
+        Self::spawn_named(
+            "graph",
+            move || GraphEngine::load_graph(&tokenizer_path, &mut make_graph),
             models,
         )
     }
 
-    pub fn spawn_graph_with_tokenizer<G, F>(make: F, models: Vec<String>) -> Self
+    pub fn spawn_graph_with_tokenizer<G, F>(mut make: F, models: Vec<String>) -> Self
     where
         G: DecodeGraph + Introspect + 'static,
-        F: FnOnce() -> Result<(G, Tokenizer), tachyon_core::Error> + Send + 'static,
+        F: FnMut() -> Result<(G, Tokenizer), tachyon_core::Error> + Send + 'static,
     {
-        Self::spawn(move || GraphEngine::load_graph_with_tokenizer(make), models)
+        Self::spawn_named(
+            "graph",
+            move || GraphEngine::load_graph_with_tokenizer(&mut make),
+            models,
+        )
     }
 
     /// Spawn a ZAYA engine (`tachyon_engine::zaya`); weights quantize at load
@@ -444,8 +718,32 @@ impl EngineBackend {
     ) -> Self {
         let model_dir = model_dir.into();
         let tokenizer_path = tokenizer_path.into();
-        Self::spawn(
+        Self::spawn_named(
+            "zaya",
             move || load_zaya(&model_dir, &tokenizer_path),
+            vec![model_id.into()],
+        )
+    }
+
+    /// Spawn a ZAYA engine over any backend's graph: `make_graph` returns the
+    /// graph and the checkpoint's end-of-turn ids.
+    #[cfg(feature = "torch")]
+    pub fn spawn_zaya_graph<G, F>(
+        make_graph: F,
+        tokenizer_path: impl Into<PathBuf>,
+        model_id: impl Into<String>,
+    ) -> Self
+    where
+        G: DecodeGraph + Introspect + 'static,
+        F: FnOnce() -> Result<(G, Vec<u32>), tachyon_core::Error> + Send + 'static,
+    {
+        let tokenizer_path = tokenizer_path.into();
+        Self::spawn(
+            move || {
+                let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(map_core)?;
+                let (graph, eos) = make_graph().map_err(map_core)?;
+                zaya_engine(graph, tokenizer, eos)
+            },
             vec![model_id.into()],
         )
     }
@@ -476,6 +774,11 @@ impl Backend for EngineBackend {
             STATUS_DEAD => Health::EngineDead,
             _ => Health::ModelUnloaded,
         }
+    }
+
+    fn health_detail(&self) -> Option<String> {
+        let detail = self.crash.detail.lock().unwrap();
+        (!detail.is_empty()).then(|| detail.clone())
     }
 
     fn metrics(&self) -> Metrics {
@@ -536,12 +839,13 @@ impl Backend for EngineBackend {
 /// with one [`Engine::step`]. `pending` counts generations not started yet.
 ///
 /// A panic in the engine fails the requests it was serving and returns the
-/// error with the commands still queued; `status` is then dead.
+/// error with the commands still queued; the supervisor decides whether to
+/// reload the engine or stay down.
 fn serve_commands<E: Engine>(
     engine: &mut E,
     rx: &mut mpsc::UnboundedReceiver<Command>,
     pending: &AtomicUsize,
-    status: &AtomicU8,
+    log: &crate::crash::EngineLog,
 ) -> Result<(), (BackendError, VecDeque<Command>)> {
     use tokio::sync::mpsc::error::TryRecvError;
     let mut queue: VecDeque<Command> = VecDeque::new();
@@ -567,7 +871,7 @@ fn serve_commands<E: Engine>(
             match command {
                 Command::Control { request, out } => {
                     let held = engine.held() > 0;
-                    let answer = guarded(status, "control operation", || {
+                    let answer = guarded(log, "control operation", || {
                         if held {
                             engine.control_between_steps(&request)
                         } else {
@@ -597,15 +901,15 @@ fn serve_commands<E: Engine>(
                     let sink = Sink::new(out, request.cancel.clone());
                     // A panic in admit drops the request's sink while
                     // unwinding, which tells its client.
-                    let admitted =
-                        match guarded(status, "generation", || engine.admit(request, sink)) {
-                            Ok(admitted) => admitted,
-                            Err(err) => {
-                                pending.fetch_sub(1, Ordering::SeqCst);
-                                engine.abandon(&err);
-                                return Err((err, queue));
-                            }
-                        };
+                    let admitted = match guarded(log, "generation", || engine.admit(request, sink))
+                    {
+                        Ok(admitted) => admitted,
+                        Err(err) => {
+                            pending.fetch_sub(1, Ordering::SeqCst);
+                            engine.abandon(&err);
+                            return Err((err, queue));
+                        }
+                    };
                     let alone = match admitted {
                         Admission::Taken => {
                             pending.fetch_sub(1, Ordering::SeqCst);
@@ -625,15 +929,22 @@ fn serve_commands<E: Engine>(
                         }
                     };
                     pending.fetch_sub(1, Ordering::SeqCst);
-                    let (request, mut sink) = alone;
-                    let ran = guarded(status, "generation", || {
-                        engine.run(request, &mut |delta| sink.emit(delta))
-                    });
+                    let (request, sink) = alone;
+                    let mut slot = Some(sink);
+                    let ran = guarded(log, "generation", || engine.run_alone(request, &mut slot));
+                    // A request the engine took into its held ones is failed
+                    // by `abandon`, not here.
                     match ran {
                         Ok(Ok(())) => {}
-                        Ok(Err(err)) => sink.fail(err),
+                        Ok(Err(err)) => {
+                            if let Some(mut sink) = slot {
+                                sink.fail(err);
+                            }
+                        }
                         Err(err) => {
-                            sink.fail(err.clone());
+                            if let Some(mut sink) = slot {
+                                sink.fail(err.clone());
+                            }
                             return Err((err, queue));
                         }
                     }
@@ -641,7 +952,7 @@ fn serve_commands<E: Engine>(
             }
         }
         if engine.held() > 0
-            && let Err(err) = guarded(status, "batched step", || engine.step())
+            && let Err(err) = guarded(log, "batched step", || engine.step())
         {
             engine.abandon(&err);
             return Err((err, queue));
@@ -872,6 +1183,8 @@ pub struct GraphEngine<G> {
     /// The prompt of the request at the head of the queue that waits for
     /// room in the batch, by request id: rendered once, not every step.
     waiting: Option<(String, Prepared)>,
+    /// The worker's count of generations not started yet ([`Engine::watch_queue`]).
+    queued: Option<Arc<AtomicUsize>>,
 }
 
 /// Model-id suffix that selects the abliterated mode of the same weights.
@@ -909,7 +1222,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
     /// it on the inference-owner thread (see [`EngineBackend::spawn_graph`]).
     pub fn load_graph(
         tokenizer_path: impl AsRef<Path>,
-        make_graph: impl FnOnce() -> Result<G, tachyon_core::Error>,
+        mut make_graph: impl FnMut() -> Result<G, tachyon_core::Error>,
     ) -> Result<Self, BackendError> {
         let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(map_core)?;
         let graph = make_graph().map_err(map_core)?;
@@ -942,9 +1255,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
 }
 
 #[cfg(feature = "mlx")]
-/// A ZAYA engine: ZAYA chat shape, the checkpoint's end-of-turn ids, and the
-/// model card's sampling (temperature 0.6, top-p 0.95) unless
-/// `TACHYON_SAMPLING_DEFAULTS` says otherwise.
+/// A ZAYA engine on the MLX graph: see [`zaya_engine`].
 pub fn load_zaya(
     model_dir: &Path,
     tokenizer_path: &Path,
@@ -953,7 +1264,22 @@ pub fn load_zaya(
     let opts = tachyon_engine::zaya::load_options().map_err(map_core)?;
     let graph = tachyon_engine::zaya::ZayaGraph::load(model_dir, &opts).map_err(map_core)?;
     let eos = graph.eos_token_ids().to_vec();
-    let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(TemplateFamily::Zaya, eos);
+    zaya_engine(graph, tokenizer, eos)
+}
+
+#[cfg(any(feature = "mlx", feature = "torch"))]
+/// A ZAYA engine: ZAYA chat shape, the checkpoint's end-of-turn ids, and the
+/// model card's sampling (temperature 0.6, top-p 0.95) unless
+/// `TACHYON_SAMPLING_DEFAULTS` says otherwise.
+fn zaya_engine<G: DecodeGraph + Introspect + 'static>(
+    graph: G,
+    tokenizer: Tokenizer,
+    eos: Vec<u32>,
+) -> Result<GraphEngine<G>, BackendError> {
+    // The chat shape comes from the family registry, not a second constant.
+    let template =
+        tachyon_model::family::of(tachyon_core::architecture::Architecture::Zaya).template;
+    let mut engine = GraphEngine::new(graph, tokenizer).with_chat_family(template, eos);
     let defaults = env_json(SAMPLING_DEFAULTS_ENV)?
         .unwrap_or_else(|| json!({"temperature": 0.6, "top_p": 0.95}));
     engine = engine
@@ -1012,6 +1338,7 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             batch: BatchConfig::from_env(),
             held: Vec::new(),
             waiting: None,
+            queued: None,
         }
     }
 
@@ -1187,8 +1514,28 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
         req: GenerateRequest,
         emit: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(), BackendError> {
+        self.generate_alone(req, emit, false).map(|_| ())
+    }
+
+    /// Generations queued behind the one running ([`Engine::watch_queue`]).
+    fn queued(&self) -> usize {
+        self.queued.as_ref().map_or(0, |p| p.load(Ordering::SeqCst))
+    }
+
+    /// [`Self::generate`]. With `may_yield`, a drafting request that could
+    /// batch parks as soon as another generation waits, after the step in
+    /// hand, and comes back to be held: drafting serves one request, a batch
+    /// serves them all.
+    fn generate_alone(
+        &mut self,
+        req: GenerateRequest,
+        emit: &mut dyn FnMut(Delta) -> bool,
+        may_yield: bool,
+    ) -> Result<Option<Live>, BackendError> {
+        let may_yield =
+            may_yield && self.batch.is_some() && self.graph.drafts() && self.batchable(&req);
         let Some(mut live) = self.begin(req, emit, None)? else {
-            return Ok(());
+            return Ok(None);
         };
         while let Next::Feed {
             token,
@@ -1227,8 +1574,13 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             let step_t = graph_t0.elapsed();
             live.graph_time += step_t;
             self.nice_step(step_t);
+            if may_yield && self.queued() > 0 {
+                live.parked = Some(self.graph.park().map_err(map_core)?);
+                return Ok(Some(live));
+            }
         }
-        self.finish(live, emit)
+        self.finish(live, emit)?;
+        Ok(None)
     }
 
     /// Nice mode after one decode step of `elapsed`: shed memory when due,
@@ -1610,14 +1962,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
                 false
             };
             if applied {
-                eprintln!(
+                crate::crash::log(format_args!(
                     "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), escalating to presence_penalty={presence} frequency_penalty={frequency}",
                     local_timestamp(),
                     live.req.request_id,
                     live.reasoning_tokens,
                     g.fraction() * 100.0,
                     g.window()
-                );
+                ));
                 self.counters.loop_escalated += 1;
                 live.loop_escalated_at = Some(live.reasoning_tokens);
             } else {
@@ -1625,14 +1977,14 @@ impl<G: DecodeGraph + Introspect + 'static> GraphEngine<G> {
             }
         }
         if looping && let Some(g) = &live.guard {
-            eprintln!(
+            crate::crash::log(format_args!(
                 "{} tachyon: reasoning loop id={} after {} tokens (seen {:.0}% of the last {}), closing reasoning",
                 local_timestamp(),
                 live.req.request_id,
                 live.reasoning_tokens,
                 g.fraction() * 100.0,
                 g.window()
-            );
+            ));
             self.counters.loop_closed += 1;
             live.loop_closed_at = Some(live.reasoning_tokens);
         }
@@ -2080,11 +2432,44 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
             .map_err(BackendError::Internal)
     }
 
+    fn run_alone(
+        &mut self,
+        request: EngineRequest,
+        slot: &mut Option<Sink>,
+    ) -> Result<(), BackendError> {
+        let mut sink = slot.take().expect("run_alone needs the request's sink");
+        let ran = self.generate_alone(request, &mut |delta| sink.emit(delta), true);
+        match ran {
+            Ok(Some(live)) => {
+                self.held.push(Held { live, sink });
+                Ok(())
+            }
+            Ok(None) => {
+                *slot = Some(sink);
+                Ok(())
+            }
+            Err(err) => {
+                *slot = Some(sink);
+                Err(err)
+            }
+        }
+    }
+
+    fn watch_queue(&mut self, pending: Arc<AtomicUsize>) {
+        self.queued = Some(pending);
+    }
+
     fn admit(&mut self, request: EngineRequest, sink: Sink) -> Admission {
         let Some(cfg) = self.batch else {
             return Admission::Alone(request, sink);
         };
         if !self.batchable(&request) {
+            return Admission::Alone(request, sink);
+        }
+        // A drafting graph serves a lone request alone, with its rounds; the
+        // request joins a batch only beside held requests or others queued
+        // (`queued` still counts this one).
+        if self.graph.drafts() && self.held.is_empty() && self.queued() <= 1 {
             return Admission::Alone(request, sink);
         }
         if self.held.len() >= cfg.max {
@@ -2183,11 +2568,11 @@ impl<G: DecodeGraph + Introspect + 'static> Engine for GraphEngine<G> {
             }
             Err(err) => {
                 let err = map_core(err);
-                eprintln!(
+                crate::crash::log(format_args!(
                     "{} tachyon: batched step of {} requests failed: {err:?}",
                     local_timestamp(),
                     stepping.len()
-                );
+                ));
                 for mut h in stepping {
                     if let Some(id) = h.live.parked {
                         self.graph.release(id);
@@ -2426,7 +2811,7 @@ fn prefix_fields(
         return ("none", "other", 0);
     }
     let line = report.log_line(ttft_ms, decode_ms_per_tok, output_tokens, finish);
-    eprintln!("{} {line} {extra}", local_timestamp());
+    crate::crash::log(format_args!("{} {line} {extra}", local_timestamp()));
     (
         report.hit_kind.as_str(),
         report.verdict.reason.as_str(),

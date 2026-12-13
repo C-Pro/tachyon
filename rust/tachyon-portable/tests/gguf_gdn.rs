@@ -36,7 +36,7 @@ fn check_backend(backend: &str) -> Vec<Vec<f32>> {
     let mut scores = Vec::new();
     let dir = tachyon_model::default_checkpoint_dir();
     let mut graph = PortableGraph::load(&dir, backend).unwrap();
-    assert_eq!(graph.config().quant.mode, "gguf");
+    assert_eq!(graph.shape().family, "qwen4");
     let prompt = [
         248045, 846, 198, 3710, 369, 220, 17, 10, 17, 30, 248046, 198, 248045, 74455, 198, 248068,
     ];

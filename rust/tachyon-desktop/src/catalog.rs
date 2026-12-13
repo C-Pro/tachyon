@@ -1,4 +1,10 @@
-use crate::config::{Config, expand_home};
+// The desktop is a separate workspace with an older MSRV than tachyon-core.
+#[path = "../../tachyon-core/src/architecture.rs"]
+pub mod architecture;
+
+use crate::config::{Config, Profile, expand_home};
+use crate::settings;
+use architecture::Architecture;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -152,18 +158,58 @@ pub fn status(kind: Kind, dir: &Path) -> Status {
 
 /// Architecture names from a checkpoint's `config.json`.
 pub fn architectures(dir: &Path) -> Vec<String> {
-    std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["architectures"].as_array().cloned())
+    read_config(dir)
+        .map(|v| architecture::names(&v).map(String::from).collect())
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect()
 }
 
-pub fn supported_architecture(archs: &[String]) -> bool {
-    archs.iter().any(|a| a.starts_with("Qwen4Moe"))
+pub fn read_config(dir: &Path) -> Result<serde_json::Value, String> {
+    let path = dir.join("config.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn supported(profile: &Profile) -> Vec<Architecture> {
+    use architecture::{Backend, serving};
+    match settings::value(profile, "--backend").unwrap_or(settings::DEFAULT_BACKEND) {
+        "mlx" if settings::mesh_workers(profile).is_empty() => serving(Backend::Mlx),
+        "mlx" => serving(Backend::Mesh),
+        "cpu" => serving(Backend::Portable),
+        // The desktop offers the Qwen4 graph on torch only; the CLI also
+        // serves ZAYA there (`Backend::Torch`), which the desktop does not
+        // list yet, so it keeps the portable set.
+        "torch" => serving(Backend::Portable),
+        _ => Vec::new(),
+    }
+}
+
+/// The kind and architectures of a repo added by id. The kind is stored, so
+/// it follows what this build can serve in any backend, not the active
+/// profile: switching the backend later must not turn a model into `Other`.
+/// The profile's backend only decides whether the model can be used now.
+pub fn classify(
+    conf: &serde_json::Value,
+    requested: &str,
+) -> Result<(Kind, Vec<String>, bool), String> {
+    let architectures: Vec<String> = architecture::names(conf).map(String::from).collect();
+    let supported = family(
+        &architectures,
+        &architecture::serving(architecture::Backend::Mlx),
+    )
+    .is_some();
+    if requested == "checkpoint" && !supported {
+        architecture::require(conf, &architecture::serving(architecture::Backend::Mlx))?;
+    }
+    let kind = match requested {
+        "auto" if supported => Kind::Checkpoint,
+        "auto" => Kind::Other,
+        k => Kind::parse(k),
+    };
+    Ok((kind, architectures, supported))
+}
+
+pub fn family(archs: &[String], supported: &[Architecture]) -> Option<Architecture> {
+    architecture::identify(archs.iter().map(String::as_str), supported)
 }
 
 /// Room left for the system and the KV cache when the weights are resident.
@@ -377,6 +423,31 @@ mod speed_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_is_classified_by_the_build_not_the_active_backend() {
+        for (class, supported) in [
+            ("Qwen4MoeForCausalLM", true),
+            ("ZayaForCausalLM", true),
+            ("LlamaForCausalLM", false),
+        ] {
+            let conf = serde_json::json!({"architectures": [class]});
+            let (kind, archs, ok) = classify(&conf, "auto").unwrap();
+            assert_eq!(ok, supported, "{class}");
+            assert_eq!(archs, [class]);
+            assert_eq!(
+                kind,
+                if supported {
+                    Kind::Checkpoint
+                } else {
+                    Kind::Other
+                }
+            );
+        }
+        let conf = serde_json::json!({"architectures": ["LlamaForCausalLM"]});
+        assert!(classify(&conf, "checkpoint").is_err());
+        assert_eq!(classify(&conf, "dflash").unwrap().0, Kind::Dflash);
+    }
 
     #[test]
     fn fit_classes() {

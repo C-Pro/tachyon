@@ -117,7 +117,9 @@ impl Tokenizer {
         inner.with_pre_tokenizer(Some(pre));
         inner.with_decoder(Some(ByteLevelDecoder::new(false, true, false)));
         if !special_tokens.is_empty() {
-            inner.add_special_tokens(&special_tokens);
+            inner
+                .add_special_tokens(special_tokens)
+                .map_err(|e| Error::InvalidConfig(format!("gguf: special tokens: {e}")))?;
         }
 
         Ok(Self { inner })

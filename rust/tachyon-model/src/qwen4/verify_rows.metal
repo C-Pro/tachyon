@@ -20,6 +20,40 @@ struct TqVQmv {
 
 // `tq_qmv_rows<K>` of fused.metal for the first `nrows` of K input vectors
 // (the rest read row `nrows - 1` and store nothing).
+// MLX's 4-bit `qdot` of one weight row's block against K input vectors: the
+// codes are loaded and unpacked once, and each vector's value is computed as
+// `qdot` computes it (the same products, summed in the same order), so a
+// vector's bits are those of `qdot`. `add[r]` is `qdot`'s value for vector r.
+template <int K, int values_per_thread>
+METAL_FUNC void tq_qdot4_many(
+    const device uint8_t* w,
+    thread float (&x_thread)[K][values_per_thread],
+    float scale,
+    float bias,
+    thread float (&sum)[K],
+    thread float (&add)[K]) {
+  const device uint16_t* ws = (const device uint16_t*)w;
+  float accum[K];
+  for (int r = 0; r < K; r++) {
+    accum[r] = 0;
+  }
+  for (int i = 0; i < (values_per_thread / 4); i++) {
+    const uint16_t q = ws[i];
+    const float q0 = float(q & 0x000f);
+    const float q1 = float(q & 0x00f0);
+    const float q2 = float(q & 0x0f00);
+    const float q3 = float(q & 0xf000);
+    for (int r = 0; r < K; r++) {
+      accum[r] +=
+          (x_thread[r][4 * i] * q0 + x_thread[r][4 * i + 1] * q1 +
+           x_thread[r][4 * i + 2] * q2 + x_thread[r][4 * i + 3] * q3);
+    }
+  }
+  for (int r = 0; r < K; r++) {
+    add[r] = scale * accum[r] + sum[r] * bias;
+  }
+}
+
 template <int K>
 METAL_FUNC void tq_vqmv_chunk(
     const device uint32_t* w,
@@ -74,9 +108,10 @@ METAL_FUNC void tq_vqmv_chunk(
       const device uint8_t* wl = ws + src * in_vec_size_w;
       float s = scales[src * in_vec_size_g];
       float b = biases[src * in_vec_size_g];
+      float add[K];
+      tq_qdot4_many<K, values_per_thread>(wl, x_thread, s, b, sum, add);
       for (int r = 0; r < K; r++) {
-        result[r][row] +=
-            qdot<float, values_per_thread, bits>(wl, x_thread[r], s, b, sum[r]);
+        result[r][row] += add[r];
       }
     }
     ws += block_size * bytes_per_pack / pack_factor;
@@ -155,9 +190,10 @@ METAL_FUNC void tq_vrows4(
       const device uint8_t* wl = ws + row * in_vec_size_w;
       float s = scales[row * in_vec_size_g];
       float b = biases[row * in_vec_size_g];
+      float add[K];
+      tq_qdot4_many<K, values_per_thread>(wl, x_thread, s, b, sum, add);
       for (int r = 0; r < K; r++) {
-        result[r * 4 + row] +=
-            qdot<float, values_per_thread, bits>(wl, x_thread[r], s, b, sum[r]);
+        result[r * 4 + row] += add[r];
       }
     }
     ws += block_size * bytes_per_pack / pack_factor;
@@ -290,12 +326,12 @@ struct TqVMix {
   const int pos1 = pos0 + (npos > 1 ? 1 : 0);
 
   const int k = int(simd_gid) * block_size;
-  thread float xa[values_per_thread];
-  thread float xb[values_per_thread];
-  float sa = load_vector<bfloat16_t, float, values_per_thread, 4>(
-      x + size_t(pos0) * in_vec_size + k + simd_lid * values_per_thread, xa);
-  float sb = load_vector<bfloat16_t, float, values_per_thread, 4>(
-      x + size_t(pos1) * in_vec_size + k + simd_lid * values_per_thread, xb);
+  thread float xab[2][values_per_thread];
+  float sab[2];
+  sab[0] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+      x + size_t(pos0) * in_vec_size + k + simd_lid * values_per_thread, xab[0]);
+  sab[1] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+      x + size_t(pos1) * in_vec_size + k + simd_lid * values_per_thread, xab[1]);
   for (int row = 0; row < R; row++) {
     const int src = out_row + min(row, last_row);
     const device uint8_t* wl =
@@ -303,10 +339,10 @@ struct TqVMix {
     const int group = src * row_g + k / 64 + simd_lid / 4;
     float s = scales[group];
     float b = biases[group];
-    parts[(simd_gid * SIMD_SIZE + simd_lid) * R + row] =
-        qdot<float, values_per_thread, 4>(wl, xa, s, b, sa);
-    parts[half_parts + (simd_gid * SIMD_SIZE + simd_lid) * R + row] =
-        qdot<float, values_per_thread, 4>(wl, xb, s, b, sb);
+    float add[2];
+    tq_qdot4_many<2, values_per_thread>(wl, xab, s, b, sab, add);
+    parts[(simd_gid * SIMD_SIZE + simd_lid) * R + row] = add[0];
+    parts[half_parts + (simd_gid * SIMD_SIZE + simd_lid) * R + row] = add[1];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -356,28 +392,35 @@ struct TqVMix {
   const int row_w = p.lowrank / 2;
   const int row_g = p.lowrank / 64;
 
+  const int npos = min(4, p.positions - int(tid.x) * 4);
+  thread float x_thread[4][values_per_thread];
+  float sum[4];
   for (int j = 0; j < 4; j++) {
-    const int pos = int(tid.x) * 4 + j;
-    if (pos >= p.positions) {
-      break;
-    }
-    const device bfloat16_t* lowp = low + pos * p.lowrank;
-    const device bfloat16_t* normp = normed + pos * p.streams * p.hidden;
-    thread float x_thread[values_per_thread];
-    float sum = load_vector<bfloat16_t, float, values_per_thread, 4>(
-        lowp + simd_lid * values_per_thread, x_thread);
-    thread float result[R];
-    for (int r = 0; r < R; r++) {
-      const int src = (r % 4) * p.hidden + min(col0 + r / 4, p.hidden - 1);
-      const device uint8_t* wl =
-          (const device uint8_t*)w + src * row_w + simd_lid * 4;
-      const int group = src * row_g + simd_lid / 8;
-      float s = scales[group];
-      float b = biases[group];
+    const int pos = int(tid.x) * 4 + min(j, npos - 1);
+    sum[j] = load_vector<bfloat16_t, float, values_per_thread, 4>(
+        low + pos * p.lowrank + simd_lid * values_per_thread, x_thread[j]);
+  }
+  thread float results[4][R];
+  for (int r = 0; r < R; r++) {
+    const int src = (r % 4) * p.hidden + min(col0 + r / 4, p.hidden - 1);
+    const device uint8_t* wl =
+        (const device uint8_t*)w + src * row_w + simd_lid * 4;
+    const int group = src * row_g + simd_lid / 8;
+    float s = scales[group];
+    float b = biases[group];
+    float add[4];
+    tq_qdot4_many<4, values_per_thread>(wl, x_thread, s, b, sum, add);
+    for (int j = 0; j < 4; j++) {
       float acc = 0;
-      acc += qdot<float, values_per_thread, 4>(wl, x_thread, s, b, sum);
-      result[r] = simd_sum(acc);
+      acc += add[j];
+      results[j][r] = simd_sum(acc);
     }
+  }
+
+  for (int j = 0; j < npos; j++) {
+    const int pos = int(tid.x) * 4 + j;
+    const device bfloat16_t* normp = normed + pos * p.streams * p.hidden;
+    thread float* result = results[j];
 
     const int lane = min(int(simd_lid), R - 1);
     const int col = min(col0 + lane / 4, p.hidden - 1);
@@ -399,13 +442,164 @@ struct TqVMix {
   }
 }
 
+#include <metal_simdgroup_matrix>
+
+// Inexact multi-row kernels (TACHYON_VERIFY_EXACT=0). A simdgroup multiplies
+// an 8-row weight tile by the 8 positions with simdgroup matrices, so each
+// weight is unpacked once for all positions instead of once per position;
+// the reduction order differs from the one-row kernels.
+//
+// Fragment layout of an 8x8 simdgroup matrix: lane `l` holds (fm, fn) and
+// (fm, fn + 1). The 32 inputs of a step `base` are permuted so a lane's weight
+// operand is one packed word: in multiply `t` (0..3) the inner index
+// kk = 2q + r stands for input base + 8q + 2t + r.
+struct TqFrag {
+  short fm;
+  short fn;
+};
+
+METAL_FUNC TqFrag tq_frag(uint lane) {
+  const short qid = short(lane / 4);
+  return TqFrag{short((qid & 4) + ((lane / 2) % 4)), short((qid & 2) * 2 + (lane % 2) * 2)};
+}
+
+// C[8 rows x 8 positions] += W[row][k0 .. k1] . X[pos][k0 .. k1]^T for the
+// lane's weight row `row` (4-bit affine, groups of 64, bf16 scales and
+// biases) and the inputs `x + pos * x_stride`, pos clamped to `npos - 1`.
+METAL_FUNC void tq_mma_rows(
+    thread simdgroup_matrix<float, 8, 8>& C,
+    const device uint32_t* w,
+    const device bfloat16_t* scales,
+    const device bfloat16_t* biases,
+    int row,
+    int in_size,
+    const device bfloat16_t* x,
+    int x_stride,
+    int npos,
+    int k0,
+    int k1,
+    TqFrag f) {
+  const device uint32_t* wr = w + size_t(row) * (in_size / 8);
+  const device bfloat16_t* sr = scales + size_t(row) * (in_size / 64);
+  const device bfloat16_t* br = biases + size_t(row) * (in_size / 64);
+  const device bfloat16_t* xa = x + size_t(min(int(f.fn), npos - 1)) * x_stride;
+  const device bfloat16_t* xb = x + size_t(min(int(f.fn) + 1, npos - 1)) * x_stride;
+  const int q_a = f.fn / 2;
+  const int off_b = 8 * (f.fm / 2) + f.fm % 2;
+  simdgroup_matrix<float, 8, 8> A;
+  simdgroup_matrix<float, 8, 8> B;
+  for (int base = k0; base < k1; base += 32) {
+    const uint32_t word = wr[(base + 8 * q_a) / 8];
+    const float s = sr[base / 64];
+    const float b = br[base / 64];
+    for (int t = 0; t < 4; t++) {
+      A.thread_elements()[0] = s * float((word >> (8 * t)) & 0xfu) + b;
+      A.thread_elements()[1] = s * float((word >> (8 * t + 4)) & 0xfu) + b;
+      B.thread_elements()[0] = float(xa[base + off_b + 2 * t]);
+      B.thread_elements()[1] = float(xb[base + off_b + 2 * t]);
+      simdgroup_multiply_accumulate(C, A, B, C);
+    }
+  }
+}
+
+MLX_MTL_CONST int TQ_MIX_SPLIT = 16;
+
+// `tachyon_v_mix_down` for all positions (at most 8): threadgroup `tid.x`
+// owns 8 output rows, its 16 simdgroups split the input.
+[[kernel]] void tachyon_v_mix_down_mma(
+    const device uint32_t* w [[buffer(0)]],
+    const device bfloat16_t* scales [[buffer(1)]],
+    const device bfloat16_t* biases [[buffer(2)]],
+    const device bfloat16_t* x [[buffer(3)]],
+    device bfloat16_t* low [[buffer(4)]],
+    device bfloat16_t* inject [[buffer(5)]],
+    constant TqVMix& p [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[TQ_MIX_SPLIT * 64];
+  const int in_size = p.hidden * p.streams;
+  const TqFrag f = tq_frag(simd_lid);
+  const int row = min(int(tid.x) * 8 + f.fm, p.rows - 1);
+  const int span = in_size / TQ_MIX_SPLIT;
+  simdgroup_matrix<float, 8, 8> C = simdgroup_matrix<float, 8, 8>(0);
+  tq_mma_rows(C, w, scales, biases, row, in_size, x, in_size, p.positions,
+              int(simd_gid) * span, int(simd_gid + 1) * span, f);
+  parts[simd_gid * 64 + f.fm * 8 + f.fn] = C.thread_elements()[0];
+  parts[simd_gid * 64 + f.fm * 8 + f.fn + 1] = C.thread_elements()[1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid >= 64) {
+    return;
+  }
+  const int at = int(tid.x) * 8 + int(lid) / 8;
+  const int pos = int(lid) % 8;
+  if (at >= p.rows || pos >= p.positions) {
+    return;
+  }
+  float acc = 0;
+  for (int g = 0; g < TQ_MIX_SPLIT; g++) {
+    acc += parts[g * 64 + int(lid)];
+  }
+  const bfloat16_t streams = static_cast<bfloat16_t>(float(p.streams));
+  const bfloat16_t d = static_cast<bfloat16_t>(acc) / streams;
+  const bfloat16_t g = Sigmoid()(d);
+  if (at < p.lowrank) {
+    low[pos * p.lowrank + at] = d * g;
+  } else {
+    inject[pos * (p.rows - p.lowrank) + at - p.lowrank] = g * bfloat16_t(2.0f);
+  }
+}
+
+// `tachyon_v_mix_up` for all positions (at most 8, 4 streams): simdgroup
+// `simd_gid` of threadgroup `tid.x` owns columns c0, c0 + 1, its tile rows
+// fm = s + 4 i being stream s of column c0 + i.
+[[kernel]] void tachyon_v_mix_up_mma(
+    const device uint32_t* w [[buffer(0)]],
+    const device bfloat16_t* scales [[buffer(1)]],
+    const device bfloat16_t* biases [[buffer(2)]],
+    const device bfloat16_t* low [[buffer(3)]],
+    const device bfloat16_t* normed [[buffer(4)]],
+    device bfloat16_t* mixed [[buffer(5)]],
+    constant TqVMix& p [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[4 * 64];
+  const TqFrag f = tq_frag(simd_lid);
+  const int c0 = (int(tid.x) * 4 + int(simd_gid)) * 2;
+  const int row = (f.fm % 4) * p.hidden + min(c0 + f.fm / 4, p.hidden - 1);
+  simdgroup_matrix<float, 8, 8> C = simdgroup_matrix<float, 8, 8>(0);
+  tq_mma_rows(C, w, scales, biases, row, p.lowrank, low, p.lowrank, p.positions, 0, p.lowrank, f);
+  threadgroup float* mine = parts + simd_gid * 64;
+  mine[f.fm * 8 + f.fn] = C.thread_elements()[0];
+  mine[f.fm * 8 + f.fn + 1] = C.thread_elements()[1];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_lid >= 16) {
+    return;
+  }
+  const int i = int(simd_lid) / 8;
+  const int pos = int(simd_lid) % 8;
+  const int col = c0 + i;
+  if (col >= p.hidden || pos >= p.positions) {
+    return;
+  }
+  const device bfloat16_t* np = normed + size_t(pos) * p.streams * p.hidden;
+  bfloat16_t total = bfloat16_t(0.0f);
+  for (int s = 0; s < 4; s++) {
+    const bfloat16_t u = static_cast<bfloat16_t>(mine[(s + 4 * i) * 8 + pos]);
+    const bfloat16_t part = Sigmoid()(u) * np[s * p.hidden + col] + bfloat16_t(0.0f);
+    total = s == 0 ? part : part + total;
+  }
+  mixed[pos * p.hidden + col] = total * bfloat16_t(0.25f);
+}
+
 struct TqVMoe {
   int hidden;
   int inner;
   int experts;
   int top_k;
   int tokens;
-  int cap;
 };
 
 // `tachyon_moe_route2` for the rows `TQ_KC * tid.y ..`: the f32 router logits
@@ -481,18 +675,16 @@ struct TqVMoe {
 // has every token.
 [[kernel]] void tachyon_v_moe_group(
     const device uint32_t* idx [[buffer(0)]],
-    device uint32_t* offsets [[buffer(1)]],
-    device uint32_t* members [[buffer(2)]],
-    device uint32_t* active [[buffer(3)]],
-    constant TqVMoe& p [[buffer(4)]],
+    device uint32_t* members [[buffer(1)]],
+    device uint32_t* slot_expert [[buffer(2)]],
+    constant TqVMoe& p [[buffer(3)]],
     uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint threads [[threads_per_threadgroup]]) {
   threadgroup atomic_uint count[TQ_EXPERTS];
-  threadgroup uint start[TQ_EXPERTS + 2];
+  threadgroup uint start[TQ_EXPERTS + 1];
   threadgroup uint sums_c[32];
-  threadgroup uint sums_f[32];
   const uint rows = uint(p.tokens * p.top_k);
   for (uint e = lid; e < uint(TQ_EXPERTS); e += threads) {
     atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
@@ -503,49 +695,36 @@ struct TqVMoe {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   {
-    // Exclusive scans of the counts (member offsets) and of the non-empty
-    // flags (the active list), one expert per thread.
+    // Exclusive scan of the counts (member offsets), one expert per thread.
     const uint c = lid < uint(TQ_EXPERTS) ? atomic_load_explicit(&count[lid], memory_order_relaxed) : 0u;
-    const uint fl = c != 0 ? 1u : 0u;
     const uint pc = simd_prefix_exclusive_sum(c);
-    const uint pf = simd_prefix_exclusive_sum(fl);
     if (simd_lid == 31) {
       sums_c[simd_gid] = pc + c;
-      sums_f[simd_gid] = pf + fl;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint base_c = 0;
-    uint base_f = 0;
     for (uint g = 0; g < simd_gid; g++) {
       base_c += sums_c[g];
-      base_f += sums_f[g];
     }
     if (lid < uint(TQ_EXPERTS)) {
       start[lid] = base_c + pc;
-      if (fl != 0) {
-        active[1 + base_f + pf] = lid;
-      }
       atomic_store_explicit(&count[lid], 0u, memory_order_relaxed);
       if (lid == uint(TQ_EXPERTS - 1)) {
-        const uint total = base_c + pc + c;
-        start[TQ_EXPERTS] = total;
-        start[TQ_EXPERTS + 1] = total + uint(p.tokens);
-        active[0] = base_f + pf + fl;
+        start[TQ_EXPERTS] = base_c + pc + c;
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lid; e <= uint(TQ_EXPERTS + 1); e += threads) {
-    offsets[e] = start[e];
-  }
   const uint slots = uint(p.top_k + 1);
   for (uint r = lid; r < rows; r += threads) {
     const uint e = idx[r];
     const uint at = atomic_fetch_add_explicit(&count[e], 1u, memory_order_relaxed);
     members[start[e] + at] = (r / uint(p.top_k)) * slots + r % uint(p.top_k);
+    slot_expert[start[e] + at] = e;
   }
   for (uint t = lid; t < uint(p.tokens); t += threads) {
     members[start[TQ_EXPERTS] + t] = t * slots + uint(p.top_k);
+    slot_expert[start[TQ_EXPERTS] + t] = uint(TQ_EXPERTS);
   }
 }
 
@@ -607,8 +786,8 @@ METAL_FUNC void tq_fast_many(
 
 MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
 
-// Expert `tid.y` of `experts` (the shared expert is `experts`, the shared
-// gate is `experts + 1`): gate and up projections of every member, two gate
+// Member slot `tid.y - 1` (slots are grouped by expert, the shared expert's
+// last; grid row 0 is the shared gate): its gate and up projections, two gate
 // and two up rows per simdgroup as `tachyon_moe_gate_up`.
 [[kernel]] void tachyon_v_moe_gate_up(
     const device uint32_t* gate_w [[buffer(0)]],
@@ -626,13 +805,12 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
     const device uint32_t* mix_w [[buffer(12)]],
     const device bfloat16_t* mix_s [[buffer(13)]],
     const device bfloat16_t* mix_b [[buffer(14)]],
-    const device uint32_t* offsets [[buffer(15)]],
-    const device uint32_t* members [[buffer(16)]],
-    const device uint32_t* active [[buffer(17)]],
-    const device bfloat16_t* x [[buffer(18)]],
-    device bfloat16_t* act [[buffer(19)]],
-    device bfloat16_t* share [[buffer(20)]],
-    constant TqVMoe& p [[buffer(21)]],
+    const device uint32_t* members [[buffer(15)]],
+    const device uint32_t* slot_expert [[buffer(16)]],
+    const device bfloat16_t* x [[buffer(17)]],
+    device bfloat16_t* act [[buffer(18)]],
+    device bfloat16_t* share [[buffer(19)]],
+    constant TqVMoe& p [[buffer(20)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -642,15 +820,18 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
   const int row_g = p.hidden / 64;
   const int pairs = p.inner / R;
   const int slots = p.top_k + 1;
-  // Grid rows `0 .. cap` are the active experts in ascending order, `cap` the
-  // shared expert and `cap + 1` the shared gate.
   uint expert;
-  if (int(tid.y) >= p.cap) {
-    expert = uint(p.experts) + (tid.y - uint(p.cap));
-  } else if (tid.y >= active[0]) {
-    return;
+  uint first = 0;
+  uint last = 0;
+  // One member per threadgroup row: every threadgroup does the same work, and
+  // the slots of one expert are neighbours in dispatch order, so their weight
+  // reads hit the cache.
+  if (tid.y == 0) {
+    expert = uint(p.experts) + 1;
   } else {
-    expert = active[1 + tid.y];
+    first = tid.y - 1;
+    last = first + 1;
+    expert = slot_expert[first];
   }
   if (int(expert) == p.experts + 1) {
     if (tid.x != 0 || simd_gid != 0) {
@@ -675,11 +856,6 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
         }
       }
     }
-    return;
-  }
-  const uint first = offsets[expert];
-  const uint last = offsets[expert + 1];
-  if (first == last) {
     return;
   }
   const int pair = int(tid.x) * 2 + int(simd_gid);
@@ -736,8 +912,8 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
   }
 }
 
-// Down projection of every member of expert `tid.y`, `TQ_MOE_COLS` output
-// columns per simdgroup as `tachyon_moe_down`: `[tokens * (top_k + 1), hidden]`.
+// Down projection of member slot `tid.y`, `TQ_MOE_COLS` output columns per
+// simdgroup as `tachyon_moe_down`: `[tokens * (top_k + 1), hidden]`.
 [[kernel]] void tachyon_v_moe_down(
     const device uint32_t* down_w [[buffer(0)]],
     const device bfloat16_t* down_s [[buffer(1)]],
@@ -745,30 +921,20 @@ MLX_MTL_CONST int TQ_MEMBERS = TQ_MEMB;
     const device uint32_t* sdown_w [[buffer(3)]],
     const device bfloat16_t* sdown_s [[buffer(4)]],
     const device bfloat16_t* sdown_b [[buffer(5)]],
-    const device uint32_t* offsets [[buffer(6)]],
-    const device uint32_t* members [[buffer(7)]],
-    const device uint32_t* active [[buffer(8)]],
-    const device bfloat16_t* act [[buffer(9)]],
-    device bfloat16_t* down [[buffer(10)]],
-    constant TqVMoe& p [[buffer(11)]],
+    const device uint32_t* members [[buffer(6)]],
+    const device uint32_t* slot_expert [[buffer(7)]],
+    const device bfloat16_t* act [[buffer(8)]],
+    device bfloat16_t* down [[buffer(9)]],
+    constant TqVMoe& p [[buffer(10)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int C = TQ_MOE_COLS;
   constexpr int KM = TQ_MEMBERS;
-  uint expert;
-  if (int(tid.y) >= p.cap) {
-    expert = uint(p.experts);
-  } else if (tid.y >= active[0]) {
-    return;
-  } else {
-    expert = active[1 + tid.y];
-  }
-  const uint first = offsets[expert];
-  const uint last = offsets[expert + 1];
-  if (first == last) {
-    return;
-  }
+  // Grid row `m` is member slot `m` alone, as in `tachyon_v_moe_gate_up`.
+  const uint first = tid.y;
+  const uint last = first + 1;
+  const uint expert = slot_expert[first];
   const int row_w = p.inner / 2;
   const int row_g = p.inner / 64;
   const int col0 = (int(tid.x) * 2 + int(simd_gid)) * C;

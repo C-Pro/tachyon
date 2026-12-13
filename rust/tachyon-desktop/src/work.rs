@@ -245,7 +245,7 @@ fn own_memory() -> Option<(u64, u64)> {
 }
 
 /// Available and total bytes of the phone.
-fn phone_memory() -> Option<(u64, u64)> {
+pub(crate) fn phone_memory() -> Option<(u64, u64)> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     Some((kb_field(&s, "MemAvailable:")?, kb_field(&s, "MemTotal:")?))
 }

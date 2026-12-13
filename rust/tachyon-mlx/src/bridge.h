@@ -562,6 +562,7 @@ Status array_broadcast_to(
     rust::Slice<const std::size_t> shape,
     std::unique_ptr<MlxArray>& out);
 
+rust::String graph_census(rust::Slice<const MlxArray* const> outputs);
 Status array_depends(
     rust::Slice<const MlxArray* const> inputs,
     rust::Slice<const MlxArray* const> dependencies,

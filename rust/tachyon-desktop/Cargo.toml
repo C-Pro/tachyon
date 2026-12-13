@@ -17,28 +17,38 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 ondevice = ["dep:tachyon-ggml"]
 npu = ["ondevice", "tachyon-ggml/hexagon"]
+# tachyon's own portable runtime for MLX checkpoints; it shares the chat
+# format and the model screens with the llama.cpp runtime.
+tachyon = ["ondevice", "dep:tachyon-portable", "dep:tachyon-model", "dep:tachyon-engine", "dep:tachyon-core", "dep:rayon"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# macos-private-api: Tachy's window is transparent around the creature.
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "time", "sync", "macros", "net", "rt"] }
-sha2 = "0.10"
-sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
+sha2 = "0.11"
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 dirs = "6"
 mdns-sd = "0.22.1"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 tachyon-ggml = { path = "../tachyon-ggml", optional = true }
+tachyon-portable = { path = "../tachyon-portable", optional = true }
+tachyon-model = { path = "../tachyon-model", optional = true, default-features = false }
+tachyon-engine = { path = "../tachyon-engine", optional = true, default-features = false }
+tachyon-core = { path = "../tachyon-core", optional = true }
+rayon = { version = "1", optional = true }
 flate2 = "1"
 tar = "0.4"
 minisign-verify = "0.2"
 base64 = "0.22"
+rquickjs = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -49,6 +59,16 @@ tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
+# Tachy's ears and voice on the computer (`src/voice_engine.rs`). sherpa-onnx
+# stays at 1.13: 2.0 dropped espeak-ng, which the Piper and Kokoro voices need.
+# Its build downloads the prebuilt static library of that release from GitHub.
+sherpa-onnx = "=1.13.8"
+cpal = "0.18"
+
+# rquickjs ships no prebuilt bindings for Android: bindgen makes them at build
+# time from the NDK's headers (README, "Build the Android app").
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

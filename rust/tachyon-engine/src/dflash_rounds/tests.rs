@@ -427,15 +427,16 @@ fn the_default_policy_is_the_fixed_width_round_behind_the_give_up_guard() {
     };
     assert_eq!(cfg, want);
     let g = GiveUp::default();
-    assert_eq!((g.zero_rounds, g.loss_ratio, g.hold), (12, 1.15, 64));
+    assert_eq!((g.zero_rounds, g.loss_ratio, g.hold), (12, 1.0, 64));
     let run = run_with(next_token, RoundPolicy::new(cfg), 120, |_| 0.0, |_, _| true);
     assert_matches_plain(&run, None, 120);
     assert!(run.target.plains >= g.calibrate, "{}", run.target.plains);
 }
 
 #[test]
-fn only_the_width_and_the_cumulative_cut_are_read() {
+fn the_cumulative_cut_and_the_copy_chain_are_read() {
     let every = |v: &'static str| move |_: &str| Some(v.to_string());
+    // "0.35" is no copy order: only the cut is on.
     let cfg = PolicyConfig::from_lookup(&every("0.35"), 6);
     let want = PolicyConfig {
         conf_cum: Some(0.35),
@@ -444,8 +445,26 @@ fn only_the_width_and_the_cumulative_cut_are_read() {
     };
     assert_eq!(cfg, want);
     let off = PolicyConfig::from_lookup(&every("0"), 6);
-    assert_eq!(off.conf_cum, None);
+    assert_eq!((off.conf_cum, off.copy), (None, None));
     assert_eq!(off.giveup, Some(GiveUp::default()));
+    let copy = PolicyConfig::from_lookup(
+        &|k: &str| (k == "TACHYON_DFLASH_COPY").then(|| " 4 ".to_string()),
+        8,
+    );
+    assert_eq!(copy.copy, Some(CopyConfig::order(4)));
+    assert_eq!(
+        CopyConfig::order(4),
+        CopyConfig {
+            order: 4,
+            min_len: 4,
+            cooldown: 8
+        }
+    );
+    assert_eq!(
+        CopyConfig::order(1).order,
+        2,
+        "a one-token key is too short"
+    );
 }
 
 #[test]
@@ -581,10 +600,10 @@ fn a_per_token_cost_above_plain_gives_up_and_a_cheap_one_does_not() {
         assert_eq!(p.begin(1), Plan::Plain);
         p.after_plain(0.020);
     }
-    // 3 tokens per 0.060 s round is 20 ms a token: not slower than plain.
+    // 3 tokens per 0.057 s round is 19 ms a token: cheaper than plain.
     for _ in 0..40 {
         assert!(matches!(p.begin(1), Plan::Round { .. }));
-        p.after_round(&ids, 2, false, 0.060);
+        p.after_round(&ids, 2, false, 0.057);
     }
     assert_eq!(p.counters().holds, 0);
 }
@@ -654,6 +673,32 @@ fn copy_chains_skip_the_draft_when_the_text_repeats() {
 }
 
 #[test]
+fn plain_next_foretells_the_steps_of_a_hold() {
+    let mut p = policy(|c| {
+        let mut g = GiveUp::new(2);
+        g.calibrate = 0;
+        g.hold = 3;
+        c.giveup = Some(g);
+    });
+    p.reset(&[1, 2, 3]);
+    assert!(!p.plain_next());
+    for t in 0..2 {
+        assert!(matches!(p.begin(t), Plan::Round { .. }));
+        p.after_round(&[9], 0, false, 0.01);
+    }
+    // Two rounds without an accepted proposal: a hold of three plain steps,
+    // each foretold, then a round again.
+    let mut plain = 0;
+    while p.plain_next() {
+        assert!(matches!(p.begin(5), Plan::Plain));
+        p.after_plain(0.01);
+        plain += 1;
+    }
+    assert_eq!(plain, 3);
+    assert!(matches!(p.begin(5), Plan::Round { .. }));
+}
+
+#[test]
 fn a_missed_copy_parks_copying_for_the_cooldown() {
     let mut p = policy(|c| {
         c.copy = Some(CopyConfig {
@@ -698,4 +743,52 @@ fn short_copies_are_not_worth_a_verification() {
         panic!()
     };
     assert!(copy.is_none(), "one token follows the earlier 5 6");
+}
+
+/// Plain plans from `begin` until the first round plan, each timed at `plain`
+/// seconds.
+fn plain_run(p: &mut RoundPolicy, plain: f64) -> usize {
+    let mut n = 0;
+    while p.begin(1) == Plan::Plain {
+        p.after_plain(plain);
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn slow_rounds_that_accept_double_the_hold_and_a_paying_window_resets_it() {
+    let mut p = RoundPolicy::new(PolicyConfig {
+        giveup: Some(GiveUp {
+            zero_rounds: 12,
+            loss_ratio: 1.0,
+            min_rounds: 2,
+            hold: 4,
+            max_hold: 64,
+            calibrate: 1,
+        }),
+        ..PolicyConfig::fixed(4)
+    });
+    p.reset(&[1, 2, 3]);
+    assert_eq!(plain_run(&mut p, 1.0), 1, "calibration step");
+    // Two rounds of 2 tokens in 3 s: 1.5 s a token against 1 s plain.
+    let slow = |p: &mut RoundPolicy| p.after_round(&[7, 7, 7], 1, false, 3.0);
+    slow(&mut p);
+    assert_eq!(plain_run(&mut p, 1.0), 0, "one round is no window");
+    slow(&mut p);
+    assert_eq!(plain_run(&mut p, 1.0), 4);
+    // The probe accepts tokens but stays slow: the hold doubles.
+    slow(&mut p);
+    assert_eq!(plain_run(&mut p, 1.0), 0);
+    slow(&mut p);
+    assert_eq!(plain_run(&mut p, 1.0), 8);
+    // A window that pays for itself (4 tokens in 2 s) resets the hold.
+    let fast = |p: &mut RoundPolicy| p.after_round(&[7, 7, 7], 3, false, 2.0);
+    fast(&mut p);
+    fast(&mut p);
+    assert_eq!(plain_run(&mut p, 1.0), 0);
+    for _ in 0..6 {
+        slow(&mut p);
+    }
+    assert_eq!(plain_run(&mut p, 1.0), 4, "back to the first hold");
 }
