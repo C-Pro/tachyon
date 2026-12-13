@@ -493,6 +493,11 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
     restate()
   }
 
+  /** Dictation in the app has the microphone: Tachy stops listening until it is done. */
+  fun pauseEars(on: Boolean) {
+    if (::voice.isInitialized) voice.pause(on)
+  }
+
   /** The voices downloaded and chosen in the app (`src/voice.rs`), from `voiceSet`. */
   fun voiceSet(engine: JSONObject) {
     voice.configure(engine)
@@ -541,6 +546,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   override fun speaking(on: Boolean) {
     speaking = on
     restate()
+  }
+
+  override fun mouth(level: Float) {
+    if (::bubble.isInitialized) bubble.voiceLevel = level
   }
 
   override fun alwaysOff() {

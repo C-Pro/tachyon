@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -52,6 +54,12 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     fun said(text: String)
     fun failed(why: String)
     fun speaking(on: Boolean)
+
+    /**
+     * How loud the voice is that plays now, 0 to 1, while it is heard; negative while the phone's own
+     * voice reads, whose loudness is not known; 0 when it stops. The mouth follows it.
+     */
+    fun mouth(level: Float) {}
 
     /** Listening all the time stopped by itself, after a failure. */
     fun alwaysOff()
@@ -277,12 +285,24 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     syncAlways()
   }
 
+  /** Someone else in the app has the microphone for a while (dictation): listening all the time waits. */
+  private var paused = false
+
+  fun pause(on: Boolean) {
+    paused = on
+    if (on) {
+      if (mic != null && !oneShot) endMic(cancel = true)
+    } else {
+      syncAlways()
+    }
+  }
+
   private fun syncAlways() {
     if (!always) {
       if (mic != null && !oneShot) endMic(cancel = true)
       return
     }
-    if (mic != null) return
+    if (paused || mic != null) return
     if (!mayListen()) return to.failed(NO_MIC)
     if (!hasEars) return to.failed(NO_EARS)
     startMic(once = false)
@@ -513,8 +533,24 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     }
   }
 
+  // Held while Tachy speaks: without it Android may silence and stop a voice from the background.
+  private val focus: AudioFocusRequest? = if (Build.VERSION.SDK_INT >= 26) {
+    AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_ASSISTANT)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+      )
+      .build()
+  } else null
+
   private fun setTalking(on: Boolean) {
     talking = on
+    val am = ctx.getSystemService(AudioManager::class.java)
+    if (focus != null && am != null && Build.VERSION.SDK_INT >= 26) {
+      if (on) am.requestAudioFocus(focus) else am.abandonAudioFocusRequest(focus)
+    }
     to.speaking(on)
   }
 
@@ -583,7 +619,10 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
   }
 
   private val progress = object : UtteranceProgressListener() {
-    override fun onStart(utteranceId: String?) {}
+    override fun onStart(utteranceId: String?) {
+      // The phone's voice starts this sentence now, not when it was queued.
+      main.post { to.mouth(-1f) }
+    }
 
     override fun onDone(utteranceId: String?) {
       main.post { finished() }
@@ -600,6 +639,7 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
   }
 
   private fun finished() {
+    to.mouth(0f)
     if (pending == 0) return
     if (--pending == 0) setTalking(false)
   }
@@ -631,11 +671,15 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     return Mouth(f("id"), OfflineTts(null, OfflineTtsConfig(model = model)), c.optInt("speaker", 0))
   }
 
+  /** The phone stopped the track that played a sentence. */
+  private class Stopped : Exception("Android stopped Tachy's voice; it reads again with the next answer.")
+
   private fun sayWithVoice(c: JSONObject, text: String) {
     val r = round.get()
     if (pending++ == 0) setTalking(true)
     speakRun.execute {
       var why: String? = null
+      var stopped = false
       if (round.get() == r) {
         why = try {
           val m = mouth?.takeIf { it.id == c.optString("id") } ?: run {
@@ -646,19 +690,33 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
           val a = m.tts.generateWithConfig(text, GenerationConfig(sid = m.sid, speed = 1f))
           play(a.samples, a.sampleRate, r)
           null
+        } catch (e: Stopped) {
+          stopped = true
+          e.message
         } catch (e: Throwable) {
           "The speaking voice failed (${e.message})."
         }
       }
       main.post {
         if (why != null) to.failed(why)
-        if (round.get() == r) finished()
+        // The rest of the answer would stop the same way, each after waiting for it.
+        if (stopped) hush() else if (round.get() == r) finished()
       }
     }
   }
 
-  /** Plays [pcm] until it ends or a newer round starts; runs on [speakRun]. */
+  /**
+   * Plays [pcm] until it ends or a newer round starts; runs on [speakRun]. A track the phone stops
+   * is replaced once, from where it stood.
+   */
   private fun play(pcm: FloatArray, rate: Int, r: Int) {
+    var from = 0
+    repeat(2) { from = playTrack(pcm, from, rate, r) ?: return }
+    throw Stopped()
+  }
+
+  /** Plays [pcm] from [from] on a new track: null once done, or where it stood when it stopped. */
+  private fun playTrack(pcm: FloatArray, from: Int, rate: Int, r: Int): Int? {
     val usage = if (Build.VERSION.SDK_INT >= 26) AudioAttributes.USAGE_ASSISTANT else AudioAttributes.USAGE_MEDIA
     val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
     val track = AudioTrack.Builder()
@@ -675,17 +733,72 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
       .setTransferMode(AudioTrack.MODE_STREAM)
       .setBufferSizeInBytes(maxOf(min, rate * 4 / 2))
       .build()
+    val left = pcm.size - from
+    // The loudness where the track plays now: what is written runs up to half a second ahead.
+    val near = rate / 20
+    var shown = 0L
+    fun showMouth() {
+      val now = System.nanoTime()
+      if (now - shown < 40_000_000L) return
+      shown = now
+      val head = from + track.playbackHeadPosition.coerceIn(0, left)
+      val start = maxOf(from, head - near)
+      var sum = 0f
+      for (i in start until head) sum += pcm[i] * pcm[i]
+      val level = if (head > start) (sqrt(sum / (head - start)) * 5f).coerceIn(0f, 1f) else 0f
+      post { to.mouth(level) }
+    }
+    // The phone can stop a track (its audio policy, another app): a play head that stands still is
+    // started once more, then left, instead of being waited on for good.
+    var head = -1
+    var still = System.nanoTime()
+    var restarted = false
+    fun stalled(): Boolean {
+      val h = track.playbackHeadPosition
+      val now = System.nanoTime()
+      if (h != head) {
+        head = h
+        still = now
+        return false
+      }
+      if (now - still > 1_000_000_000L && !restarted) {
+        restarted = true
+        track.play()
+      }
+      return now - still > 2_000_000_000L
+    }
+    val reached = { from + track.playbackHeadPosition.coerceIn(0, left) }
     try {
       track.play()
       var at = 0
-      while (at < pcm.size && round.get() == r) {
-        val n = track.write(pcm, at, minOf(4096, pcm.size - at), AudioTrack.WRITE_BLOCKING)
+      while (at < left && round.get() == r) {
+        val n = track.write(pcm, from + at, minOf(1024, left - at), AudioTrack.WRITE_NON_BLOCKING)
+        if (n < 0) break
+        if (n == 0) {
+          if (stalled()) return reached()
+          Thread.sleep(10)
+        } else {
+          at += n
+        }
+        showMouth()
+      }
+      // A track starts once its buffer is full: silence after a short phrase fills it.
+      val quiet = FloatArray(track.bufferSizeInFrames)
+      var q = 0
+      while (q < quiet.size) {
+        val n = track.write(quiet, q, quiet.size - q, AudioTrack.WRITE_NON_BLOCKING)
         if (n <= 0) break
-        at += n
+        q += n
       }
       // The last samples are still in the track's buffer.
-      while (round.get() == r && track.playbackHeadPosition < at) Thread.sleep(20)
+      while (round.get() == r && track.playbackHeadPosition < at) {
+        if (stalled()) return reached()
+        showMouth()
+        Thread.sleep(20)
+      }
+      return null
     } finally {
+      post { to.mouth(0f) }
       track.pause()
       track.flush()
       track.release()

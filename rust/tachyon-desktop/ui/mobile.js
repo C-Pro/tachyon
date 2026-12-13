@@ -903,6 +903,27 @@
     agentGrow();
     agentSend(text);
   });
+  // Dictation: one phrase into the input, heard by Tachy's ears (`phone_dictate`).
+  const agentMic = $("#agent-mic");
+  let dictating = false;
+  agentMic.addEventListener("click", async () => {
+    if (dictating) { core.invoke("phone_dictate", { action: "stop" }).catch(() => {}); return; }
+    dictating = true;
+    agentMic.classList.add("on");
+    agentMic.setAttribute("aria-pressed", "true");
+    try {
+      const r = await core.invoke("phone_dictate", { action: "start" });
+      const t = ((r && r.text) || "").trim();
+      if (t) {
+        const v = agentInput.value;
+        agentInput.value = v && !/\s$/.test(v) ? `${v} ${t}` : v + t;
+        agentGrow();
+      }
+    } catch (err) { toast(errText(err)); }
+    dictating = false;
+    agentMic.classList.remove("on");
+    agentMic.setAttribute("aria-pressed", "false");
+  });
   function agentGrow() { agentInput.style.height = "auto"; agentInput.style.height = `${Math.min(agentInput.scrollHeight, window.innerHeight * 0.4)}px`; }
   agentInput.addEventListener("input", agentGrow);
   $("#agent-title").addEventListener("click", () => {
@@ -1287,7 +1308,7 @@
   });
 
   /* Tachy's voices (src/voice.rs): a list like the models', by kind. */
-  const V = { state: null, dl: null, armed: "", error: "" };
+  const V = { state: null, dl: null, armed: "", error: "", playing: "" };
   async function voicesRefresh() {
     try { V.state = await core.invoke("voice_state"); } catch { V.state = null; }
     paintVoices();
@@ -1302,6 +1323,7 @@
     else if (v.present) main = v.chosen ? act("In use", "", false, true) : act("Use", "use", true);
     else main = act(partial ? "Resume" : "Download", "download", true, !!V.dl);
     const del = !dl && (v.present || partial) ? act(V.armed === v.id ? "Tap again" : "Delete", "delete", false) : "";
+    const listen = v.sample ? act(V.playing === v.id ? "Stop" : "Listen", "listen", false) : "";
     const have = dl ? dl.have : v.have;
     const bar = dl || partial ? `<div class="progress"><span style="width:${Math.min(100, (have / v.bytes) * 100).toFixed(1)}%"></span></div>` : "";
     const part = `${Math.floor((have / v.bytes) * 100)}% of ${mb(v.bytes)}`;
@@ -1309,7 +1331,7 @@
     return `<div class="model${v.chosen ? " on" : ""}" data-id="${esc(v.id)}" data-kind="${esc(v.kind)}">
       <div class="row"><b>${esc(v.name)}</b><span class="spacer"></span><span class="tags">${tag(v.kind === "listen" ? "Listens" : "Speaks", "accent")}${tag(mb(v.bytes))}${v.chosen ? tag("In use", "ok") : ""}</span></div>
       <small>${esc(v.langs)} - ${esc(v.about)} - license: ${esc(v.license)}</small>${bar}
-      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${del}${main}</div>
+      <div class="row"><span class="faint small">${esc(note)}</span><span class="spacer"></span>${listen}${del}${main}</div>
     </div>`;
   }
   function paintVoices() {
@@ -1322,6 +1344,21 @@
     const speaks = V.state.voices.some((v) => v.kind === "speak" && v.chosen);
     box.innerHTML = V.state.voices.map(voiceRow).join("")
       + (speaks ? `<div class="row"><span class="faint small">Reading answers with a downloaded voice.</span><span class="spacer"></span><button type="button" class="btn small" data-act="system">Use the phone's voice</button></div>` : "");
+  }
+  // A voice's sound (`voice_sample`): its recording, or a phrase it reads.
+  let sampleAudio = null;
+  async function playSample(id) {
+    const was = V.playing;
+    if (sampleAudio) { sampleAudio.pause(); URL.revokeObjectURL(sampleAudio.src); sampleAudio = null; }
+    V.playing = "";
+    if (was === id) return;
+    V.playing = id;
+    paintVoices();
+    const bytes = new Uint8Array(await core.invoke("voice_sample", { id }));
+    const a = new Audio(URL.createObjectURL(new Blob([bytes], { type: bytes[0] === 0x52 ? "audio/wav" : "audio/mpeg" })));
+    sampleAudio = a;
+    a.onended = () => { if (sampleAudio === a) { URL.revokeObjectURL(a.src); sampleAudio = null; V.playing = ""; paintVoices(); } };
+    await a.play();
   }
   $("#voices-list").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-act]");
@@ -1344,6 +1381,10 @@
         try { await core.invoke("voice_download", { id, onEvent: ch }); }
         catch (err) { const t = errText(err); if (!/paused/i.test(t)) V.error = t; }
         V.dl = null;
+      } else if (act === "listen") {
+        try { await playSample(id); } catch (err) { V.playing = ""; V.error = errText(err); }
+        paintVoices();
+        return;
       } else if (act === "pause") await core.invoke("voice_cancel");
       else if (act === "use") await core.invoke("voice_use", { kind: row.dataset.kind, id });
       else if (act === "system") await core.invoke("voice_use", { kind: "speak", id: null });

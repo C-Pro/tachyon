@@ -42,7 +42,8 @@
 
   function renderCreature(v) {
     const state = STATES.includes(v.state) ? v.state : "idle";
-    const cls = "tachy s-" + state + (v.muted ? " is-muted" : "") + (v.news ? " has-news" : "");
+    const cls = "tachy s-" + state + (v.muted ? " is-muted" : "") + (v.news ? " has-news" : "")
+      + (voiced && state === "speaking" ? " voiced" : "");
     if (el.creature.className !== cls) el.creature.className = cls;
     const label = "Tachy, " + state;
     if (el.creature.getAttribute("aria-label") !== label) el.creature.setAttribute("aria-label", label);
@@ -50,6 +51,24 @@
     if (Math.abs(lvl - (renderCreature.lvl || 0)) > 0.02) {
       renderCreature.lvl = lvl;
       el.creature.style.setProperty("--lvl", lvl.toFixed(2));
+    }
+  }
+
+  // The mouth follows the loudness of the voice in the speakers
+  // ("tachy-mouth"): it moves only while the voice is heard, and a quarter
+  // second of quiet closes it into its smile.
+  let voiced = false;
+  let quietAt = 0;
+  let quietTimer = 0;
+  function mouthTo(level) {
+    el.creature.style.setProperty("--mouth", Math.min(1, Math.max(0, level)).toFixed(2));
+    if (level > 0.04) quietAt = performance.now() + 250;
+    clearTimeout(quietTimer);
+    const left = quietAt - performance.now();
+    if (left > 0) quietTimer = setTimeout(() => mouthTo(0), left + 10);
+    if ((left > 0) !== voiced) {
+      voiced = left > 0;
+      if (view) renderCreature(view);
     }
   }
 
@@ -453,6 +472,7 @@
   async function start() {
     if (!tauri) { document.body.classList.add("open"); return; }
     await tauri.event.listen("tachy", (e) => render(e.payload));
+    await tauri.event.listen("tachy-mouth", (e) => mouthTo(+e.payload || 0));
     const before = seq;
     const first = await call("tachy_ready");
     if (seq === before) render(first); // an event that raced ahead is newer than this

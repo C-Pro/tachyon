@@ -24,6 +24,11 @@ pub trait Ear: Send + Sync + 'static {
     fn heard(&self, text: String);
     fn speaking(&self, on: bool);
     fn failed(&self, why: String);
+    /// The held microphone was let go, after the last of what it heard.
+    fn let_go(&self) {}
+    /// How loud the voice in the speakers is now, 0 to 1, many times a
+    /// second while it reads; 0 once it stops. Tachy's mouth follows it.
+    fn mouth(&self, _level: f32) {}
 }
 
 const RATE: i32 = 16_000;
@@ -239,6 +244,11 @@ impl Engine {
         self.sync();
     }
 
+    /// Whether the microphone is open now.
+    pub fn mic_on(&self) -> bool {
+        self.0.mic.lock().unwrap().is_some()
+    }
+
     pub fn can_listen(&self) -> bool {
         !self.0.config.lock().unwrap()["listen"].is_null()
     }
@@ -415,6 +425,9 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
         for text in ears.phrases(&pcm, let_go) {
             s.ear.heard(text);
         }
+        if let_go {
+            s.ear.let_go();
+        }
         let now = ears.vad.detected();
         if now != hearing {
             hearing = now;
@@ -435,6 +448,28 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
     }
 }
 
+/// `pcm` (-1 to 1) as a 16-bit mono WAV file, for a webview to play.
+pub fn wav(pcm: &[f32], rate: u32) -> Vec<u8> {
+    let data = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for x in pcm {
+        out.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
+}
+
 /// Reads the queued lines aloud, one at a time.
 fn speaker(s: Arc<Shared>, rx: mpsc::Receiver<(u64, String)>) {
     while let Ok((round, line)) = rx.recv() {
@@ -447,6 +482,7 @@ fn speaker(s: Arc<Shared>, rx: mpsc::Receiver<(u64, String)>) {
                 Ok(None) => say(&s, &line, round),
                 Err(e) => Err(e),
             };
+            s.ear.mouth(0.0);
             if let Err(e) = out {
                 s.ear.failed(e);
             }
@@ -512,10 +548,22 @@ fn play(s: &Shared, pcm: &[f32], rate: u32, round: u64) -> Res<()> {
         .map_err(|e| format!("The speakers cannot start: {e}"))?;
     // A little past the end, so the last samples leave the device's buffer.
     let tail = cfg.sample_rate() as usize / 10;
-    while pos.load(Ordering::Relaxed) < data.len() + tail {
-        if s.round.load(Ordering::SeqCst) != round {
+    let near = cfg.sample_rate() as usize / 20;
+    // Speakers that stop taking samples (unplugged, asleep) do not hold Tachy for good.
+    let last = std::time::Instant::now()
+        + Duration::from_secs_f64((data.len() + tail) as f64 / cfg.sample_rate() as f64 + 2.0);
+    loop {
+        let at = pos.load(Ordering::Relaxed);
+        if at >= data.len() + tail || s.round.load(Ordering::SeqCst) != round {
             break;
         }
+        if std::time::Instant::now() > last {
+            return Err("The speakers stopped playing Tachy's voice.".into());
+        }
+        // The loudness of what the speakers play now, not of what is queued.
+        let at = at.min(data.len());
+        s.ear
+            .mouth((rms(&data[at.saturating_sub(near)..at]) * 5.0).min(1.0));
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
@@ -528,7 +576,7 @@ fn say(s: &Shared, line: &str, round: u64) -> Res<()> {
             "Download a speaking voice in Preferences, Voice, for Tachy to read aloud.".into(),
         );
     }
-    let cyrillic = line.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
+    let mut cyrillic = line.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
     let run = |voice: Option<&str>| {
         let mut cmd = std::process::Command::new("say");
         if let Some(v) = voice {
@@ -537,6 +585,7 @@ fn say(s: &Shared, line: &str, round: u64) -> Res<()> {
         cmd.arg(line).stderr(std::process::Stdio::null()).spawn()
     };
     let mut child = run(cyrillic.then_some("Milena")).map_err(|e| format!("say: {e}"))?;
+    let t0 = std::time::Instant::now();
     loop {
         if s.round.load(Ordering::SeqCst) != round {
             let _ = child.kill();
@@ -546,10 +595,15 @@ fn say(s: &Shared, line: &str, round: u64) -> Res<()> {
             Ok(Some(st)) if !st.success() && cyrillic => {
                 // No Russian voice installed: the default one, then.
                 child = run(None).map_err(|e| format!("say: {e}"))?;
-                return child.wait().map(|_| ()).map_err(|e| e.to_string());
+                cyrillic = false;
             }
             Ok(Some(_)) => return Ok(()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) => {
+                // `say` tells nothing of its loudness: a mouth that moves while it runs.
+                let t = t0.elapsed().as_secs_f32();
+                s.ear.mouth(0.35 + 0.45 * (t * 14.0).sin().abs());
+                std::thread::sleep(Duration::from_millis(30));
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -558,6 +612,18 @@ fn say(s: &Shared, line: &str, round: u64) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_is_a_16_bit_mono_file_a_webview_plays() {
+        let w = wav(&[0.0, 1.0, -1.0, 2.0], 22_050);
+        assert_eq!(w.len(), 44 + 8);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + 8);
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 22_050);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 8);
+        let s = |i: usize| i16::from_le_bytes([w[44 + 2 * i], w[45 + 2 * i]]);
+        assert_eq!((s(0), s(1), s(2), s(3)), (0, 32767, -32767, 32767));
+    }
 
     /// Reads a phrase with the speaking voice and hears it back with the
     /// listening one, through the speech detector, without devices. Needs

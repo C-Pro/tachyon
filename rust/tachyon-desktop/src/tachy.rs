@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State};
 
 type Res<T> = Result<T, String>;
@@ -255,6 +256,9 @@ pub struct Inner {
     live: Mutex<Live>,
     voice: OnceLock<Engine>,
     cwd: PathBuf,
+    /// Dictation into the main window (`voice_dictate`): while set, what the
+    /// microphone hears goes there, not to Tachy.
+    dictation: Mutex<Option<Channel<Value>>>,
 }
 
 #[derive(Clone)]
@@ -286,6 +290,9 @@ impl Ear for Ears {
     }
     fn hearing(&self, on: bool) {
         self.with(|t| {
+            if let Some(d) = t.dictation.lock().unwrap().as_ref() {
+                let _ = d.send(json!({ "hearing": on }));
+            }
             {
                 let mut l = t.live.lock().unwrap();
                 l.hearing = on;
@@ -299,6 +306,10 @@ impl Ear for Ears {
     }
     fn heard(&self, text: String) {
         self.with(|t| {
+            if let Some(d) = t.dictation.lock().unwrap().as_ref() {
+                let _ = d.send(json!({ "text": text }));
+                return;
+            }
             let t = t.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = t.say(&text).await {
@@ -314,7 +325,24 @@ impl Ear for Ears {
         });
     }
     fn failed(&self, why: String) {
-        self.with(|t| t.note(&why));
+        self.with(|t| {
+            if let Some(d) = t.dictation.lock().unwrap().take() {
+                let _ = d.send(json!({ "error": why }));
+            }
+            t.note(&why)
+        });
+    }
+    fn mouth(&self, level: f32) {
+        self.with(|t| {
+            let _ = t.app.emit_to(LABEL, "tachy-mouth", level);
+        });
+    }
+    fn let_go(&self) {
+        self.with(|t| {
+            if let Some(d) = t.dictation.lock().unwrap().take() {
+                let _ = d.send(json!({ "done": true }));
+            }
+        });
     }
 }
 
@@ -334,6 +362,7 @@ pub fn start(app: &AppHandle, voices: &Voices) -> tauri::Result<()> {
         live: Mutex::new(Live::default()),
         voice: OnceLock::new(),
         cwd: data.join("tachy"),
+        dictation: Mutex::new(None),
     }));
     let engine = Engine::new(Arc::new(Ears(Arc::downgrade(&t.0))));
     let _ = t.voice.set(engine.clone());
@@ -974,6 +1003,34 @@ pub async fn tachy_listen(t: State<'_, Tachy>, on: bool) -> Res<()> {
     t.live.lock().unwrap().held = on;
     t.engine().hold(on);
     t.show();
+    Ok(())
+}
+
+/// Dictation into an input of the main window, through Tachy's ears: the
+/// microphone opens and each phrase comes to `on_event` as `{text}` (also
+/// `{hearing}`) until [`voice_dictate_stop`]; `{done}` or `{error}` ends it.
+#[tauri::command]
+pub async fn voice_dictate(t: State<'_, Tachy>, on_event: Channel<Value>) -> Res<()> {
+    if !t.engine().can_listen() {
+        return Err(
+            "Dictation needs a listening voice: download one in Preferences, Voice.".into(),
+        );
+    }
+    if let Some(old) = t.dictation.lock().unwrap().replace(on_event) {
+        let _ = old.send(json!({ "done": true }));
+    }
+    t.engine().hold(true);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn voice_dictate_stop(t: State<'_, Tachy>) -> Res<()> {
+    let open = t.engine().mic_on();
+    t.engine().hold(false);
+    // A closed microphone has nothing left to say.
+    if !open && let Some(d) = t.dictation.lock().unwrap().take() {
+        let _ = d.send(json!({ "done": true }));
+    }
     Ok(())
 }
 

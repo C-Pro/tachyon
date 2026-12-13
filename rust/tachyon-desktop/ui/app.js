@@ -1316,6 +1316,7 @@ const agentPage = {
           <div class="chat-hint small faint" id="acp-hint"></div>
           <form class="chat-input" id="acp-form">
             <textarea id="acp-text" rows="1" placeholder="Ask the agent. Enter sends, Shift+Enter adds a line." spellcheck="false"></textarea>
+            <button type="button" class="btn big mic" id="acp-mic" title="Dictate with Tachy's listening voice" aria-label="Dictate" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="7.5" y="2.5" width="5" height="9.5" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></svg></button>
             <button class="btn primary big" id="acp-go">Send</button>
           </form>
         </section></div>`;
@@ -1323,6 +1324,41 @@ const agentPage = {
       ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = `${Math.min(200, ta.scrollHeight)}px`; });
       ta.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#acp-form").requestSubmit(); }
+      });
+      // Dictation through Tachy's ears (`voice_dictate`): phrases land in the
+      // input as they are heard, until the button is pressed again.
+      const mic = $("#acp-mic");
+      let dictation = null;
+      let late = 0;
+      const end = () => {
+        dictation = null;
+        clearTimeout(late);
+        mic.classList.remove("on", "hearing");
+        mic.setAttribute("aria-pressed", "false");
+      };
+      mic.addEventListener("click", async () => {
+        if (dictation) {
+          invoke("voice_dictate_stop").catch(() => {});
+          late = setTimeout(end, 4000); // the last phrase normally ends it first
+          return;
+        }
+        const ch = new window.__TAURI__.core.Channel();
+        ch.onmessage = (m) => {
+          if (dictation !== ch) return;
+          if (m.text) {
+            const v = ta.value;
+            ta.value = v && !/\s$/.test(v) ? `${v} ${m.text}` : v + m.text;
+            ta.dispatchEvent(new Event("input"));
+          }
+          if ("hearing" in m) mic.classList.toggle("hearing", !!m.hearing);
+          if (m.error) { toast("error", m.error); end(); }
+          if (m.done) end();
+        };
+        dictation = ch;
+        mic.classList.add("on");
+        mic.setAttribute("aria-pressed", "true");
+        try { await invoke("voice_dictate", { onEvent: ch }); }
+        catch (err) { end(); toast("error", errText(err)); }
       });
       $("#acp-form").addEventListener("submit", (e) => {
         e.preventDefault();
@@ -1793,10 +1829,11 @@ const prefsPage = {
       const dl = this.voiceDl?.id === x.id ? this.voiceDl : null;
       const state = dl ? `${Math.floor((100 * dl.have) / Math.max(dl.total, 1))}% of ${mb(x.bytes)}`
         : x.present ? (x.chosen ? "In use" : "Downloaded") : x.have ? `Paused, ${mb(x.have)} of ${mb(x.bytes)}` : mb(x.bytes);
-      const acts = dl ? `<button type="button" class="btn ghost" data-act="voice-cancel">Pause</button>`
+      const listen = x.sample ? `<button type="button" class="btn ghost" data-act="voice-listen" data-id="${x.id}">${this.playing === x.id ? "Stop" : "Listen"}</button>` : "";
+      const acts = listen + (dl ? `<button type="button" class="btn ghost" data-act="voice-cancel">Pause</button>`
         : x.present ? `${x.chosen ? "" : `<button type="button" class="btn" data-act="voice-use" data-id="${x.id}" data-kind="${x.kind}">Use</button>`}
             <button type="button" class="btn ghost danger" data-act="voice-delete" data-id="${x.id}">Delete</button>`
-        : `<button type="button" class="btn" data-act="voice-get" data-id="${x.id}" ${this.voiceDl || x.downloading ? "disabled" : ""}>Download</button>`;
+        : `<button type="button" class="btn" data-act="voice-get" data-id="${x.id}" ${this.voiceDl || x.downloading ? "disabled" : ""}>Download</button>`);
       return `<div class="row small"><div style="min-width:0"><b>${esc(x.name)}</b> <span class="faint">${esc(x.langs)} · ${esc(x.license)}</span>
           <div class="muted">${esc(x.about)}</div></div><span class="spacer"></span><span class="muted mono">${state}</span>${acts}</div>`;
     };
@@ -1807,6 +1844,24 @@ const prefsPage = {
       <div class="small muted">Listening</div>${kind("listen")}
       <div class="small muted">Speaking${speakNone ? ": the system voice now" : ""}</div>${kind("speak")}
       ${speakNone ? "" : `<div class="row small"><span class="spacer"></span><button type="button" class="btn ghost" data-act="voice-system">Use the system voice</button></div>`}`);
+  },
+  // A voice's sound (`voice_sample`): its recording, or a phrase it reads.
+  async listen(id) {
+    const was = this.playing;
+    if (this.audio) { this.audio.pause(); URL.revokeObjectURL(this.audio.src); this.audio = null; }
+    this.playing = "";
+    if (was !== id) {
+      this.playing = id;
+      this.voices();
+      try {
+        const bytes = new Uint8Array(await invoke("voice_sample", { id }));
+        const a = new Audio(URL.createObjectURL(new Blob([bytes], { type: bytes[0] === 0x52 ? "audio/wav" : "audio/mpeg" })));
+        this.audio = a;
+        a.onended = () => { if (this.audio === a) { URL.revokeObjectURL(a.src); this.audio = null; this.playing = ""; this.voices(); } };
+        await a.play();
+      } catch (err) { this.playing = ""; toast("error", errText(err)); }
+    }
+    this.voices();
   },
   async voiceGet(id) {
     const ch = new window.__TAURI__.core.Channel();
@@ -1906,6 +1961,7 @@ prefsPage.el.addEventListener("click", async (e) => {
   switch (b.dataset.act) {
     case "quit": return invoke("quit");
     case "voice-get": return prefsPage.voiceGet(b.dataset.id);
+    case "voice-listen": return prefsPage.listen(b.dataset.id);
     case "voice-cancel": await run(() => invoke("voice_cancel")); return;
     case "voice-use": await run(() => invoke("voice_use", { kind: b.dataset.kind, id: b.dataset.id })); return prefsPage.voices();
     case "voice-system": await run(() => invoke("voice_use", { kind: "speak", id: null })); return prefsPage.voices();

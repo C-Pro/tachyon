@@ -166,6 +166,47 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve()
   }
 
+  // Dictation into the app's inputs: Tachy's ears, outside the bubble.
+  private val main = Handler(Looper.getMainLooper())
+  private var dictation: TachyVoice? = null
+  private var dictating: Invoke? = null
+
+  /** One phrase, with the voice downloaded on the Models tab or the phone's recognizer: answers `{text}`. */
+  @Command
+  fun dictate(invoke: Invoke) {
+    main.post {
+      dictating?.reject("Dictation started again.")
+      dictating = invoke
+      val v = dictation ?: TachyVoice(activity, main, object : TachyVoice.Ear {
+        override fun listening(on: Boolean) {}
+        override fun loudness(level: Float) {}
+        override fun heard(partial: String) {}
+        override fun said(text: String) = finish { it.resolve(JSObject().put("text", text)) }
+        override fun failed(why: String) = finish { it.reject(why) }
+        override fun speaking(on: Boolean) {}
+        override fun alwaysOff() {}
+      }).also { dictation = it }
+      v.configure(JSONObject(activity.getSharedPreferences("tachy", Context.MODE_PRIVATE).getString("voice", null) ?: "{}"))
+      TachyService.instance?.pauseEars(true)
+      v.listen()
+    }
+  }
+
+  /** Ends the phrase: what was said so far is the text. */
+  @Command
+  fun dictateStop(invoke: Invoke) {
+    main.post {
+      dictation?.stop()
+      invoke.resolve()
+    }
+  }
+
+  private fun finish(answer: (Invoke) -> Unit) {
+    dictating?.let(answer)
+    dictating = null
+    TachyService.instance?.pauseEars(false)
+  }
+
   @Command
   fun petState(invoke: Invoke) {
     val o = JSObject()

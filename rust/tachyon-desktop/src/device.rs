@@ -21,6 +21,39 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
+/// A line in the system log: logcat, tag `tachyon`, on Android; stderr
+/// elsewhere.
+pub fn log(line: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::{CString, c_char};
+        #[link(name = "log")]
+        unsafe extern "C" {
+            fn __android_log_write(prio: i32, tag: *const c_char, text: *const c_char) -> i32;
+        }
+        let text = CString::new(line.replace('\0', " ")).unwrap_or_default();
+        // SAFETY: both strings end in NUL and outlive the call; 4 is ANDROID_LOG_INFO.
+        unsafe { __android_log_write(4, c"tachyon".as_ptr(), text.as_ptr()) };
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("tachyon: {line}");
+}
+
+/// Dictation on the phone: `start` listens with Tachy's ears (the voice
+/// downloaded on the Models tab, or the phone's recognizer) and answers with
+/// `{text}` once the user stops talking or `stop` is called.
+#[tauri::command]
+pub async fn phone_dictate(action: String) -> Result<Value, String> {
+    let cmd = match action.as_str() {
+        "start" => "dictate",
+        "stop" => "dictateStop",
+        _ => return Err(format!("Dictation has no {action}.")),
+    };
+    tokio::task::spawn_blocking(move || call(cmd, Value::Null))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Runs `command` of the plugin and returns its answer. Blocks until
 /// Android answers, which for a location can take a while; call it off the
 /// async runtime.

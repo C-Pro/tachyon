@@ -2017,13 +2017,30 @@ pub async fn phone_local_chat(
         let _ = on_event.send(e);
     };
     let t0 = Instant::now();
+    let model = local.active().id.clone();
     match generate(&local, req, send.clone()).await {
-        Ok(run) => send(Event::Done {
-            tokens: Some(run.generated as u64),
-            ms: t0.elapsed().as_millis() as u64,
-            ttft_ms: run.ttft_ms,
-            tps: run.decode_tps,
-        }),
+        Ok(run) => {
+            // The speed, for `adb logcat -s tachyon` too: measured in the app,
+            // a model in its private storage can be timed without the UI.
+            crate::device::log(&format!(
+                "answer {model}: prompt {} tokens ({} reused), {} generated, prefill {:.1} tok/s, \
+                 decode {:.2} tok/s, first token {} ms, context {}, total {} ms",
+                run.prompt_tokens,
+                run.reused,
+                run.generated,
+                run.prefill_tps.unwrap_or(0.0),
+                run.decode_tps.unwrap_or(0.0),
+                run.ttft_ms.unwrap_or(0),
+                run.context,
+                t0.elapsed().as_millis(),
+            ));
+            send(Event::Done {
+                tokens: Some(run.generated as u64),
+                ms: t0.elapsed().as_millis() as u64,
+                ttft_ms: run.ttft_ms,
+                tps: run.decode_tps,
+            })
+        }
         Err(message) => send(Event::Error { message }),
     }
     Ok(())

@@ -47,6 +47,18 @@ class TachyView(context: Context) : View(context) {
   /** How loud the user speaks while Tachy listens, 0 to 1: the rings follow it. */
   var level = 0f
 
+  /**
+   * The voice's loudness while it is heard (TachyVoice.Ear.mouth): the mouth opens with it and
+   * moves only then; negative for the phone's own voice, which moves it at its own pace.
+   */
+  var voiceLevel = 0f
+    set(v) {
+      field = v
+      if (v > 0.04f) voicedUntil = SystemClock.uptimeMillis() + 250
+      invalidate()
+    }
+  private var voicedUntil = 0L
+
   private val start = SystemClock.uptimeMillis()
   private val ink = Color.parseColor("#0b0e13")
   private val photon = Color.parseColor("#e9fbff")
@@ -258,8 +270,10 @@ class TachyView(context: Context) : View(context) {
     }
     c.restore()
 
-    if (s == State.SPEAKING) {
-      val m = 0.25f + 0.75f * swing(t, 440f)
+    val v = voiceLevel
+    val voiced = s == State.SPEAKING && (v < 0f || SystemClock.uptimeMillis() < voicedUntil)
+    if (voiced) {
+      val m = if (v < 0f) 0.25f + 0.75f * swing(t, 440f) else 0.15f + 0.85f * v.coerceIn(0f, 1f)
       oval.set(121f, 137f - 6f * m, 135f, 137f + 6f * m)
       c.drawOval(oval, inkFill)
       for ((path, d) in listOf(waveNear to 0f, waveFar to 400f)) {

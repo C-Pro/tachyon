@@ -432,6 +432,8 @@ pub fn run() {
             crate::phone_agent::phone_local_agent,
             crate::pet::phone_pet,
             crate::device::phone_setup,
+            crate::device::phone_dictate,
+            crate::voice::voice_sample,
             crate::voice::voice_state,
             crate::voice::voice_download,
             crate::voice::voice_cancel,

@@ -301,6 +301,11 @@ dialog .acts { display: flex; justify-content: flex-end; gap: var(--space-2); ma
 details.think { margin-bottom: var(--space-2); padding: var(--space-2) var(--space-3); border-left: 2px solid var(--border); color: var(--ink-muted); font: var(--text-small); }
 details.think summary { cursor: pointer; color: var(--ink-faint); }
 .chat-hint { padding: 0 var(--space-4); text-align: center; min-height: 16px; }
+#acp-form { grid-template-columns: 1fr auto auto; }
+.chat-input .mic { padding: 0 var(--space-3); }
+.chat-input .mic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.chat-input .mic.on { color: var(--accent); border-color: var(--accent); }
+.chat-input .mic.hearing svg { animation: pulse 1s ease-in-out infinite; }
 .chat-input { flex: none; display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); align-items: end; padding: var(--space-3) var(--space-4) var(--space-4); }
 .chat-input textarea { min-height: 38px; max-height: 200px; padding: 9px var(--space-3); resize: none; font: var(--text-body); border-radius: var(--radius-md); }
 .md p { margin: 0 0 var(--space-2); }

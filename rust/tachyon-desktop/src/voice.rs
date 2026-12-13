@@ -68,6 +68,8 @@ pub struct Voice {
     roles: &'static [(&'static str, &'static str)],
     files: &'static [File],
     speaker: i32,
+    /// A recording of the voice to play before it is downloaded.
+    sample: Option<&'static File>,
 }
 
 /// The speech detector every listening voice uses: it cuts the microphone's
@@ -93,6 +95,24 @@ const DENIS: &str = "csukuangfj/vits-piper-ru_RU-denis-medium";
 const DENIS_REV: &str = "1e2f78fc13100abc60bf56264dc2ee254b4c5f8e";
 const KOKORO: &str = "csukuangfj/kokoro-int8-multi-lang-v1_1";
 const KOKORO_REV: &str = "1355334be009ccce397060ee639a874137a128fa";
+// Piper's own recordings of its voices: a voice can be heard before it is
+// downloaded.
+const PIPER_VOICES: &str = "rhasspy/piper-voices";
+const PIPER_VOICES_REV: &str = "787e2bde51f316fdd6727dbe37b765f37c766413";
+const DMITRI_SAMPLE: File = file(
+    PIPER_VOICES,
+    PIPER_VOICES_REV,
+    "ru/ru_RU/dmitri/medium/samples/speaker_0.mp3",
+    69_781,
+    "9b1c2f9a61b7fe8ab4abce0afb4e80b0f3d8b05b3a0bd05956f775f3713bb7a9",
+);
+const DENIS_SAMPLE: File = file(
+    PIPER_VOICES,
+    PIPER_VOICES_REV,
+    "ru/ru_RU/denis/medium/samples/speaker_0.mp3",
+    75_250,
+    "e41b492e408aa93958b19f6cbbdd28c5ae592f40861ba8d97d0d6e30432d5095",
+);
 
 // The espeak-ng data a voice reads for its language, out of the 300 files the
 // repos carry for every language espeak knows.
@@ -299,6 +319,7 @@ pub const CATALOG: &[Voice] = &[
             ),
         ],
         speaker: 0,
+        sample: None,
     },
     Voice {
         id: "whisper-small",
@@ -337,6 +358,7 @@ pub const CATALOG: &[Voice] = &[
             ),
         ],
         speaker: 0,
+        sample: None,
     },
     Voice {
         id: "piper-ru-dmitri",
@@ -349,6 +371,7 @@ pub const CATALOG: &[Voice] = &[
         roles: &PIPER_ROLES,
         files: &DMITRI_FILES,
         speaker: 0,
+        sample: Some(&DMITRI_SAMPLE),
     },
     Voice {
         id: "piper-ru-denis",
@@ -361,6 +384,7 @@ pub const CATALOG: &[Voice] = &[
         roles: &PIPER_ROLES,
         files: &DENIS_FILES,
         speaker: 0,
+        sample: Some(&DENIS_SAMPLE),
     },
     Voice {
         id: "kokoro-en",
@@ -379,6 +403,7 @@ pub const CATALOG: &[Voice] = &[
         ],
         files: &KOKORO_FILES,
         speaker: 0,
+        sample: None,
     },
 ];
 
@@ -575,11 +600,62 @@ impl Inner {
                     "about": v.about, "license": v.license, "bytes": v.bytes(),
                     "have": self.have(v), "present": self.present(v),
                     "chosen": chosen && self.present(v),
+                    "sample": self.has_sample(v),
                     "downloading": downloading.as_deref() == Some(v.id),
                 })
             })
             .collect();
         json!({ "voices": voices, "free": free_space(&self.store) })
+    }
+
+    /// Whether [`Inner::sample`] has something to play for `v`.
+    fn has_sample(&self, v: &Voice) -> bool {
+        v.sample.is_some() || (cfg!(desktop) && v.kind == Kind::Speak && self.present(v))
+    }
+
+    /// What `v` sounds like, as an audio file: its recording, fetched once
+    /// and checked like the voice's files, or, on a computer and once
+    /// downloaded, a phrase it reads now.
+    pub async fn sample(&self, v: &'static Voice) -> Res<Vec<u8>> {
+        if let Some(f) = v.sample {
+            let dst = self.store.join("samples").join(format!("{}.mp3", v.id));
+            if !std::fs::metadata(&dst).is_ok_and(|m| m.len() == f.bytes) {
+                if let Some(dir) = dst.parent() {
+                    tokio::fs::create_dir_all(dir)
+                        .await
+                        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                }
+                let url = crate::gguf_hub::file_url(f.repo, f.revision, f.path);
+                let quiet = Channel::new(|_| Ok(()));
+                let cancel = AtomicBool::new(false);
+                fetch_file(
+                    &self.http, &url, &dst, f.bytes, f.sha256, None, &cancel, &quiet,
+                )
+                .await?;
+            }
+            return tokio::fs::read(&dst)
+                .await
+                .map_err(|e| format!("cannot read {}: {e}", dst.display()));
+        }
+        #[cfg(desktop)]
+        if v.kind == Kind::Speak && self.present(v) {
+            let c = self.config(v);
+            let text = if v.langs.contains("Russian") {
+                "Привет! Я Тачи. Так я буду читать тебе ответы."
+            } else {
+                "Hi, I am Tachy. This is how I will read my answers to you."
+            };
+            return tokio::task::spawn_blocking(move || {
+                let (pcm, rate) = crate::voice_engine::mouth(&c)?.speak(text)?;
+                Ok(crate::voice_engine::wav(&pcm, rate))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        Err(format!(
+            "{} has no recording; download it to hear it.",
+            v.name
+        ))
     }
 
     /// Downloads `v`, resuming a broken download, and chooses it when
@@ -703,6 +779,13 @@ pub async fn voice_download(
     voices.download(find(&id)?, &on_event).await
 }
 
+/// A voice's sound as an audio file's bytes: the Listen buttons.
+#[tauri::command]
+pub async fn voice_sample(voices: State<'_, Voices>, id: String) -> Res<tauri::ipc::Response> {
+    let bytes = voices.sample(find(&id)?).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 pub async fn voice_cancel(voices: State<'_, Voices>) -> Res<()> {
     if let Some((_, c)) = voices.download.lock().unwrap().as_ref() {
@@ -760,6 +843,24 @@ mod tests {
         }
         assert!(CATALOG.iter().any(|v| v.kind == Kind::Listen));
         assert!(CATALOG.iter().any(|v| v.kind == Kind::Speak));
+    }
+
+    #[test]
+    fn a_speaking_voice_can_be_heard_before_it_is_downloaded_if_it_has_a_recording() {
+        let voices = Voices::new(scratch("sample"), &scratch("sample-config"));
+        let has = |id: &str| voices.has_sample(find(id).unwrap());
+        assert!(has("piper-ru-dmitri") && has("piper-ru-denis"));
+        assert!(!has("gigaam-v4") && !has("kokoro-en"));
+        for v in CATALOG {
+            if let Some(f) = v.sample {
+                assert_eq!(v.kind, Kind::Speak, "{}", v.id);
+                assert_eq!((f.revision.len(), f.sha256.len()), (40, 64), "{}", v.id);
+            }
+        }
+        // Downloaded, a voice reads a phrase on a computer, which has the engine.
+        let kokoro = find("kokoro-en").unwrap();
+        put(&voices, kokoro);
+        assert_eq!(voices.has_sample(kokoro), cfg!(desktop));
     }
 
     #[test]
