@@ -41,7 +41,7 @@ impl Screen for MacScreen {
 }
 
 /// The `session/new` entry that makes an ACP agent spawn this server.
-#[allow(dead_code)]
+#[cfg(target_os = "macos")]
 pub fn acp_server() -> Value {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -53,9 +53,17 @@ pub fn acp_server() -> Value {
 /// is the protocol channel.
 pub fn serve() {
     let stdin = std::io::stdin();
+    let mut input = stdin.lock();
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // Bytes, not lines: a stray invalid byte gets a parse error, not the end.
+        match input.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }

@@ -527,20 +527,28 @@ mod mac {
         fn spent(&mut self, depth: usize) -> bool {
             if self.els.len() >= MAX_ELEMENTS
                 || self.visits >= MAX_VISITS
-                || depth > MAX_DEPTH
                 || Instant::now() > self.deadline
             {
                 self.cut = true;
             }
-            self.cut
+            // Too deep ends this branch only: its siblings are still read.
+            self.cut || depth > MAX_DEPTH
         }
 
         /// The texts inside an element with none of its own, such as a row.
-        fn inner(&self, children: &[CFTypeRef], depth: usize, out: &mut String) {
-            if out.chars().count() > MAX_TEXT || depth > 4 {
+        fn inner(&mut self, children: &[CFTypeRef], depth: usize, out: &mut String) {
+            if depth > 4 {
                 return;
             }
             for &c in children {
+                // Each fetch is a round trip to the app: they count against the read's budget.
+                if out.chars().count() > MAX_TEXT
+                    || self.visits >= MAX_VISITS
+                    || Instant::now() > self.deadline
+                {
+                    return;
+                }
+                self.visits += 1;
                 let Some(n) = self.fetch(c) else { continue };
                 let t = n
                     .string(A_TITLE)
@@ -867,8 +875,19 @@ mod mac {
                 press(KEY_RETURN, 0)?;
             }
             let units: Vec<u16> = line.encode_utf16().collect();
-            // Some apps drop the tail of a long string in one event.
-            for chunk in units.chunks(16) {
+            // Some apps drop the tail of a long string in one event; a chunk never
+            // ends between the two halves of a surrogate pair.
+            let mut chunks = Vec::new();
+            let mut rest = &units[..];
+            while !rest.is_empty() {
+                let mut n = rest.len().min(16);
+                if n < rest.len() && (0xD800..0xDC00).contains(&rest[n - 1]) {
+                    n -= 1;
+                }
+                chunks.push(&rest[..n]);
+                rest = &rest[n..];
+            }
+            for chunk in chunks {
                 for down in [true, false] {
                     let ev = key_event(0, down, 0)?;
                     // SAFETY: `chunk` outlives the call, which copies it.

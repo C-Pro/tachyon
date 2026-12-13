@@ -51,7 +51,6 @@ struct Live {
     working: bool,
     tool: String,
     options: Vec<Value>,
-    agent: String,
     open: bool,
     hearing: bool,
     held: bool,
@@ -101,11 +100,6 @@ impl Live {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                self.agent = e["info"]["agentInfo"]["title"]
-                    .as_str()
-                    .or(e["info"]["agentInfo"]["name"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
             }
             "prompt" => {
                 let t = e["text"].as_str().unwrap_or_default();
@@ -492,7 +486,8 @@ impl Tachy {
             "listening": p.listening, "muted": p.muted, "level": l.level,
             "heard": if l.hearing { "…" } else { "" },
             "items": l.items, "working": l.busy,
-            "choices": { "agent": l.agent, "options": options },
+            // The agent is the first choice, not a name beside them.
+            "choices": { "options": options },
             "news": l.news,
         })
     }
@@ -617,7 +612,11 @@ impl Tachy {
                     &agent,
                     Some(self.cwd.display().to_string()),
                     false,
+                    // The screen tools exist on macOS only.
+                    #[cfg(target_os = "macos")]
                     vec![crate::mac_mcp::acp_server()],
+                    #[cfg(not(target_os = "macos"))]
+                    Vec::new(),
                 )
                 .await?;
                 if let Some(c) = opened.confirm {
