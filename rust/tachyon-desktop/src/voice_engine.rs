@@ -203,7 +203,18 @@ struct Shared {
     round: AtomicU64,
     pending: AtomicUsize,
     talking: AtomicBool,
+    /// Microphone failures in a row while listening all the time.
+    retries: AtomicUsize,
 }
+
+/// Waits before listening all the time tries the microphone again, by
+/// failures in a row.
+const RETRY: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 
 impl Engine {
     pub fn new(ear: Arc<dyn Ear>) -> Self {
@@ -220,6 +231,7 @@ impl Engine {
             round: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             talking: AtomicBool::new(false),
+            retries: AtomicUsize::new(0),
         }));
         let s = e.0.clone();
         std::thread::spawn(move || speaker(s, rx));
@@ -256,6 +268,7 @@ impl Engine {
     /// Always listening, or not (the microphone button).
     pub fn set_open(&self, on: bool) {
         self.0.open.store(on, Ordering::SeqCst);
+        self.0.retries.store(0, Ordering::SeqCst);
         self.sync();
     }
 
@@ -338,9 +351,23 @@ impl Shared {
 
 /// The microphone, while Tachy listens: phrases to text.
 fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
-    let fail = |s: &Shared, why: String| {
-        s.ear.failed(why);
+    // A microphone that fails (unplugged, taken by another app) comes back:
+    // listening all the time tries again later, telling the first failure
+    // of a run only.
+    let fail = |s: &Arc<Shared>, why: String| {
         s.mic.lock().unwrap().take();
+        if !s.open.load(Ordering::SeqCst) {
+            return s.ear.failed(why);
+        }
+        let n = s.retries.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            s.ear.failed(why);
+        }
+        let s = s.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(RETRY[n.min(RETRY.len() - 1)]);
+            Engine(s).sync();
+        });
     };
     let ears = match s.ears() {
         Ok(e) => e,
@@ -423,6 +450,7 @@ fn listen(s: Arc<Shared>, stop: Arc<AtomicBool>) {
         let let_go = was_held && !held;
         was_held = held;
         for text in ears.phrases(&pcm, let_go) {
+            s.retries.store(0, Ordering::SeqCst);
             s.ear.heard(text);
         }
         if let_go {

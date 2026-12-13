@@ -67,6 +67,9 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
 
   companion object {
     const val NO_MIC = "Tachy needs the microphone: allow it on the app's setup page."
+
+    /** Waits before listening all the time tries the microphone again, by failures in a row. */
+    private val RETRY_MS = longArrayOf(2_000, 5_000, 15_000, 60_000)
     const val NO_EARS = "Listening all the time needs a listening voice: download one on the Models tab."
 
     // API 31's codes for an on-device recognizer without the language.
@@ -282,6 +285,20 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
 
   fun setAlways(on: Boolean) {
     always = on
+    retries = 0
+    main.removeCallbacks(retry)
+    syncAlways()
+  }
+
+  // A failed microphone (a call, another app's dictation, Android's background limits) comes back:
+  // listening all the time tries again later, telling the first failure of a run only.
+  private var retries = 0
+  private val retry = Runnable {
+    if (!always || mic != null || paused) return@Runnable
+    if (!mayListen() || !hasEars) {
+      always = false
+      to.alwaysOff()
+    }
     syncAlways()
   }
 
@@ -291,6 +308,7 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
   fun pause(on: Boolean) {
     paused = on
     if (on) {
+      main.removeCallbacks(retry)
       if (mic != null && !oneShot) endMic(cancel = true)
     } else {
       syncAlways()
@@ -346,8 +364,11 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
     post {
       if (mic === s) endMic(cancel = true)
       if (!s.once && always) {
-        always = false
-        to.alwaysOff()
+        if (retries == 0) to.failed(why)
+        main.removeCallbacks(retry)
+        main.postDelayed(retry, RETRY_MS[minOf(retries, RETRY_MS.size - 1)])
+        retries++
+        return@post
       }
       to.failed(why)
     }
@@ -460,6 +481,7 @@ class TachyVoice(private val ctx: Context, private val main: Handler, private va
       got = true
       post {
         if (s.once && mic === s) endMic(cancel = false)
+        retries = 0
         to.said(text)
       }
       if (s.once) return true

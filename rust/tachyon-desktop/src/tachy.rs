@@ -34,6 +34,9 @@ const STOP_WORDS: &[&str] = &["стоп", "хватит", "отмена", "stop"
 struct Prefs {
     /// Always listening (the microphone button).
     listening: bool,
+    /// The microphone button was used: until then listening all the time
+    /// is on whenever a listening voice is there.
+    listening_chosen: bool,
     /// Answers are not read aloud.
     muted: bool,
     /// The agent to talk to, an id of `acp_kinds`.
@@ -367,7 +370,23 @@ pub fn start(app: &AppHandle, voices: &Voices) -> tauri::Result<()> {
     let engine = Engine::new(Arc::new(Ears(Arc::downgrade(&t.0))));
     let _ = t.voice.set(engine.clone());
     let e = engine.clone();
-    voices.on_change(move |config| e.load(config));
+    let tw = Arc::downgrade(&t.0);
+    voices.on_change(move |config| {
+        e.load(config);
+        let Some(tw) = tw.upgrade().map(Tachy) else {
+            return;
+        };
+        // A listening voice just downloaded (or there at start): Tachy
+        // listens, unless the user said otherwise with the button.
+        let default = {
+            let p = tw.prefs.lock().unwrap();
+            !p.listening_chosen && !p.listening && e.can_listen()
+        };
+        if default {
+            tw.save(|p| p.listening = true);
+            e.set_open(true);
+        }
+    });
     if prefs.listening {
         engine.set_open(true);
     }
@@ -981,7 +1000,10 @@ pub async fn tachy_option(t: State<'_, Tachy>, option: String, value: String) ->
 
 #[tauri::command]
 pub async fn tachy_mic(t: State<'_, Tachy>, on: bool) -> Res<()> {
-    t.save(|p| p.listening = on);
+    t.save(|p| {
+        p.listening = on;
+        p.listening_chosen = true;
+    });
     t.engine().set_open(on);
     t.live.lock().unwrap().last = Some(Instant::now());
     t.show();

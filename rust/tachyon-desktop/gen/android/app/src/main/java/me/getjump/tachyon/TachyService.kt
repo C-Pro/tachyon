@@ -252,7 +252,10 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       addView(status)
     }
     mute = icon(R.drawable.tachy_sound, "Mute Tachy") { setMuted(!voice.muted) }
-    ears = icon(R.drawable.tachy_mic_off, "Listen all the time") { setAlways(!voice.always) }
+    ears = icon(R.drawable.tachy_mic_off, "Listen all the time") {
+      prefs.edit().putBoolean("listeningChosen", true).apply()
+      setAlways(!voice.always)
+    }
     val head = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -368,7 +371,7 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
     }
     setMuted(voice.muted)
-    setAlways(prefs.getBoolean("listening", false))
+    setAlways(listensByDefault())
     paintAction()
     paintChoices()
   }
@@ -501,8 +504,18 @@ class TachyService : AccessibilityService(), TachyVoice.Ear {
   /** The voices downloaded and chosen in the app (`src/voice.rs`), from `voiceSet`. */
   fun voiceSet(engine: JSONObject) {
     voice.configure(engine)
-    if (::ears.isInitialized) paintEars()
+    if (!::ears.isInitialized) return
+    // A listening voice just downloaded: Tachy starts listening, unless the user said otherwise.
+    if (!voice.always && listensByDefault()) setAlways(true) else paintEars()
   }
+
+  /** Listening all the time is the default once Tachy can hear; the ear button's choice wins. */
+  private fun listensByDefault(): Boolean =
+    if (prefs.getBoolean("listeningChosen", false)) {
+      prefs.getBoolean("listening", false)
+    } else {
+      voice.hasEars && voice.mayListen()
+    }
 
   // --- listening and speaking (TachyVoice.Ear) ---
 
