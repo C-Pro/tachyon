@@ -118,6 +118,22 @@ pub trait RoundTarget {
         let (mut top, aux) = self.verify_topk(&[token], p, penalty)?;
         Ok((top.swap_remove(0), aux))
     }
+
+    /// A plain step for a sampled request without penalties, drawn on the
+    /// target: the token after `token` sampled with `p` from the key of a
+    /// `seeds()` value, and its captured row. With `chain` the target may
+    /// start the next step for the drawn token, with its own seed, before
+    /// reading the token back, as [`Self::plain_chained`] does. `None`: the
+    /// target cannot draw; take [`Self::plain_topk`].
+    fn plain_drawn(
+        &mut self,
+        _token: u32,
+        _p: &SampleParams,
+        _seeds: &mut dyn FnMut() -> u64,
+        _chain: bool,
+    ) -> R<Option<(u32, Self::Aux)>> {
+        Ok(None)
+    }
 }
 
 /// The drafting side of a round.
@@ -248,10 +264,12 @@ pub(crate) struct PlainAhead {
     before: Cache,
     /// The token the step consumed.
     input: u32,
-    /// Its greedy token, on the device.
+    /// Its greedy (or drawn) token, on the device.
     output: tachyon_mlx::MlxArray,
     /// Its captured row.
     aux: tachyon_mlx::MlxArray,
+    /// Whether `output` was drawn by [`RoundTarget::plain_drawn`].
+    drawn: bool,
 }
 
 /// [`Model`] and its [`Cache`] as a [`RoundTarget`]: the K-row op-path
@@ -279,7 +297,7 @@ impl RoundTarget for ModelTarget<'_> {
 
     fn plain_chained(&mut self, token: u32, chain: bool) -> R<(u32, Self::Aux)> {
         *self.last = None;
-        let (idx, aux) = match self.ahead.take_if(|a| a.input == token) {
+        let (idx, aux) = match self.ahead.take_if(|a| a.input == token && !a.drawn) {
             Some(a) => (a.output, a.aux),
             None => {
                 self.drop_ahead();
@@ -308,6 +326,7 @@ impl RoundTarget for ModelTarget<'_> {
                     input: greedy,
                     output,
                     aux: next_aux,
+                    drawn: false,
                 });
             }
             Err(_) => self.cache.rollback(before),
@@ -373,6 +392,59 @@ impl RoundTarget for ModelTarget<'_> {
             let logits = self.model.forward_cached(self.cache, &[token])?;
             Ok(device_topk(&logits, p, penalty)?.swap_remove(0))
         })
+    }
+
+    fn plain_drawn(
+        &mut self,
+        token: u32,
+        p: &SampleParams,
+        seeds: &mut dyn FnMut() -> u64,
+        chain: bool,
+    ) -> R<Option<(u32, Self::Aux)>> {
+        if !self.model.device_step_supported() {
+            return Ok(None);
+        }
+        *self.last = None;
+        let draw = |logits: &tachyon_mlx::MlxArray, seed: u64| {
+            crate::sample::sample_row(logits, p, &tachyon_mlx::random_key(seed)?)
+        };
+        let (idx, aux) = match self.ahead.take_if(|a| a.input == token && a.drawn) {
+            Some(a) => (a.output, a.aux),
+            None => {
+                self.drop_ahead();
+                let seed = seeds();
+                capture_aux(self.capture, || {
+                    draw(&self.model.forward_cached(self.cache, &[token])?, seed)
+                })?
+            }
+        };
+        if !chain {
+            return Ok(Some((idx.item_i32()? as u32, aux)));
+        }
+        tachyon_mlx::async_eval(&[&idx, &aux])?;
+        let before = self.cache.mark()?;
+        let seed = seeds();
+        let next = capture_aux(self.capture, || {
+            let output = draw(&self.model.step_device(self.cache, &idx)?, seed)?;
+            tachyon_mlx::async_eval(&[&output])?;
+            Ok(output)
+        });
+        let drawn = idx.item_i32()? as u32;
+        match next {
+            Ok((output, next_aux)) => {
+                tachyon_mlx::async_eval(&[&next_aux])?;
+                self.cache.resolve_lazy(drawn);
+                *self.ahead = Some(PlainAhead {
+                    before,
+                    input: drawn,
+                    output,
+                    aux: next_aux,
+                    drawn: true,
+                });
+            }
+            Err(_) => self.cache.rollback(before),
+        }
+        Ok(Some((drawn, aux)))
     }
 }
 
