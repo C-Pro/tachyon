@@ -35,7 +35,8 @@ import java.util.concurrent.Executors
       strings = [Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION],
       alias = "location"
     ),
-    Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")
+    Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
+    Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")
   ]
 )
 class DevicePlugin(private val activity: Activity) : Plugin(activity) {
@@ -150,6 +151,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun petChoices(invoke: Invoke) {
+    Pet.choices(invoke.getArgs())
+    invoke.resolve()
+  }
+
+  @Command
   fun petState(invoke: Invoke) {
     val o = JSObject()
     o.put("on", TachyService.instance != null)
@@ -202,6 +209,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     o.put("sdk", Build.VERSION.SDK_INT)
     o.put("notifications", NotificationManagerCompat.from(ctx).areNotificationsEnabled())
     o.put("location", getPermissionState("location") == PermissionState.GRANTED)
+    o.put("microphone", getPermissionState("microphone") == PermissionState.GRANTED)
     val me = ComponentName(ctx, TachyService::class.java)
     val enabled = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
     o.put("tachy", enabled.split(':').any { ComponentName.unflattenFromString(it) == me })
@@ -218,7 +226,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun setupAsk(invoke: Invoke) {
     val alias = invoke.getArgs().text("what")
-    if (alias != "notifications" && alias != "location") return invoke.reject("No permission called $alias.")
+    if (alias !in listOf("notifications", "location", "microphone")) return invoke.reject("No permission called $alias.")
     // Before Android 13 notifications need no permission, only the app's switch.
     if (alias == "notifications" && Build.VERSION.SDK_INT < 33) {
       openFirst(settingsFor("notifications"))
@@ -261,7 +269,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
         app
       )
-      "app", "location" -> listOf(app)
+      "app", "location", "microphone" -> listOf(app)
       else -> emptyList()
     }
   }

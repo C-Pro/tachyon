@@ -5,7 +5,7 @@
 //! calls as the Agent tab, so Tachy's session, with its tool cards, shows
 //! there too.
 
-use crate::phone_agent::{Agents, Device};
+use crate::phone_agent::{Agents, Device, level};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub async fn run(agents: Agents, device: Device) {
             }
         };
         let key = *current.lock().unwrap();
+        // The bubble keeps the thinking level and sends it with each message.
+        let thinking = level(ev["thinking"].as_str()).unwrap_or("off");
         match ev["kind"].as_str().unwrap_or_default() {
             "say" => {
                 let text = ev["text"].as_str().unwrap_or_default().trim().to_string();
@@ -54,6 +56,28 @@ pub async fn run(agents: Agents, device: Device) {
                         .http("POST", "/agent/cancel", &json!({ "key": key }))
                         .await;
                 }
+            }
+            // The panel's row of choices: the phone's model, how long it thinks.
+            "choices" => choices(&device, &agents, thinking, ""),
+            "option" => {
+                let value = ev["value"].as_str().unwrap_or_default();
+                let done = match ev["option"].as_str().unwrap_or_default() {
+                    "model" => agents.choose(value),
+                    // Without a session the level waits for the next one to open.
+                    "thinking" => match key {
+                        Some(key) => {
+                            let body =
+                                json!({ "key": key, "option": "thinking", "value": thinking });
+                            agents
+                                .http("POST", "/agent/option", &body)
+                                .await
+                                .map(|_| ())
+                        }
+                        None => Ok(()),
+                    },
+                    o => Err(format!("Tachy has no choice {o}.")),
+                };
+                choices(&device, &agents, thinking, &done.err().unwrap_or_default());
             }
             "new" => {
                 if let Some(key) = current.lock().unwrap().take() {
@@ -99,7 +123,8 @@ async fn say(
                 device,
                 json!({ "user": text, "text": "", "status": "Waking up", "busy": true }),
             );
-            let body = json!({ "pet": true, "now": ev["now"] });
+            let thinking = level(ev["thinking"].as_str()).unwrap_or("off");
+            let body = json!({ "pet": true, "now": ev["now"], "thinking": thinking });
             let opened = agents.http("POST", "/agent/open", &body).await?;
             let key = opened["key"].as_u64().ok_or("The session did not open.")? as u32;
             *current.lock().unwrap() = Some(key);
@@ -125,6 +150,8 @@ struct View {
     text: String,
     status: String,
     ask: Value,
+    /// A tool runs, rather than the model thinking or writing.
+    working: bool,
 }
 
 impl View {
@@ -135,13 +162,22 @@ impl View {
                 self.user = e["text"].as_str().unwrap_or_default().to_string();
                 self.text.clear();
                 self.status = "Thinking".into();
+                self.working = false;
             }
-            "status" => self.status = e["text"].as_str().unwrap_or_default().to_string(),
+            "status" => {
+                self.status = e["text"].as_str().unwrap_or_default().to_string();
+                self.working = false;
+            }
             "update" => match u["sessionUpdate"].as_str().unwrap_or_default() {
-                "agent_message_chunk" => self
-                    .text
-                    .push_str(u["content"]["text"].as_str().unwrap_or_default()),
-                "tool_call" => self.status = u["title"].as_str().unwrap_or_default().to_string(),
+                "agent_message_chunk" => {
+                    self.text
+                        .push_str(u["content"]["text"].as_str().unwrap_or_default());
+                    self.working = false;
+                }
+                "tool_call" => {
+                    self.status = u["title"].as_str().unwrap_or_default().to_string();
+                    self.working = true;
+                }
                 _ => {}
             },
             "permission" => {
@@ -157,6 +193,7 @@ impl View {
             }
             "turn" => {
                 self.ask = Value::Null;
+                self.working = false;
                 self.status = e["error"].as_str().unwrap_or_default().to_string();
             }
             _ => {}
@@ -197,7 +234,7 @@ async fn follow(agents: Agents, device: Device, current: Current, key: u32) {
         show(
             &device,
             json!({ "user": view.user, "text": view.text.trim(), "status": view.status,
-                    "busy": r["busy"] == true, "ask": view.ask }),
+                    "busy": r["busy"] == true, "ask": view.ask, "working": view.working }),
         );
         if r["ended"] == true {
             return;
@@ -205,6 +242,12 @@ async fn follow(agents: Agents, device: Device, current: Current, key: u32) {
         // Tokens come one by one: let a few gather before the next repaint.
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+fn choices(device: &Device, agents: &Agents, thinking: &str, error: &str) {
+    let view = json!({ "choices": agents.choices(thinking), "error": error });
+    let d = device.clone();
+    tokio::task::spawn_blocking(move || d("petChoices", view));
 }
 
 fn show(device: &Device, view: Value) {
@@ -338,5 +381,121 @@ mod tests {
             (acts[0]["action"].as_str(), acts[0]["element"].as_u64()),
             (Some("tap"), Some(2))
         );
+    }
+
+    /// The panel's row: the phone's models and a switch between them, and a
+    /// level set before a session opens is the one it then thinks at.
+    #[test]
+    fn the_bubble_picks_the_model_and_how_long_it_thinks() {
+        struct Pick(Mutex<String>);
+        impl Model for Pick {
+            fn answer(
+                &self,
+                _id: u64,
+                _messages: Vec<Value>,
+                thinking: &str,
+                send: Sink,
+            ) -> Pin<Box<dyn Future<Output = Result<Usage, String>> + Send>> {
+                let said = format!("{} thinks {thinking}", self.current());
+                Box::pin(async move {
+                    send(Event::Delta {
+                        content: said,
+                        reasoning: String::new(),
+                    });
+                    Ok(Usage::default())
+                })
+            }
+            fn stop(&self, _id: u64) {}
+            fn missing(&self) -> Option<String> {
+                None
+            }
+            fn name(&self) -> String {
+                "pick".into()
+            }
+            fn models(&self) -> Vec<(String, String)> {
+                vec![("a".into(), "A".into()), ("b".into(), "B".into())]
+            }
+            fn current(&self) -> String {
+                self.0.lock().unwrap().clone()
+            }
+            fn choose(&self, id: &str) -> Result<(), String> {
+                if id != "a" && id != "b" {
+                    return Err(format!("No model {id}."));
+                }
+                *self.0.lock().unwrap() = id.into();
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tachy-pick-{}", std::process::id()));
+        let inbox: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::from([
+            json!({ "kind": "choices", "thinking": "medium" }),
+            json!({ "kind": "option", "option": "model", "value": "b", "thinking": "medium" }),
+            json!({ "kind": "option", "option": "model", "value": "z", "thinking": "medium" }),
+            json!({ "kind": "option", "option": "thinking", "value": "high", "thinking": "high" }),
+            json!({ "kind": "say", "text": "hi", "thinking": "high" }),
+        ])));
+        let shown: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let picked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let (i, sh, pk) = (inbox.clone(), shown.clone(), picked.clone());
+        let device: Device = Arc::new(move |cmd, a| match cmd {
+            "petNext" => {
+                for _ in 0..20 {
+                    if let Some(e) = i.lock().unwrap().pop_front() {
+                        return Ok(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(json!({ "kind": "idle" }))
+            }
+            "petShow" => {
+                sh.lock().unwrap().push(a);
+                Ok(json!({}))
+            }
+            "petChoices" => {
+                pk.lock().unwrap().push(a);
+                Ok(json!({}))
+            }
+            _ => Err("no".into()),
+        });
+        let agents = Agents::new(Arc::new(Pick(Mutex::new("a".into()))), device.clone(), dir);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::spawn(run(agents.clone(), device));
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let last = shown.lock().unwrap().last().cloned().unwrap_or_default();
+                if last["busy"] == false && !last["text"].as_str().unwrap_or_default().is_empty() {
+                    break;
+                }
+            }
+        });
+        let last = shown.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last["text"], "b thinks high", "{:?}", shown.lock().unwrap());
+        let picked = picked.lock().unwrap();
+        let pick = |n: usize, id: &str| {
+            let c = picked[n]["choices"].as_array().unwrap().iter();
+            c.clone().find(|o| o["id"] == id).unwrap()["currentValue"].clone()
+        };
+        assert_eq!(
+            (pick(0, "model"), pick(0, "thinking")),
+            (json!("a"), json!("medium"))
+        );
+        assert_eq!(
+            picked[0]["choices"][0]["options"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            (pick(1, "model"), picked[1]["error"].clone()),
+            (json!("b"), json!(""))
+        );
+        assert_eq!(
+            (pick(2, "model"), picked[2]["error"].clone()),
+            (json!("b"), json!("No model z."))
+        );
+        assert_eq!(pick(3, "thinking"), json!("high"));
     }
 }

@@ -188,13 +188,18 @@ The app's first start, and the first start on the phone's own model, open a chec
 | Notifications (an answer running in the background) | Android's question; once refused, the app's notification settings |
 | Run in the background (so the phone does not stop the app and Tachy) | Android's "ignore battery optimization?" question (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) |
 | Tachy over other apps | Tachy's own Accessibility page (`ACCESSIBILITY_DETAILS_SETTINGS`), else the list of services; on Android 13 and newer a link to App info for restricted settings |
+| Microphone (optional; talking to Tachy) | Android's question (`RECORD_AUDIO`); once refused, App info |
 | Location (optional) | Android's question; once refused, App info |
 
 The list reads the state again whenever the app comes back to the front. The page asks the Android side through the command `phone_setup` (`state`, `ask`, `open`; `DevicePlugin.kt`).
 
 ### Tachy
 
-Tachy is the phone agent in a bubble over the other apps: a small round creature that blinks, looks about while it works and stares when it has a question. Tap it for a panel at the top of the screen with the last message, the answer, what it does now and a box to type in; drag it to either edge; **New** starts over, **Hide** puts it away until the Agent tab's **Show**. It can see the screen and use it, so "turn on Wi-Fi", "find the last photo in Telegram" or "what does this page say" work in any app.
+Tachy is the phone agent in a bubble over the other apps: a small round creature drawn after its board in Claude Design, in the tachyon design system's colors. It breathes, blinks and looks about at rest; opens its eyes wide with rings around it while it listens; glances up with a spark circling while it thinks; squints with its tail spinning while it uses the screen; moves its mouth while it speaks; leans with a question mark when it needs an OK; hops once an answer is done; and dozes off after three minutes with nothing to do. A badge shows when it is muted.
+
+Tap it for a panel at the top of the screen with the last message, the answer, what it does now and a box to type in; drag it to either edge; the **+** starts over, the arrow puts it away until the Agent tab's **Show**. It can see the screen and use it, so "turn on Wi-Fi", "find the last photo in Telegram" or "what does this page say" work in any app.
+
+To talk to it, hold the bubble and speak, and let go to send; or tap the mic in the panel, and tap it again to send (it also sends when you stop talking). The mic needs the app's microphone permission (**Set up this phone**). The phone's speech recognizer hears for it: on the phone (Android 12 and newer) when it has the language, otherwise through the phone's speech service, which may send the audio to its maker. Tachy reads its answers aloud with the phone's text-to-speech, a sentence at a time while the answer is still being written, in Russian for Cyrillic text and the phone's language otherwise, without code, links or markup; the speaker button mutes and unmutes it, and the choice stays. A new message, the mic or muting stops the reading. The chip over the text box shows the phone's model and how long it thinks, and opens the same choices as the Agent tab's composer: a model among those downloaded, switched for every session, and Off, Low, Medium or High thinking, which stays for the next sessions.
 
 It is an accessibility service of the app (`TachyService.kt`), which one switch gives a window over every app, the text of the screen and taps: Settings, Accessibility, Tachy (**Set up this phone** opens Tachy's own switch). Android 13 and newer may grey the switch out for an app that was not installed from a store; then App info, the menu, **Allow restricted settings**, and the switch works.
 
@@ -205,7 +210,7 @@ The model reads text, so the screen reaches it as text: the open app's name, the
 
 Each action answers with what it did and the screen after it, read about a second later, so a small model sees the effect without being told to look again. A tap uses the element's click action, or a gesture at its middle when it has none; Tachy's own windows let gestures through meanwhile. It asks before a tap or typing, in the panel, with Allow, Always allow (for the rest of the session) and Deny; it never types into a password field, and the prompt tells it to ask before it sends, pays, deletes or changes a setting unless asked for exactly that. Stop in the panel ends the turn.
 
-The panel talks to an agent session like the Agent tab does (`src/pet.rs`): the app waits for the panel's messages (`petNext` of `DevicePlugin`, answered when the user sends or after 25 s with nothing) and paints the panel from the session's events (`petShow`). So Tachy's session, with its tool cards, is also in the Agent tab's list, as *Tachy*. Tachy needs the app's process: after the app is swiped away from recent apps, open it once for Tachy to answer again.
+The panel talks to an agent session like the Agent tab does (`src/pet.rs`): the app waits for the panel's messages (`petNext` of `DevicePlugin`, answered when the user sends or after 25 s with nothing) and paints the panel from the session's events (`petShow`) and its choices (`petChoices`, asked for when the panel opens and after each change). So Tachy's session, with its tool cards, is also in the Agent tab's list, as *Tachy*. Tachy needs the app's process: after the app is swiped away from recent apps, open it once for Tachy to answer again.
 
 ### Build the Android app
 
@@ -306,7 +311,7 @@ cargo test
 | `src/work.rs` | the notification while the Android app answers: progress and load once a second, Stop |
 | `src/lib.rs` | app entry: the tray app on desktop, `mobile.rs` on Android (`src/main.rs` only calls it) |
 | `ui/` | the window: `tokens.css` (brand tokens), `app.css`, `app.js`; `agent-core.js` and `agent.css` (an agent session: events to transcript, tool cards, diffs, plan; shared with the phone page); `chat-core.js` (streaming, Markdown) shared with the quick prompt (`quick.html`, `quick.js`, `quick.css`) and the phone page (`mobile.html`, `mobile.css`, `mobile.js`) |
-| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`, the notification's foreground service in `WorkService.kt` and `WorkPlugin.kt`, the phone agent's location, battery and speech in `DevicePlugin.kt`, Tachy's accessibility service, bubble and screen in `TachyService.kt`, `TachyView.kt` and `Pet.kt`) |
+| `gen/android/` | the Android Studio project (Gradle, manifest, the multicast lock in `MainActivity.kt`, the notification's foreground service in `WorkService.kt` and `WorkPlugin.kt`, the phone agent's location, battery and speech in `DevicePlugin.kt`, Tachy's accessibility service, bubble, voice and screen in `TachyService.kt`, `TachyView.kt`, `TachyVoice.kt` and `Pet.kt`) |
 | `brand/` | logo sources; `brand/render.sh` renders `icons/` (needs `rsvg-convert`, and `iconutil` on macOS) |
 
 Config is stored in the OS config directory (`me.getjump.tachyon/config.json`, mode 0600 on Unix; builds before 0.1 used `dev.tachyon.desktop`, and the app moves that folder on first start); agent profiles that need a directory go in the app data directory.

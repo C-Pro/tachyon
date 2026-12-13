@@ -97,6 +97,40 @@ const THINKING: [(&str, &str); 4] = [
     ("high", "High"),
 ];
 
+/// `v` as one of [`THINKING`]'s levels, if it is one.
+pub(crate) fn level(v: Option<&str>) -> Option<&'static str> {
+    THINKING
+        .iter()
+        .find(|(l, _)| Some(*l) == v)
+        .map(|(l, _)| *l)
+}
+
+/// The composer's choices: the phone's model, which every session shares,
+/// and `thinking`, how long answers think.
+fn choices(model: &dyn Model, thinking: &str) -> Value {
+    let mut out = Vec::new();
+    let models = model.models();
+    if !models.is_empty() {
+        out.push(json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model.current(),
+            "options": models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
+        }));
+    }
+    out.push(json!({
+        "id": "thinking",
+        "name": "Thinking",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": thinking,
+        "options": THINKING.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
+    }));
+    Value::Array(out)
+}
+
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// The phone's model, through [`crate::local::generate`].
@@ -876,30 +910,9 @@ impl Session {
         )
     }
 
-    /// The choices the composer offers: the model, which every session
-    /// shares, and how long this session's answers think.
+    /// The choices the composer offers, with this session's thinking.
     fn config(&self, model: &dyn Model) -> Value {
-        let mut out = Vec::new();
-        let models = model.models();
-        if !models.is_empty() {
-            out.push(json!({
-                "id": "model",
-                "name": "Model",
-                "category": "model",
-                "type": "select",
-                "currentValue": model.current(),
-                "options": models.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
-            }));
-        }
-        out.push(json!({
-            "id": "thinking",
-            "name": "Thinking",
-            "category": "thought_level",
-            "type": "select",
-            "currentValue": *self.thinking.lock().unwrap(),
-            "options": THINKING.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
-        }));
-        Value::Array(out)
+        choices(model, &self.thinking.lock().unwrap())
     }
 
     /// Asks the user about a call; `true` to go ahead.
@@ -1567,12 +1580,7 @@ impl Agents {
             named: AtomicU32::new(0),
             answering: AtomicU64::new(0),
             // The composer's last level, so a new session thinks as the last one did.
-            thinking: Mutex::new(
-                THINKING
-                    .iter()
-                    .find(|(v, _)| Some(*v) == body["thinking"].as_str())
-                    .map_or("off", |(v, _)| v),
-            ),
+            thinking: Mutex::new(level(body["thinking"].as_str()).unwrap_or("off")),
             history: Mutex::new(Vec::new()),
             tools,
             servers,
@@ -1653,39 +1661,38 @@ impl Agents {
         let s = self.get(key)?;
         match option {
             "thinking" => {
-                let (level, _) = THINKING
-                    .iter()
-                    .find(|(v, _)| *v == value)
-                    .ok_or_else(|| format!("Thinking has no level {value}."))?;
-                *s.thinking.lock().unwrap() = level;
+                *s.thinking.lock().unwrap() =
+                    level(Some(value)).ok_or_else(|| format!("Thinking has no level {value}."))?;
             }
             "model" => {
                 if s.busy.load(Ordering::SeqCst) {
                     return Err("Stop the answer first.".into());
                 }
-                self.0.model.choose(value)?;
-                // The phone holds one model: every open session now answers with it.
-                let others: Vec<Arc<Session>> = self
-                    .0
-                    .open
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|o| o.key != key)
-                    .cloned()
-                    .collect();
-                for o in others {
-                    let c = o.config(&*self.0.model);
-                    o.update(
-                        json!({ "sessionUpdate": "config_option_update", "configOptions": c }),
-                    );
-                }
+                // Every session hears of it, this one too.
+                self.choose(value)?;
+                return Ok(s.config(&*self.0.model));
             }
             o => return Err(format!("The phone agent has no option {o}.")),
         }
         let c = s.config(&*self.0.model);
         s.update(json!({ "sessionUpdate": "config_option_update", "configOptions": c }));
         Ok(c)
+    }
+
+    /// Switches the phone's model, which every open session shares.
+    pub(crate) fn choose(&self, id: &str) -> Res<()> {
+        self.0.model.choose(id)?;
+        let all: Vec<Arc<Session>> = self.0.open.lock().unwrap().values().cloned().collect();
+        for o in all {
+            let c = o.config(&*self.0.model);
+            o.update(json!({ "sessionUpdate": "config_option_update", "configOptions": c }));
+        }
+        Ok(())
+    }
+
+    /// The choices for a session not open yet, as Tachy's panel shows them.
+    pub(crate) fn choices(&self, thinking: &str) -> Value {
+        choices(&*self.0.model, thinking)
     }
 
     fn close(&self, key: u32) -> Res<()> {

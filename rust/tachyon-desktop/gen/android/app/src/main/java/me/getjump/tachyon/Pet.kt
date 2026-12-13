@@ -58,6 +58,11 @@ object Pet {
     main.post { TachyService.instance?.paint(view) }
   }
 
+  /** The panel's choices: the phone's models and how long it thinks. */
+  fun choices(view: JSONObject) {
+    main.post { TachyService.instance?.choicesFrom(view) }
+  }
+
   private fun idle(): JSObject {
     val o = JSObject()
     o.put("kind", "idle")

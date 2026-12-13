@@ -1103,6 +1103,9 @@
           ? "Switch greyed out, or Android says the setting is unavailable? Try the switch once, then in App info open the menu at the top right, tap Allow restricted settings, and come back to the switch."
           : "",
         helpAct: "App info", helpGo: () => setupOpen("app") },
+      { id: "microphone", title: "Microphone", optional: true, ok: !!st.microphone,
+        text: "To talk to Tachy: hold the bubble, or tap the mic in its panel. The phone's speech recognizer hears for it, on the phone when it has the language, otherwise through the phone's speech service.",
+        act: asked("microphone"), go: () => setupAsk("microphone") },
       { id: "location", title: "Location", optional: true, ok: !!st.location,
         text: "For \"where am I\" and answers about places nearby. Android would also ask the first time the agent needs it.",
         act: asked("location"), go: () => setupAsk("location") },

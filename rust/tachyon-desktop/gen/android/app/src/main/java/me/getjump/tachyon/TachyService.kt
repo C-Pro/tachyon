@@ -3,6 +3,7 @@ package me.getjump.tachyon
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -13,8 +14,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -27,10 +31,12 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import app.tauri.plugin.JSObject
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -44,17 +50,28 @@ import kotlin.math.roundToInt
 /**
  * Tachy: a bubble over the other apps to talk to the phone's agent (`src/pet.rs`), and the
  * agent's eyes and hands there. An accessibility service, so one switch in the phone's
- * settings gives it a window over every app, the text of the screen, and taps.
+ * settings gives it a window over every app, the text of the screen, and taps. It hears
+ * and speaks through [TachyVoice].
  */
-class TachyService : AccessibilityService() {
+class TachyService : AccessibilityService(), TachyVoice.Ear {
   companion object {
     @Volatile var instance: TachyService? = null
     const val OFF = "Tachy is off: turn it on in the phone's Settings, Accessibility, Tachy."
+
+    /** Nothing happened this long and the panel is closed: Tachy dozes off. */
+    private const val SLEEP_MS = 180_000L
+
+    /** How long Tachy is pleased with a finished answer. */
+    private const val DONE_MS = 3_600L
+    private const val HOLD_MS = 450L
+    private val THINKING = listOf("off" to "Off", "low" to "Low", "medium" to "Medium", "high" to "High")
   }
 
   private val main = Handler(Looper.getMainLooper())
   private val worker = Executors.newSingleThreadExecutor()
   private lateinit var wm: WindowManager
+  private lateinit var voice: TachyVoice
+  private val prefs by lazy { getSharedPreferences("tachy", MODE_PRIVATE) }
 
   private lateinit var bubble: TachyView
   private lateinit var bubbleAt: WindowManager.LayoutParams
@@ -68,10 +85,28 @@ class TachyService : AccessibilityService() {
   private lateinit var askTitle: TextView
   private lateinit var askButtons: LinearLayout
   private lateinit var input: EditText
-  private lateinit var send: TextView
+  private lateinit var action: ImageView
+  private lateinit var mute: ImageView
+  private lateinit var chip: TextView
+  private lateinit var choiceBox: LinearLayout
   private var shown = false
   private var open = false
+
+  // What the agent is doing, from `src/pet.rs`, and what Tachy does with its voice.
   private var busy = false
+  private var working = false
+  private var asking = false
+  private var speaking = false
+  private var doneUntil = 0L
+  private var lastActive = SystemClock.uptimeMillis()
+  private var agentStatus = ""
+
+  /** A word from Tachy itself, such as why it did not hear; gone with the next message. */
+  private var note = ""
+
+  /** The panel's choices from `src/pet.rs`: the phone's models and the thinking levels. */
+  private var choices = JSONArray()
+  private var thinking = "off"
 
   /** The elements of the last screen read, numbered from 1. */
   private val elements = mutableListOf<AccessibilityNodeInfo>()
@@ -79,9 +114,14 @@ class TachyService : AccessibilityService() {
   override fun onServiceConnected() {
     instance = this
     wm = getSystemService(WINDOW_SERVICE) as WindowManager
+    voice = TachyVoice(this, main, this)
+    voice.muted = prefs.getBoolean("muted", false)
+    thinking = prefs.getString("thinking", "off") ?: "off"
     build()
     wake()
-    paint(Pet.last)
+    // The answer shown again is not read aloud again.
+    paint(Pet.last, quiet = true)
+    main.postDelayed(tick, 20_000)
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -101,6 +141,8 @@ class TachyService : AccessibilityService() {
 
   private fun gone() {
     if (instance === this) instance = null
+    main.removeCallbacks(tick)
+    if (::voice.isInitialized) voice.close()
     if (open) runCatching { wm.removeView(panel) }
     if (shown) runCatching { wm.removeView(bubble) }
     open = false
@@ -151,20 +193,42 @@ class TachyService : AccessibilityService() {
       setOnClickListener { onTap() }
     }
 
+  /** A round 44 dp button with one of the `tachy_*` icons. */
+  private fun icon(res: Int, what: String, onTap: () -> Unit) = ImageView(this).apply {
+    setImageResource(res)
+    contentDescription = what
+    background = rounded("#1d232d", 22, "#2a313c")
+    imageTintList = ColorStateList.valueOf(Color.parseColor("#e4e7ec"))
+    setPadding(dp(12), dp(12), dp(12), dp(12))
+    setOnClickListener { onTap() }
+  }
+
+  /** One of a choice's values, as a pill that shows whether it is the current one. */
+  private fun pill(text: String, on: Boolean, onTap: () -> Unit) =
+    label(text, 13f, if (on) "#2fc4f2" else "#e4e7ec", on).apply {
+      background = rounded(if (on) "#1f2fc4f2" else "#0b0e13", 18, if (on) "#2fc4f2" else "#2a313c")
+      setPadding(dp(12), dp(9), dp(12), dp(9))
+      gravity = Gravity.CENTER_VERTICAL
+      minHeight = dp(40)
+      isSelected = on
+      setOnClickListener { onTap() }
+    }
+
   private fun build() {
     val (w, h) = screenSize()
-    val size = dp(64)
+    val size = dp(84)
     bubble = TachyView(this)
+    bubble.muted = voice.muted
     bubbleAt = layer(size, size, false).apply {
-      x = w - size - dp(6)
+      x = w - size - dp(2)
       y = (h * 0.62).toInt()
     }
     bubble.contentDescription = "Tachy"
     bubble.setOnTouchListener(Drag())
 
-    said = label("", 13f, "#8b93a1").apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
+    said = label("", 13f, "#a3acb9").apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
     reply = label("", 15f, "#e4e7ec").apply { setLineSpacing(0f, 1.15f) }
-    status = label("", 12f, "#8b93a1").apply {
+    status = label("", 12f, "#a3acb9").apply {
       maxLines = 1
       ellipsize = TextUtils.TruncateAt.END
     }
@@ -175,17 +239,23 @@ class TachyService : AccessibilityService() {
     }
     scroll = object : ScrollView(this) {
       override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(dp(280), MeasureSpec.AT_MOST))
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(dp(260), MeasureSpec.AT_MOST))
       }
     }.apply { addView(text) }
 
+    val name = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      addView(label("Tachy", 16f, "#e4e7ec", true))
+      addView(status)
+    }
+    mute = icon(R.drawable.tachy_sound, "Mute Tachy") { setMuted(!voice.muted) }
     val head = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      addView(label("Tachy", 16f, "#e4e7ec", true))
-      addView(status, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(10) })
-      addView(button("New", "#2a313c", "#e4e7ec") { fresh() })
-      addView(button("Hide", "#2a313c", "#e4e7ec") { hide() }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+      addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+      addView(mute, LinearLayout.LayoutParams(dp(44), dp(44)))
+      addView(icon(R.drawable.tachy_new, "New conversation") { fresh() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
+      addView(icon(R.drawable.tachy_hide, "Hide Tachy") { hide() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
     }
 
     askTitle = label("", 14f, "#e4e7ec")
@@ -199,9 +269,28 @@ class TachyService : AccessibilityService() {
       addView(askButtons, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     }
 
+    // The model and how long it thinks: a chip that opens the choices under it.
+    chip = label("", 12f, "#a3acb9").apply {
+      typeface = Typeface.MONOSPACE
+      background = rounded("#11151c", 16, "#2a313c")
+      setPadding(dp(10), dp(7), dp(10), dp(7))
+      minHeight = dp(32)
+      gravity = Gravity.CENTER_VERTICAL
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      setOnClickListener {
+        choiceBox.visibility = if (choiceBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        paintChoices()
+      }
+    }
+    choiceBox = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+    }
+
     input = EditText(this).apply {
-      hint = "Ask Tachy"
-      setHintTextColor(Color.parseColor("#5d6573"))
+      hint = "Ask Tachy, or hold the mic"
+      setHintTextColor(Color.parseColor("#6b7585"))
       setTextColor(Color.parseColor("#e4e7ec"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
       background = rounded("#0b0e13", 18, "#2a313c")
@@ -211,7 +300,7 @@ class TachyService : AccessibilityService() {
       imeOptions = EditorInfo.IME_ACTION_SEND
       setOnEditorActionListener { _, id, _ ->
         if (id == EditorInfo.IME_ACTION_SEND) {
-          submit()
+          submit(input.text.toString())
           true
         } else {
           false
@@ -222,13 +311,29 @@ class TachyService : AccessibilityService() {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) focus(true)
         false
       }
+      addTextChangedListener(object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) = paintAction()
+      })
     }
-    send = button("Send", "#2fc4f2", "#0b0e13") { submit() }
+    // One button for the moment: stop an answer, send typed words, or talk.
+    action = ImageView(this).apply {
+      setPadding(dp(14), dp(14), dp(14), dp(14))
+      setOnClickListener {
+        when {
+          busy -> Pet.send("stop")
+          voice.listening -> voice.stop()
+          input.text.isNotBlank() -> submit(input.text.toString())
+          else -> listen()
+        }
+      }
+    }
     val row = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.BOTTOM
+      gravity = Gravity.CENTER_VERTICAL
       addView(input, LinearLayout.LayoutParams(0, -2, 1f))
-      addView(send, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+      addView(action, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginStart = dp(8) })
     }
 
     panel = object : LinearLayout(this) {
@@ -247,6 +352,8 @@ class TachyService : AccessibilityService() {
       addView(head)
       addView(scroll, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
       addView(askBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+      addView(chip, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
+      addView(choiceBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
       addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
     }
     // At the top, under the status bar: clear of the keyboard, which comes up from below.
@@ -255,6 +362,9 @@ class TachyService : AccessibilityService() {
       y = dp(40)
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
     }
+    setMuted(voice.muted)
+    paintAction()
+    paintChoices()
   }
 
   /** Shows the bubble (again, after Hide). */
@@ -263,10 +373,13 @@ class TachyService : AccessibilityService() {
       wm.addView(bubble, bubbleAt)
       shown = true
     }
+    stir()
   }
 
   private fun hide() {
     close()
+    voice.cancel()
+    voice.hush()
     if (shown) wm.removeView(bubble)
     shown = false
   }
@@ -280,14 +393,17 @@ class TachyService : AccessibilityService() {
       open = true
     }
     bubble.news = false
+    Pet.send("choices") { put("thinking", thinking) }
     scrollDown()
   }
 
   private fun close() {
     if (!open) return
     focus(false)
+    choiceBox.visibility = View.GONE
     wm.removeView(panel)
     open = false
+    stir()
   }
 
   private fun focus(on: Boolean) {
@@ -315,13 +431,10 @@ class TachyService : AccessibilityService() {
 
   private fun scrollDown() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
-  private fun submit() {
-    if (busy) {
-      Pet.send("stop")
-      return
-    }
-    val text = input.text.toString().trim()
-    if (text.isEmpty()) return
+  private fun submit(words: String) {
+    val text = words.trim()
+    if (text.isEmpty() || busy) return
+    note = ""
     input.setText("")
     // Hand the keyboard back, so the app below is the one Tachy works in.
     focus(false)
@@ -329,27 +442,223 @@ class TachyService : AccessibilityService() {
     Pet.send("say") {
       put("text", text)
       put("now", now)
+      put("thinking", thinking)
     }
     paint(JSONObject().put("user", text).put("text", "").put("status", "Thinking").put("busy", true))
   }
 
   private fun fresh() {
+    note = ""
+    voice.hush()
     Pet.send("new")
     paint(JSONObject())
   }
 
-  /** Paints what `src/pet.rs` sends: the last message, the answer, what Tachy does, a question. */
-  fun paint(v: JSONObject) {
+  private fun setMuted(on: Boolean) {
+    voice.muted = on
+    prefs.edit().putBoolean("muted", on).apply()
+    bubble.muted = on
+    mute.setImageResource(if (on) R.drawable.tachy_muted else R.drawable.tachy_sound)
+    mute.contentDescription = if (on) "Unmute Tachy" else "Mute Tachy"
+    mute.imageTintList = ColorStateList.valueOf(Color.parseColor(if (on) "#f2a93b" else "#e4e7ec"))
+    mute.background = rounded("#1d232d", 22, if (on) "#f2a93b" else "#2a313c")
+  }
+
+  // --- listening and speaking (TachyVoice.Ear) ---
+
+  private fun listen() {
+    if (!voice.mayListen()) {
+      failed(TachyVoice.NO_MIC)
+      openTachyon()
+      return
+    }
+    voice.listen()
+  }
+
+  override fun listening(on: Boolean) {
+    if (on) {
+      note = ""
+      input.setText("")
+    }
+    paintAction()
+    restate()
+  }
+
+  override fun loudness(level: Float) {
+    bubble.level = level
+  }
+
+  override fun heard(partial: String) {
+    if (open) input.setText(partial)
+  }
+
+  override fun said(text: String) {
+    if (open) input.setText("")
+    submit(text)
+  }
+
+  override fun failed(why: String) {
+    note = why
+    paintAction()
+    restate()
+  }
+
+  override fun speaking(on: Boolean) {
+    speaking = on
+    restate()
+  }
+
+  /** The app itself, for what only it can ask, such as the microphone. */
+  private fun openTachyon() {
+    val i = packageManager.getLaunchIntentForPackage(packageName) ?: return
+    runCatching { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+  }
+
+  // --- what the bubble shows ---
+
+  /** Something happened: Tachy is awake again. */
+  private fun stir() {
+    lastActive = SystemClock.uptimeMillis()
+    restate()
+  }
+
+  private val tick = object : Runnable {
+    override fun run() {
+      restate()
+      main.postDelayed(this, 20_000)
+    }
+  }
+
+  /** The bubble's state from what is going on, the most pressing first. */
+  private fun restate() {
+    if (!::bubble.isInitialized) return
+    val now = SystemClock.uptimeMillis()
+    bubble.state = when {
+      asking -> TachyView.State.ASKING
+      voice.listening -> TachyView.State.LISTENING
+      speaking -> TachyView.State.SPEAKING
+      busy && working -> TachyView.State.WORKING
+      busy -> TachyView.State.THINKING
+      now < doneUntil -> TachyView.State.DONE
+      !open && now - lastActive > SLEEP_MS -> TachyView.State.SLEEPING
+      else -> TachyView.State.IDLE
+    }
+    main.removeCallbacks(undone)
+    if (now < doneUntil) main.postDelayed(undone, doneUntil - now + 20)
+    status.text = when {
+      voice.listening -> "Listening"
+      note.isNotEmpty() -> note
+      agentStatus.isNotEmpty() -> agentStatus
+      speaking -> "Speaking"
+      else -> ""
+    }
+  }
+
+  private val undone = Runnable { restate() }
+
+  private fun paintAction() {
+    if (!::action.isInitialized) return
+    val (res, what) = when {
+      busy -> R.drawable.tachy_stop to "Stop the answer"
+      voice.listening -> R.drawable.tachy_mic to "Stop listening and send"
+      input.text.isNotBlank() -> R.drawable.tachy_send to "Send"
+      else -> R.drawable.tachy_mic to "Talk to Tachy"
+    }
+    action.setImageResource(res)
+    action.contentDescription = what
+    val live = voice.listening
+    action.background = rounded(if (busy) "#2a313c" else "#2fc4f2", 26, if (live) "#e9fbff" else null)
+    action.imageTintList = ColorStateList.valueOf(Color.parseColor(if (busy) "#e4e7ec" else "#0b0e13"))
+  }
+
+  /** The chip with the model and the level, and, when open, every value of each. */
+  private fun paintChoices() {
+    if (!::chip.isInitialized) return
+    var model = ""
+    var models: JSONArray? = null
+    for (i in 0 until choices.length()) {
+      val o = choices.getJSONObject(i)
+      if (o.text("id") != "model") continue
+      models = o.optJSONArray("options")
+      val cur = o.text("currentValue")
+      for (j in 0 until (models?.length() ?: 0)) {
+        if (models!!.getJSONObject(j).text("value") == cur) model = models.getJSONObject(j).text("name")
+      }
+    }
+    val level = THINKING.firstOrNull { it.first == thinking }?.second ?: "Off"
+    chip.text = listOf(model, "Thinking ${level.lowercase()}").filter { it.isNotEmpty() }.joinToString(" · ")
+    chip.contentDescription = "Model and thinking: ${chip.text}. Change"
+    if (choiceBox.visibility != View.VISIBLE) return
+    choiceBox.removeAllViews()
+    val cur = choices.let { c ->
+      (0 until c.length()).map { c.getJSONObject(it) }.firstOrNull { it.text("id") == "model" }?.text("currentValue")
+    }
+    if (models != null && models.length() > 0) {
+      choiceBox.addView(label("Model", 12f, "#a3acb9"))
+      for (j in 0 until models.length()) {
+        val m = models.getJSONObject(j)
+        val v = m.text("value")
+        choiceBox.addView(pill(m.text("name"), v == cur) { choose("model", v) },
+          LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+      }
+    }
+    choiceBox.addView(label("Thinking", 12f, "#a3acb9"), LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+    val levels = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    for ((v, n) in THINKING) {
+      levels.addView(pill(n, v == thinking) { choose("thinking", v) },
+        LinearLayout.LayoutParams(0, -2, 1f).apply { if (v != "off") marginStart = dp(6) })
+    }
+    choiceBox.addView(levels, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+  }
+
+  private fun choose(option: String, value: String) {
+    if (option == "thinking") {
+      thinking = value
+      prefs.edit().putString("thinking", value).apply()
+    } else {
+      // At once on screen; `src/pet.rs` answers with the phone's real choice.
+      for (i in 0 until choices.length()) {
+        val o = choices.getJSONObject(i)
+        if (o.text("id") == "model") o.put("currentValue", value)
+      }
+    }
+    paintChoices()
+    Pet.send("option") {
+      put("option", option)
+      put("value", value)
+      put("thinking", thinking)
+    }
+  }
+
+  /** The choices `src/pet.rs` sends, and why the last one failed, if it did. */
+  fun choicesFrom(v: JSONObject) {
+    choices = v.optJSONArray("choices") ?: JSONArray()
+    val error = v.text("error")
+    if (error.isNotEmpty()) note = error
+    paintChoices()
+    restate()
+  }
+
+  /**
+   * Paints what `src/pet.rs` sends: the last message, the answer, what Tachy does, a question;
+   * and reads the answer aloud as it comes, unless [quiet].
+   */
+  fun paint(v: JSONObject, quiet: Boolean = false) {
     val wasBusy = busy
     busy = v.optBoolean("busy")
+    working = v.optBoolean("working")
     val user = v.text("user")
     said.text = user
     said.visibility = if (user.isEmpty()) View.GONE else View.VISIBLE
     val answer = v.text("text")
-    reply.text = if (answer.isEmpty() && user.isEmpty()) "Hi, I'm Tachy. Ask me something, or to do something on this phone." else answer
-    status.text = v.text("status")
-    send.text = if (busy) "Stop" else "Send"
+    reply.text = if (answer.isEmpty() && user.isEmpty()) {
+      "Hi, I'm Tachy. Ask me something, or to do something on this phone. Hold me to talk."
+    } else {
+      answer
+    }
+    agentStatus = v.text("status")
     val ask = v.optJSONObject("ask")
+    asking = ask != null
     askBox.visibility = if (ask == null) View.GONE else View.VISIBLE
     askButtons.removeAllViews()
     if (ask != null) {
@@ -367,15 +676,14 @@ class TachyService : AccessibilityService() {
         askButtons.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
       }
     }
-    bubble.mood = when {
-      ask != null -> TachyView.Mood.ASK
-      busy -> TachyView.Mood.BUSY
-      else -> TachyView.Mood.IDLE
-    }
+    if (quiet) voice.heardAlready(user, answer) else voice.along(user, answer, !busy)
+    if (wasBusy && !busy && answer.isNotEmpty() && ask == null) doneUntil = SystemClock.uptimeMillis() + DONE_MS
     // A question needs the user's eyes; a finished answer gets a dot until they look.
     if (ask != null) show()
     if (wasBusy && !busy && !open && answer.isNotEmpty()) bubble.news = true
     if (open) scrollDown()
+    paintAction()
+    stir()
   }
 
   private inner class Drag : View.OnTouchListener {
@@ -384,7 +692,14 @@ class TachyService : AccessibilityService() {
     private var startX = 0
     private var startY = 0
     private var moved = false
+    private var held = false
     private val slop = ViewConfiguration.get(this@TachyService).scaledTouchSlop
+
+    // Holding Tachy still is talking to it: it listens until the finger lifts.
+    private val hold = Runnable {
+      held = true
+      listen()
+    }
 
     override fun onTouch(v: View, e: MotionEvent): Boolean {
       when (e.actionMasked) {
@@ -394,11 +709,16 @@ class TachyService : AccessibilityService() {
           startX = bubbleAt.x
           startY = bubbleAt.y
           moved = false
+          held = false
+          if (!busy) main.postDelayed(hold, HOLD_MS)
         }
         MotionEvent.ACTION_MOVE -> {
           val dx = e.rawX - downX
           val dy = e.rawY - downY
-          if (!moved && hypot(dx, dy) > slop) moved = true
+          if (!held && !moved && hypot(dx, dy) > slop) {
+            moved = true
+            main.removeCallbacks(hold)
+          }
           if (moved) {
             bubbleAt.x = startX + dx.toInt()
             bubbleAt.y = startY + dy.toInt()
@@ -406,14 +726,22 @@ class TachyService : AccessibilityService() {
           }
         }
         MotionEvent.ACTION_UP -> {
-          if (moved) {
-            val (w, h) = screenSize()
-            bubbleAt.x = if (bubbleAt.x + v.width / 2 < w / 2) dp(6) else w - v.width - dp(6)
-            bubbleAt.y = bubbleAt.y.coerceIn(dp(40), h - v.height - dp(40))
-            wm.updateViewLayout(bubble, bubbleAt)
-          } else {
-            toggle()
+          main.removeCallbacks(hold)
+          when {
+            held -> voice.stop()
+            moved -> {
+              val (w, h) = screenSize()
+              bubbleAt.x = if (bubbleAt.x + v.width / 2 < w / 2) dp(2) else w - v.width - dp(2)
+              bubbleAt.y = bubbleAt.y.coerceIn(dp(40), h - v.height - dp(40))
+              wm.updateViewLayout(bubble, bubbleAt)
+            }
+            else -> toggle()
           }
+          stir()
+        }
+        MotionEvent.ACTION_CANCEL -> {
+          main.removeCallbacks(hold)
+          if (held) voice.cancel()
         }
       }
       return true
