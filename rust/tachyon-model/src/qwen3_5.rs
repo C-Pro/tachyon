@@ -13,6 +13,9 @@ use serde_json::Value;
 use tachyon_core::config::{LayerType, LinearAttnConfig};
 use tachyon_core::{Error, QuantSpec, architecture};
 
+pub mod family;
+pub mod template;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen35Config {
     pub hidden: usize,

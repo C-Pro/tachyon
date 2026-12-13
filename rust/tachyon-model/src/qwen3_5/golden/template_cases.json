@@ -1,0 +1,120 @@
+[
+ {
+  "name": "user_only",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi there"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "system_thinking_off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "2+2?"
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "enable_thinking": false
+  },
+  "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "thinking_on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Prove it."
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "enable_thinking": true
+  },
+  "text": "<|im_start|>user\nProve it.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "effort_is_ignored",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Prove it."
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "reasoning_effort": "high"
+  },
+  "text": "<|im_start|>user\nProve it.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "earlier_reasoning_is_dropped",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "assistant",
+    "content": "B",
+    "reasoning_content": "thinking about A"
+   },
+   {
+    "role": "user",
+    "content": "C"
+   }
+  ],
+  "tools": [],
+  "kwargs": {
+   "enable_thinking": true
+  },
+  "text": "<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\nB<|im_end|>\n<|im_start|>user\nC<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "reasoning_after_the_query_is_kept",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "assistant",
+    "content": "B",
+    "reasoning_content": "thinking about A"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think>\nthinking about A\n</think>\n\nB<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "reasoning_inside_the_content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nfirst\n</think>\n\nB"
+   }
+  ],
+  "tools": [],
+  "kwargs": {},
+  "text": "<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think>\nfirst\n</think>\n\nB<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ }
+]

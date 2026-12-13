@@ -120,7 +120,11 @@ pub struct Family {
 }
 
 /// Every family the engine registers.
-pub const FAMILIES: &[Family] = &[crate::qwen4::family::FAMILY, crate::zaya::family::FAMILY];
+pub const FAMILIES: &[Family] = &[
+    crate::qwen4::family::FAMILY,
+    crate::zaya::family::FAMILY,
+    crate::qwen3_5::family::FAMILY,
+];
 
 /// The registry entry of `architecture`.
 ///

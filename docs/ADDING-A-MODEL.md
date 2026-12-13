@@ -90,6 +90,21 @@ ZAYA (HF transformers, torch, bf16):
   ~/.cache/zaya1.5-8b-diffusion rust/tachyon-model/src/zaya/golden/template_cases.json
 ```
 
+Qwen3.5 (the portable backend serves it; this crate has no loader, so the
+entry checks the template, the config and the golden shape, and
+`TACHYON_RUN_QWEN35=1` fails for want of a loader). The goldens come from
+the tiny fixture of `tachyon-torch` (its mlx_lm capture is the oracle; only
+the prefill row fits the golden shape), the cases from any Qwen3.5
+checkpoint's `chat_template.jinja`, text chats only:
+
+```sh
+cp rust/tachyon-torch/fixtures/tiny-qwen3_5/config.json rust/tachyon-model/src/qwen3_5/golden/
+.venv/bin/python rust/tachyon-model/src/qwen3_5/golden/logits.py \
+  rust/tachyon-torch/fixtures/tiny-qwen3_5 rust/tachyon-model/src/qwen3_5/golden/logits.json
+.venv/bin/python rust/tachyon-model/src/qwen3_5/golden/template_cases.py \
+  <Qwen3.5 checkpoint dir> rust/tachyon-model/src/qwen3_5/golden/template_cases.json
+```
+
 `config.json` is the reference checkpoint's own file, copied into
 `golden/` (Qwen4 keeps it as `qwen4_35b_config.json`). The template cases are generated with the checkpoint's
 `apply_chat_template` and stored with the messages, tools, kwargs and the
@@ -132,6 +147,7 @@ records the measurements they come from.
 | ZAYA | bf16 | 0.0 | 1.0 | logged, not gated |
 | ZAYA | 8-bit | 0.5 | >= 0.9 | logged, not gated |
 | ZAYA | 4-bit | 1.5 | >= 0.75 | logged, not gated |
+| Qwen3.5 | no loader here (the portable backend's parity tests bound it) | 0.0 | 1.0 | logged, not gated |
 
 ZAYA also records a minimum expert agreement (>= 0.98 bf16, >= 0.95 8-bit,
 >= 0.85 4-bit) in `Tolerances`. The shared test has no routing hook and does
